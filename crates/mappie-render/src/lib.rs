@@ -1,0 +1,704 @@
+//! wgpu map renderer.
+//!
+//! The map is drawn into an offscreen HDR target (so lighting passes can be
+//! added between drawing and display), then [`Renderer::blit`] copies it into
+//! whatever pass the host UI provides.
+
+pub mod headless;
+pub mod mesh;
+pub mod textures;
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use glam::{Mat4, UVec2, Vec2};
+use mappie_assets::AssetLibrary;
+use mappie_doc::{Document, Level};
+use wgpu::util::DeviceExt;
+
+use mesh::{Batch, Vertex};
+use textures::{TextureCache, Wrap};
+
+const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Linear-space color behind and around the map.
+const BACKGROUND: wgpu::Color = wgpu::Color {
+    r: 0.012,
+    g: 0.012,
+    b: 0.014,
+    a: 1.0,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    /// World point at the center of the viewport.
+    pub center: Vec2,
+    /// Physical pixels per world unit.
+    pub zoom: f32,
+}
+
+impl Camera {
+    /// Frames `world_size` inside `viewport_px` with a small margin.
+    pub fn fit(world_size: Vec2, viewport_px: Vec2) -> Self {
+        let zoom = (viewport_px / world_size.max(Vec2::ONE)).min_element() * 0.95;
+        Self {
+            center: world_size * 0.5,
+            zoom: zoom.max(1e-4),
+        }
+    }
+
+    /// `screen_px` is relative to the viewport's top-left corner.
+    pub fn screen_to_world(&self, screen_px: Vec2, viewport_px: Vec2) -> Vec2 {
+        self.center + (screen_px - viewport_px * 0.5) / self.zoom
+    }
+
+    /// Zooms by `factor`, keeping the world point under `screen_px` fixed.
+    pub fn zoom_at(&mut self, factor: f32, screen_px: Vec2, viewport_px: Vec2) {
+        let anchor = self.screen_to_world(screen_px, viewport_px);
+        self.zoom = (self.zoom * factor).clamp(1e-3, 64.0);
+        self.center = anchor - (screen_px - viewport_px * 0.5) / self.zoom;
+    }
+
+    /// World -> clip space. y grows downward in world space and upward in clip space.
+    fn view_proj(&self, viewport_px: Vec2) -> Mat4 {
+        let scale = Vec2::new(2.0, -2.0) * self.zoom / viewport_px;
+        Mat4::from_cols(
+            glam::Vec4::new(scale.x, 0.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, scale.y, 0.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+            (-self.center * scale).extend(0.0).extend(1.0),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ViewOptions {
+    pub show_grid: bool,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self { show_grid: true }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LoadReport {
+    pub textures: usize,
+    /// (asset path, reason)
+    pub failed: Vec<(String, String)>,
+    pub elapsed: Duration,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Globals {
+    view_proj: [[f32; 4]; 4],
+    map_size: [f32; 2],
+    cell_size: f32,
+    zoom: f32,
+    grid_color: [f32; 4],
+    viewport: [f32; 2],
+    _pad: [f32; 2],
+}
+
+struct Scene {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    batches: Vec<Batch>,
+    terrain: Option<wgpu::BindGroup>,
+    map_size: Vec2,
+    cell_size: f32,
+    grid_color: [f32; 4],
+}
+
+struct Offscreen {
+    size: UVec2,
+    view: wgpu::TextureView,
+    blit_bind_group: wgpu::BindGroup,
+}
+
+pub struct Renderer {
+    globals: wgpu::Buffer,
+    globals_bind_group: wgpu::BindGroup,
+    sprite_pipeline: wgpu::RenderPipeline,
+    terrain_pipeline: wgpu::RenderPipeline,
+    terrain_layout: wgpu::BindGroupLayout,
+    grid_pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_layout: wgpu::BindGroupLayout,
+    blit_sampler: wgpu::Sampler,
+    blit_params: wgpu::Buffer,
+    textures: TextureCache,
+    scene: Option<Scene>,
+    offscreen: Option<Offscreen>,
+}
+
+impl Renderer {
+    /// `target_format` is the format of the pass [`Renderer::blit`] draws into.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let textures = TextureCache::new(device, queue);
+
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
+        });
+
+        let common = include_str!("shaders/common.wgsl");
+        let shader = |name: &str, src: &str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(format!("{common}\n{src}").into()),
+            })
+        };
+        let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+
+        let sprite_shader = shader("sprite", include_str!("shaders/sprite.wgsl"));
+        let sprite_pipeline = pipeline(
+            device,
+            "sprite",
+            &[&globals_layout, &textures.layout],
+            &sprite_shader,
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
+            })],
+            "vs_main",
+            OFFSCREEN_FORMAT,
+            premultiplied,
+        );
+
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+                texture_entry(4),
+                sampler_entry(5),
+                sampler_entry(6),
+            ],
+        });
+        let terrain_shader = shader("terrain", include_str!("shaders/terrain.wgsl"));
+        let terrain_pipeline = pipeline(
+            device,
+            "terrain",
+            &[&globals_layout, &terrain_layout],
+            &terrain_shader,
+            &[],
+            "vs_map",
+            OFFSCREEN_FORMAT,
+            None,
+        );
+
+        let grid_shader = shader("grid", include_str!("shaders/grid.wgsl"));
+        let grid_pipeline = pipeline(
+            device,
+            "grid",
+            &[&globals_layout],
+            &grid_shader,
+            &[],
+            "vs_map",
+            OFFSCREEN_FORMAT,
+            premultiplied,
+        );
+
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit"),
+            entries: &[
+                texture_entry(0),
+                sampler_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
+        });
+        let blit_pipeline = pipeline(
+            device,
+            "blit",
+            &[&blit_layout],
+            &blit_shader,
+            &[],
+            "vs_main",
+            target_format,
+            None,
+        );
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("blit"),
+            ..Default::default()
+        });
+        let encode_srgb = u32::from(!target_format.is_srgb());
+        let blit_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("blit params"),
+            contents: bytemuck::cast_slice(&[encode_srgb, 0, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        Self {
+            globals,
+            globals_bind_group,
+            sprite_pipeline,
+            terrain_pipeline,
+            terrain_layout,
+            grid_pipeline,
+            blit_pipeline,
+            blit_layout,
+            blit_sampler,
+            blit_params,
+            textures,
+            scene: None,
+            offscreen: None,
+        }
+    }
+
+    /// Loads the textures a level needs and builds its geometry.
+    pub fn load_level(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level_index: usize,
+        assets: &AssetLibrary,
+    ) -> LoadReport {
+        let start = Instant::now();
+        let Some(level) = doc.levels.get(level_index) else {
+            self.scene = None;
+            return LoadReport::default();
+        };
+
+        let paths = level_textures(level);
+        let failed = self
+            .textures
+            .load_all(device, queue, assets, paths.iter().copied());
+
+        let mesh = mesh::build_level(level, |p| self.textures.size(p));
+        // wgpu rejects zero-sized buffers; keep one dummy element.
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene vertices"),
+            contents: if mesh.vertices.is_empty() {
+                &[0; size_of::<Vertex>()]
+            } else {
+                bytemuck::cast_slice(&mesh.vertices)
+            },
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene indices"),
+            contents: if mesh.indices.is_empty() {
+                &[0; 4]
+            } else {
+                bytemuck::cast_slice(&mesh.indices)
+            },
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let terrain = level
+            .terrain
+            .as_ref()
+            .filter(|t| t.enabled)
+            .map(|t| self.terrain_bind_group(device, queue, doc, t));
+
+        let grid = &doc.grid;
+        let [r, g, b, a] = grid.color.to_f32();
+        self.scene = Some(Scene {
+            vertices,
+            indices,
+            batches: mesh.batches,
+            terrain,
+            map_size: grid.world_size(),
+            cell_size: grid.cell_size,
+            grid_color: [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a],
+        });
+        LoadReport {
+            textures: paths.len(),
+            failed,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    fn terrain_bind_group(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        terrain: &mappie_doc::Terrain,
+    ) -> wgpu::BindGroup {
+        let spc = terrain.samples_per_cell;
+        let (w, h) = (doc.grid.width * spc, doc.grid.height * spc);
+        let channels = terrain.slots.len().max(1);
+        // The shader blends 4 slots; extra slots (8-slot maps) are not drawn yet.
+        let rgba: Vec<u8> = terrain
+            .weights
+            .chunks_exact(channels)
+            .flat_map(|px| std::array::from_fn::<u8, 4, _>(|i| px.get(i).copied().unwrap_or(0)))
+            .collect();
+        let splat = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("terrain splat"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &rgba,
+        );
+        let splat_view = splat.create_view(&Default::default());
+        let slot_view = |i: usize| match terrain.slots.get(i).and_then(|s| s.as_deref()) {
+            Some(path) => &self.textures.get_or_missing(path).view,
+            None => &self.textures.neutral.view,
+        };
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain"),
+            layout: &self.terrain_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&splat_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(slot_view(0)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(slot_view(1)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(slot_view(2)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(slot_view(3)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(self.textures.sampler(Wrap::Clamp)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(self.textures.sampler(Wrap::Repeat)),
+                },
+            ],
+        })
+    }
+
+    /// Draws the map into the offscreen target. Call before [`Renderer::blit`].
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        viewport_px: UVec2,
+        options: &ViewOptions,
+    ) {
+        let viewport_px = viewport_px.max(UVec2::ONE);
+        if self
+            .offscreen
+            .as_ref()
+            .is_none_or(|o| o.size != viewport_px)
+        {
+            self.offscreen = Some(self.create_offscreen(device, viewport_px));
+        }
+        let offscreen = self.offscreen.as_ref().unwrap();
+
+        let viewport = viewport_px.as_vec2();
+        let globals = Globals {
+            view_proj: camera.view_proj(viewport).to_cols_array_2d(),
+            map_size: self.scene.as_ref().map_or([0.0; 2], |s| s.map_size.into()),
+            cell_size: self.scene.as_ref().map_or(256.0, |s| s.cell_size),
+            zoom: camera.zoom,
+            grid_color: self.scene.as_ref().map_or([0.0; 4], |s| s.grid_color),
+            viewport: viewport.into(),
+            _pad: [0.0; 2],
+        };
+        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("map"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &offscreen.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(BACKGROUND),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let Some(scene) = &self.scene else { return };
+        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+
+        if let Some(terrain) = &scene.terrain {
+            pass.set_pipeline(&self.terrain_pipeline);
+            pass.set_bind_group(1, terrain, &[]);
+            pass.draw(0..6, 0..1);
+        }
+
+        pass.set_pipeline(&self.sprite_pipeline);
+        pass.set_vertex_buffer(0, scene.vertices.slice(..));
+        pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for batch in &scene.batches {
+            let tex = self.textures.get_or_missing(&batch.texture);
+            pass.set_bind_group(1, tex.bind_group(batch.wrap), &[]);
+            pass.draw_indexed(batch.indices.clone(), 0, 0..1);
+        }
+
+        if options.show_grid {
+            pass.set_pipeline(&self.grid_pipeline);
+            pass.draw(0..6, 0..1);
+        }
+    }
+
+    /// Copies the last [`Renderer::render`] output into `pass`'s viewport.
+    pub fn blit(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(offscreen) = &self.offscreen else {
+            return;
+        };
+        pass.set_pipeline(&self.blit_pipeline);
+        pass.set_bind_group(0, &offscreen.blit_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn create_offscreen(&self, device: &wgpu::Device, size: UVec2) -> Offscreen {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("map offscreen"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.blit_params.as_entire_binding(),
+                },
+            ],
+        });
+        Offscreen {
+            size,
+            view,
+            blit_bind_group,
+        }
+    }
+}
+
+/// Every texture a level draws.
+fn level_textures(level: &Level) -> BTreeSet<&str> {
+    let mut out = BTreeSet::new();
+    out.extend(level.patterns.iter().map(|p| p.texture.as_str()));
+    out.extend(level.paths.iter().map(|p| p.texture.as_str()));
+    out.extend(level.objects.iter().map(|o| o.texture.as_str()));
+    out.extend(level.walls.iter().map(|w| w.texture.as_str()));
+    out.extend(level.portals.iter().map(|p| p.texture.as_str()));
+    if let Some(t) = &level.terrain {
+        out.extend(t.slots.iter().flatten().map(String::as_str));
+    }
+    out
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layouts: &[&wgpu::BindGroupLayout],
+    shader: &wgpu::ShaderModule,
+    buffers: &[Option<wgpu::VertexBufferLayout>],
+    vs_entry: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().copied().map(Some).collect();
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(vs_entry),
+            compilation_options: Default::default(),
+            buffers,
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_round_trips_and_zooms_around_cursor() {
+        let viewport = Vec2::new(800.0, 600.0);
+        let mut cam = Camera::fit(Vec2::new(10240.0, 5120.0), viewport);
+        assert_eq!(cam.center, Vec2::new(5120.0, 2560.0));
+        assert_eq!(cam.screen_to_world(viewport * 0.5, viewport), cam.center);
+
+        let cursor = Vec2::new(100.0, 50.0);
+        let before = cam.screen_to_world(cursor, viewport);
+        cam.zoom_at(2.0, cursor, viewport);
+        let after = cam.screen_to_world(cursor, viewport);
+        assert!(before.distance(after) < 1e-2, "{before} vs {after}");
+    }
+
+    #[test]
+    fn view_proj_maps_corners() {
+        let cam = Camera {
+            center: Vec2::new(100.0, 100.0),
+            zoom: 1.0,
+        };
+        let m = cam.view_proj(Vec2::new(200.0, 100.0));
+        // World top-left of the view -> NDC (-1, +1).
+        let tl = m.project_point3(glam::Vec3::new(0.0, 50.0, 0.0));
+        assert!(
+            (tl.x + 1.0).abs() < 1e-5 && (tl.y - 1.0).abs() < 1e-5,
+            "{tl}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    /// Parses and validates every shader without needing a GPU.
+    #[test]
+    fn shaders_validate() {
+        let common = include_str!("shaders/common.wgsl");
+        let shaders = [
+            (
+                "sprite",
+                format!("{common}\n{}", include_str!("shaders/sprite.wgsl")),
+            ),
+            (
+                "terrain",
+                format!("{common}\n{}", include_str!("shaders/terrain.wgsl")),
+            ),
+            (
+                "grid",
+                format!("{common}\n{}", include_str!("shaders/grid.wgsl")),
+            ),
+            ("blit", include_str!("shaders/blit.wgsl").to_owned()),
+        ];
+        for (name, src) in shaders {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&src)));
+        }
+    }
+}

@@ -69,7 +69,12 @@ pub fn read_header(bytes: &[u8]) -> Result<StexHeader, Error> {
     let _height_custom = c.u16()?;
     let flags = TextureFlags(c.u32()?);
     let data_format = c.u32()?;
-    Ok(StexHeader { width, height, flags, data_format })
+    Ok(StexHeader {
+        width,
+        height,
+        flags,
+        data_format,
+    })
 }
 
 /// Decodes the full-resolution image (mipmap 0) to RGBA8.
@@ -103,7 +108,11 @@ pub fn decode(bytes: &[u8]) -> Result<(StexHeader, RgbaImage), Error> {
     let pixels = (w * h) as usize;
     let raw_format = header.data_format & FORMAT_MASK_IMAGE_FORMAT;
     let rgba: Vec<u8> = match raw_format {
-        IMAGE_FORMAT_L8 => c.take(pixels)?.iter().flat_map(|&l| [l, l, l, 255]).collect(),
+        IMAGE_FORMAT_L8 => c
+            .take(pixels)?
+            .iter()
+            .flat_map(|&l| [l, l, l, 255])
+            .collect(),
         IMAGE_FORMAT_LA8 => c
             .take(pixels * 2)?
             .chunks_exact(2)
@@ -175,7 +184,12 @@ pub(crate) mod tests {
     pub(crate) fn build_webp_stex(img: &RgbaImage) -> Vec<u8> {
         let mut webp = Vec::new();
         WebPEncoder::new_lossless(&mut webp)
-            .encode(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
+            .encode(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgba8,
+            )
             .unwrap();
         let mut out = header(img.width() as u16, img.height() as u16, 6, FORMAT_BIT_WEBP);
         out.extend_from_slice(&1u32.to_le_bytes());

@@ -1,0 +1,339 @@
+//! GPU texture cache keyed by asset path.
+//!
+//! Textures are stored premultiplied with a full CPU-generated mip chain, so
+//! zoomed-out maps don't shimmer and transparent edges don't get dark halos.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use glam::UVec2;
+use image::RgbaImage;
+use mappie_assets::AssetLibrary;
+use wgpu::util::DeviceExt;
+
+/// How a texture repeats when sampled outside 0..1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    Clamp,
+    Repeat,
+    /// Repeat along u (length of walls/paths), clamp across v.
+    RepeatU,
+}
+
+const WRAPS: [Wrap; 3] = [Wrap::Clamp, Wrap::Repeat, Wrap::RepeatU];
+
+pub struct GpuTexture {
+    pub size: UVec2,
+    pub view: wgpu::TextureView,
+    bind_groups: [wgpu::BindGroup; 3],
+}
+
+impl GpuTexture {
+    pub fn bind_group(&self, wrap: Wrap) -> &wgpu::BindGroup {
+        &self.bind_groups[WRAPS.iter().position(|&w| w == wrap).unwrap()]
+    }
+}
+
+/// CPU-side texture ready for upload: premultiplied RGBA8 sRGB, all mips
+/// concatenated (largest first).
+pub struct PreparedTexture {
+    pub size: UVec2,
+    pub mip_count: u32,
+    pub data: Vec<u8>,
+}
+
+pub struct TextureCache {
+    pub layout: wgpu::BindGroupLayout,
+    samplers: [wgpu::Sampler; 3],
+    textures: HashMap<String, GpuTexture>,
+    /// Magenta checker for assets that couldn't be found or decoded.
+    pub missing: GpuTexture,
+    /// Mid-gray, for unused slots.
+    pub neutral: GpuTexture,
+}
+
+impl TextureCache {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let samplers = WRAPS.map(|w| create_sampler(device, w));
+
+        let checker = RgbaImage::from_fn(64, 64, |x, y| {
+            if (x / 16 + y / 16) % 2 == 0 {
+                image::Rgba([255, 0, 255, 255])
+            } else {
+                image::Rgba([40, 0, 40, 255])
+            }
+        });
+        let gray = RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 128, 255]));
+        let missing = upload(
+            device,
+            queue,
+            &layout,
+            &samplers,
+            "missing",
+            &prepare(checker, 64),
+        );
+        let neutral = upload(
+            device,
+            queue,
+            &layout,
+            &samplers,
+            "neutral",
+            &prepare(gray, 4),
+        );
+        Self {
+            layout,
+            samplers,
+            textures: HashMap::new(),
+            missing,
+            neutral,
+        }
+    }
+
+    pub fn sampler(&self, wrap: Wrap) -> &wgpu::Sampler {
+        &self.samplers[WRAPS.iter().position(|&w| w == wrap).unwrap()]
+    }
+
+    pub fn get(&self, path: &str) -> Option<&GpuTexture> {
+        self.textures.get(path)
+    }
+
+    /// The texture for `path`, or the missing-texture checker.
+    pub fn get_or_missing(&self, path: &str) -> &GpuTexture {
+        self.textures.get(path).unwrap_or(&self.missing)
+    }
+
+    pub fn size(&self, path: &str) -> Option<UVec2> {
+        self.textures.get(path).map(|t| t.size)
+    }
+
+    /// Loads every path not already cached. Decoding runs on all cores.
+    /// Returns the paths that failed, with the reason.
+    pub fn load_all<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetLibrary,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(String, String)> {
+        let todo: Vec<&str> = paths
+            .into_iter()
+            .filter(|p| !self.textures.contains_key(*p))
+            .collect();
+        let max_dim = device.limits().max_texture_dimension_2d;
+
+        let next = AtomicUsize::new(0);
+        let results = Mutex::new(Vec::with_capacity(todo.len()));
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&path) = todo.get(i) else { break };
+                        let result = assets
+                            .load_image(path)
+                            .map(|img| prepare(img, max_dim))
+                            .map_err(|e| e.to_string());
+                        results.lock().unwrap().push((path, result));
+                    }
+                });
+            }
+        });
+
+        let mut failures = Vec::new();
+        for (path, result) in results.into_inner().unwrap() {
+            match result {
+                Ok(prepared) => {
+                    let tex = upload(device, queue, &self.layout, &self.samplers, path, &prepared);
+                    self.textures.insert(path.to_owned(), tex);
+                }
+                Err(e) => failures.push((path.to_owned(), e)),
+            }
+        }
+        failures
+    }
+}
+
+fn create_sampler(device: &wgpu::Device, wrap: Wrap) -> wgpu::Sampler {
+    let (u, v) = match wrap {
+        Wrap::Clamp => (
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::ClampToEdge,
+        ),
+        Wrap::Repeat => (wgpu::AddressMode::Repeat, wgpu::AddressMode::Repeat),
+        Wrap::RepeatU => (wgpu::AddressMode::Repeat, wgpu::AddressMode::ClampToEdge),
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("asset"),
+        address_mode_u: u,
+        address_mode_v: v,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        anisotropy_clamp: 8,
+        ..Default::default()
+    })
+}
+
+fn upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    samplers: &[wgpu::Sampler; 3],
+    label: &str,
+    tex: &PreparedTexture,
+) -> GpuTexture {
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: tex.size.x,
+                height: tex.size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: tex.mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &tex.data,
+    );
+    let view = texture.create_view(&Default::default());
+    let bind_groups = samplers.each_ref().map(|sampler| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    });
+    GpuTexture {
+        size: tex.size,
+        view,
+        bind_groups,
+    }
+}
+
+/// Premultiplies alpha, caps size at `max_dim`, and builds the mip chain.
+pub fn prepare(mut img: RgbaImage, max_dim: u32) -> PreparedTexture {
+    if img.width() > max_dim || img.height() > max_dim {
+        let scale = max_dim as f32 / img.width().max(img.height()) as f32;
+        let w = ((img.width() as f32 * scale) as u32).max(1);
+        let h = ((img.height() as f32 * scale) as u32).max(1);
+        img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+    }
+    for p in img.pixels_mut() {
+        let a = p[3] as u16;
+        for c in &mut p.0[..3] {
+            *c = ((*c as u16 * a + 127) / 255) as u8;
+        }
+    }
+
+    let size = UVec2::new(img.width(), img.height());
+    let mut data = img.into_raw();
+    let mut level_start = 0;
+    let (mut w, mut h) = (size.x, size.y);
+    let mut mip_count = 1;
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let next = downsample(&data[level_start..], w, h, nw, nh);
+        level_start = data.len();
+        data.extend_from_slice(&next);
+        (w, h) = (nw, nh);
+        mip_count += 1;
+    }
+    PreparedTexture {
+        size,
+        mip_count,
+        data,
+    }
+}
+
+/// 2x2 box filter (edge texels clamp for odd sizes).
+fn downsample(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    for y in 0..nh {
+        for x in 0..nw {
+            let xs = [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)];
+            let ys = [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)];
+            for c in 0..4 {
+                let sum: u32 = ys
+                    .iter()
+                    .flat_map(|&sy| {
+                        xs.iter()
+                            .map(move |&sx| src[((sy * w + sx) * 4 + c) as usize] as u32)
+                    })
+                    .sum();
+                out.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_premultiplies_and_builds_mips() {
+        let img = RgbaImage::from_fn(4, 2, |x, _| {
+            if x < 2 {
+                image::Rgba([200, 100, 50, 255])
+            } else {
+                image::Rgba([255, 255, 255, 0])
+            }
+        });
+        let t = prepare(img, 4096);
+        assert_eq!(t.size, UVec2::new(4, 2));
+        // 4x2, 2x1, 1x1
+        assert_eq!(t.mip_count, 3);
+        assert_eq!(t.data.len(), (8 + 2 + 1) * 4);
+        // Transparent texels become black after premultiplication.
+        assert_eq!(&t.data[8..12], &[0, 0, 0, 0]);
+        // Mip 1 texel 0 averages the opaque half.
+        assert_eq!(&t.data[32..36], &[200, 100, 50, 255]);
+        // 1x1 mip is half-covered.
+        assert_eq!(t.data[40 + 3], 128);
+    }
+
+    #[test]
+    fn prepare_caps_size() {
+        let t = prepare(RgbaImage::new(100, 50), 64);
+        assert_eq!(t.size, UVec2::new(64, 32));
+    }
+}

@@ -220,7 +220,10 @@ pub struct Pattern {
     pub rotation: f32,
     #[serde(default)]
     pub shape_rotation: f32,
-    #[serde(default = "one", deserialize_with = "variant::serde_vector2::deserialize")]
+    #[serde(
+        default = "one",
+        deserialize_with = "variant::serde_vector2::deserialize"
+    )]
     pub scale: Vec2,
     #[serde(deserialize_with = "variant::serde_vector2_array::deserialize")]
     pub points: Vec<Vec2>,
@@ -269,7 +272,10 @@ pub struct Portal {
     pub position: Vec2,
     #[serde(default)]
     pub rotation: f32,
-    #[serde(default = "one", deserialize_with = "variant::serde_vector2::deserialize")]
+    #[serde(
+        default = "one",
+        deserialize_with = "variant::serde_vector2::deserialize"
+    )]
     pub scale: Vec2,
     #[serde(default, deserialize_with = "variant::serde_opt_vector2::deserialize")]
     pub direction: Option<Vec2>,
@@ -300,7 +306,10 @@ pub struct PathNode {
     pub position: Vec2,
     #[serde(default)]
     pub rotation: f32,
-    #[serde(default = "one", deserialize_with = "variant::serde_vector2::deserialize")]
+    #[serde(
+        default = "one",
+        deserialize_with = "variant::serde_vector2::deserialize"
+    )]
     pub scale: Vec2,
     #[serde(deserialize_with = "variant::serde_vector2_array::deserialize")]
     pub edit_points: Vec<Vec2>,
@@ -335,7 +344,10 @@ pub struct Object {
     pub position: Vec2,
     #[serde(default)]
     pub rotation: f32,
-    #[serde(default = "one", deserialize_with = "variant::serde_vector2::deserialize")]
+    #[serde(
+        default = "one",
+        deserialize_with = "variant::serde_vector2::deserialize"
+    )]
     pub scale: Vec2,
     #[serde(default)]
     pub mirror: bool,
@@ -380,7 +392,10 @@ impl DdMap {
     pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
         let map: DdMap = serde_json::from_slice(bytes)?;
         if map.world.format != 3 {
-            return Err(Error::Unsupported(format!("map format {}", map.world.format)));
+            return Err(Error::Unsupported(format!(
+                "map format {}",
+                map.world.format
+            )));
         }
         Ok(map)
     }
@@ -461,7 +476,11 @@ mod tests {
     fn parses_minimal_map() {
         let map = DdMap::from_slice(MINI.as_bytes()).unwrap();
         assert_eq!(map.header.asset_manifest[0].id, "AB12");
-        assert!(map.header.asset_manifest[0].extra.contains_key("allow_3rd_party_mapping_software_to_read"));
+        assert!(
+            map.header.asset_manifest[0]
+                .extra
+                .contains_key("allow_3rd_party_mapping_software_to_read")
+        );
         assert_eq!(map.world.grid.as_ref().unwrap().color.a, 0x7f);
 
         let level = &map.world.levels[&0];
@@ -471,7 +490,15 @@ mod tests {
         let obj = &level.objects[0];
         assert_eq!(obj.position, Vec2::new(10.0, 20.5));
         assert_eq!(obj.scale, Vec2::new(0.5, 0.5));
-        assert_eq!(obj.custom_color, Some(Color { r: 0xf3, g: 0xa7, b: 0x68, a: 0xff }));
+        assert_eq!(
+            obj.custom_color,
+            Some(Color {
+                r: 0xf3,
+                g: 0xa7,
+                b: 0x68,
+                a: 0xff
+            })
+        );
         assert_eq!(obj.extra["future_field"], 7);
 
         let wall = &level.walls[0];
@@ -491,12 +518,18 @@ mod tests {
     #[test]
     fn rejects_other_formats() {
         let json = MINI.replace("\"format\": 3", "\"format\": 2");
-        assert!(matches!(DdMap::from_slice(json.as_bytes()), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            DdMap::from_slice(json.as_bytes()),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]
     fn pack_ids() {
-        assert_eq!(pack_id("res://packs/FA35OB01/textures/objects/a.png"), Some("FA35OB01"));
+        assert_eq!(
+            pack_id("res://packs/FA35OB01/textures/objects/a.png"),
+            Some("FA35OB01")
+        );
         assert_eq!(pack_id("res://textures/lights/soft.png"), None);
     }
 }

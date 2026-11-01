@@ -1,0 +1,392 @@
+//! Dungeondraft map -> Mappie document.
+
+use std::collections::BTreeSet;
+
+use dd_format::map as dd;
+use dd_format::variant::Vec2 as DdVec2;
+use glam::Vec2;
+
+use crate::*;
+
+/// Dungeondraft's fixed world units per grid cell.
+const DD_CELL_SIZE: f32 = 256.0;
+
+/// Converts a parsed Dungeondraft map. Returns the document plus warnings
+/// about anything that couldn't be carried over faithfully.
+pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<String>) {
+    let mut cx = Importer::default();
+    let world = &map.world;
+
+    let grid = Grid {
+        cell_size: DD_CELL_SIZE,
+        width: world.width,
+        height: world.height,
+        color: world
+            .grid
+            .as_ref()
+            .map_or(Color::rgba(0, 0, 0, 127), |g| g.color.into()),
+        texture: world.grid.as_ref().and_then(|g| g.texture.clone()),
+    };
+
+    // Seed with every id already in the file so freshly assigned ids can't collide.
+    for level in world.levels.values() {
+        cx.reserve_ids(level);
+    }
+    if let Some(n) = world
+        .extra
+        .get("next_node_id")
+        .and_then(|v| v.as_str())
+        .and_then(parse_node_id)
+    {
+        cx.next_id = cx.next_id.max(n);
+    }
+
+    let levels = world
+        .levels
+        .iter()
+        .map(|(&id, level)| cx.level(id, level, world))
+        .collect();
+
+    let mut unmodeled = BTreeSet::new();
+    unmodeled.extend(
+        world
+            .extra
+            .iter()
+            .filter(|(k, v)| !IGNORED_WORLD_KEYS.contains(&k.as_str()) && is_set(v))
+            .map(|(k, _)| k.clone()),
+    );
+    if !unmodeled.is_empty() {
+        cx.warn(format!(
+            "world settings not imported: {}",
+            Vec::from_iter(unmodeled).join(", ")
+        ));
+    }
+    let mods: Vec<_> = map
+        .mod_data
+        .iter()
+        .filter(|(_, v)| has_mod_data(v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if !mods.is_empty() {
+        cx.warn(format!("mod data not imported: {}", mods.join(", ")));
+    }
+
+    let doc = Document {
+        format: FORMAT_NAME.into(),
+        version: FORMAT_VERSION,
+        grid,
+        packs: map
+            .header
+            .asset_manifest
+            .iter()
+            .map(|p| PackRef {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                version: p.version.clone(),
+                author: p.author.clone(),
+            })
+            .collect(),
+        uses_default_assets: map.header.uses_default_assets,
+        next_id: cx.next_id,
+        levels,
+        imported_from: Some(ImportSource {
+            file_name: file_name.into(),
+            dungeondraft_build: map.header.creation_build.clone(),
+        }),
+    };
+    (doc, cx.warnings)
+}
+
+/// World keys that are Dungeondraft bookkeeping, not map content.
+const IGNORED_WORLD_KEYS: &[&str] = &[
+    "next_node_id",
+    "next_prefab_id",
+    "msi",
+    "trace_image_visible",
+];
+
+/// Mods often save empty containers (plus a color palette); only warn when
+/// there's real data.
+fn has_mod_data(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(m) => m.iter().any(|(k, v)| k != "palette" && has_mod_data(v)),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Null => false,
+        _ => true,
+    }
+}
+
+#[derive(Default)]
+struct Importer {
+    next_id: ElementId,
+    warnings: Vec<String>,
+}
+
+impl Importer {
+    fn warn(&mut self, msg: String) {
+        self.warnings.push(msg);
+    }
+
+    fn reserve_ids(&mut self, level: &dd::Level) {
+        let ids = level
+            .objects
+            .iter()
+            .map(|e| &e.node_id)
+            .chain(level.lights.iter().map(|e| &e.node_id))
+            .chain(level.paths.iter().map(|e| &e.node_id))
+            .chain(level.patterns.iter().map(|e| &e.node_id))
+            .chain(level.portals.iter().map(|e| &e.node_id))
+            .chain(level.walls.iter().flat_map(|w| {
+                std::iter::once(&w.node_id).chain(w.portals.iter().map(|p| &p.node_id))
+            }));
+        for id in ids.filter_map(|s| parse_node_id(s)) {
+            self.next_id = self.next_id.max(id + 1);
+        }
+    }
+
+    /// Dungeondraft node ids are hex strings; mint a new id if absent or bad.
+    fn id(&mut self, node_id: &str) -> ElementId {
+        parse_node_id(node_id).unwrap_or_else(|| {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        })
+    }
+
+    fn level(&mut self, id: i32, l: &dd::Level, world: &dd::World) -> Level {
+        let cells = (world.width * world.height) as usize;
+
+        let walls: Vec<Wall> = l
+            .walls
+            .iter()
+            .map(|w| Wall {
+                id: self.id(&w.node_id),
+                points: w.points.iter().map(v).collect(),
+                closed: w.closed_loop,
+                texture: w.texture.clone(),
+                color: w.color.into(),
+                kind: w.kind,
+                joint: w.joint,
+                normalize_uv: w.normalize_uv,
+                shadow: w.shadow,
+            })
+            .collect();
+
+        let mut portals: Vec<Portal> = l.portals.iter().map(|p| self.portal(p, None)).collect();
+        for (dd_wall, wall) in l.walls.iter().zip(&walls) {
+            for p in &dd_wall.portals {
+                let attach = WallAttachment {
+                    wall: wall.id,
+                    segment: p.point_index.unwrap_or(0),
+                    t: p.wall_distance.unwrap_or(0.5),
+                };
+                let portal = self.portal(p, Some(attach));
+                portals.push(portal);
+            }
+        }
+
+        let tiles = l.tiles.as_ref().map(|t| {
+            if t.cells.len() != cells {
+                self.warn(format!(
+                    "level {id}: tile grid has {} cells, expected {cells}",
+                    t.cells.len()
+                ));
+            }
+            Tiles {
+                cells: t.cells.clone(),
+                colors: t.colors.iter().map(|&c| c.into()).collect(),
+                tilesets: t.lookup.clone(),
+            }
+        });
+
+        let terrain = l.terrain.as_ref().and_then(|t| self.terrain(id, t, world));
+
+        // Kept wholesale; only warn about features the map actually uses.
+        let used: Vec<_> = l
+            .extra
+            .iter()
+            .filter(|(_, v)| has_content(v))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        if !used.is_empty() {
+            self.warn(format!(
+                "level {id}: not yet supported, kept for later: {}",
+                used.join(", ")
+            ));
+        }
+
+        Level {
+            id,
+            name: l.label.clone(),
+            ambient_light: l
+                .environment
+                .as_ref()
+                .map_or(Color::WHITE, |e| e.ambient_light.into()),
+            layers: l
+                .layers
+                .iter()
+                .map(|(&z, name)| Layer {
+                    z,
+                    name: name.clone(),
+                })
+                .collect(),
+            terrain,
+            tiles,
+            cave: l.cave.as_ref().map(|c| Cave {
+                dd_bitmap: c.bitmap.clone(),
+                dd_entrance_bitmap: c.entrance_bitmap.clone(),
+                ground_color: c.ground_color.into(),
+                wall_color: c.wall_color.into(),
+                texture: c.texture.clone(),
+            }),
+            patterns: l
+                .patterns
+                .iter()
+                .map(|p| Pattern {
+                    id: self.id(&p.node_id),
+                    transform: transform(p.position, p.rotation, p.scale),
+                    shape_rotation: p.shape_rotation,
+                    points: p.points.iter().map(v).collect(),
+                    layer: p.layer,
+                    color: p.color.into(),
+                    outline: p.outline,
+                    texture: p.texture.clone(),
+                })
+                .collect(),
+            walls,
+            portals,
+            paths: l
+                .paths
+                .iter()
+                .map(|p| PathElement {
+                    id: self.id(&p.node_id),
+                    transform: transform(p.position, p.rotation, p.scale),
+                    points: p.edit_points.iter().map(v).collect(),
+                    closed: p.closed_loop,
+                    smoothness: p.smoothness,
+                    texture: p.texture.clone(),
+                    width: p.width,
+                    layer: p.layer,
+                    fade_in: p.fade_in,
+                    fade_out: p.fade_out,
+                    grow: p.grow,
+                    shrink: p.shrink,
+                    block_light: p.block_light,
+                })
+                .collect(),
+            objects: l
+                .objects
+                .iter()
+                .map(|o| Object {
+                    id: self.id(&o.node_id),
+                    transform: transform(o.position, o.rotation, o.scale),
+                    mirror: o.mirror,
+                    texture: o.texture.clone(),
+                    layer: o.layer,
+                    shadow: o.shadow,
+                    block_light: o.block_light,
+                    custom_color: o.custom_color.map(Into::into),
+                })
+                .collect(),
+            lights: l
+                .lights
+                .iter()
+                .map(|li| Light {
+                    id: self.id(&li.node_id),
+                    position: v(&li.position),
+                    rotation: li.rotation,
+                    range: li.range,
+                    intensity: li.intensity,
+                    color: li.color.into(),
+                    texture: li.texture.clone(),
+                    shadows: li.shadows,
+                })
+                .collect(),
+            unmodeled: l.extra.clone(),
+        }
+    }
+
+    fn portal(&mut self, p: &dd::Portal, wall: Option<WallAttachment>) -> Portal {
+        Portal {
+            id: self.id(&p.node_id),
+            transform: transform(p.position, p.rotation, p.scale),
+            direction: p.direction.as_ref().map(v),
+            texture: p.texture.clone(),
+            radius: p.radius,
+            closed: p.closed,
+            wall,
+        }
+    }
+
+    fn terrain(&mut self, level: i32, t: &dd::Terrain, world: &dd::World) -> Option<Terrain> {
+        let slots: Vec<Option<AssetPath>> = t.textures()[..t.slot_count()]
+            .iter()
+            .map(|s| s.map(str::to_owned))
+            .collect();
+        let cells = (world.width * world.height) as usize;
+        // Dungeondraft stores 4x4 weight samples per cell, one byte per slot.
+        let samples_per_cell = 4;
+        let expected = cells * 16 * slots.len();
+        if t.splat.len() != expected {
+            self.warn(format!(
+                "level {level}: terrain weights are {} bytes, expected {expected} for {} slots; terrain dropped",
+                t.splat.len(),
+                slots.len()
+            ));
+            return None;
+        }
+        if !t.extra.is_empty() {
+            let keys: Vec<_> = t.extra.keys().cloned().collect();
+            self.warn(format!(
+                "level {level}: terrain settings not imported: {}",
+                keys.join(", ")
+            ));
+        }
+        Some(Terrain {
+            enabled: t.enabled,
+            smooth_blending: t.smooth_blending,
+            slots,
+            samples_per_cell,
+            weights: t.splat.clone(),
+        })
+    }
+}
+
+fn parse_node_id(s: &str) -> Option<ElementId> {
+    u64::from_str_radix(s, 16).ok()
+}
+
+fn v(p: &DdVec2) -> Vec2 {
+    Vec2::new(p.x, p.y)
+}
+
+fn transform(position: DdVec2, rotation: f32, scale: DdVec2) -> Transform {
+    Transform {
+        position: v(&position),
+        rotation,
+        scale: v(&scale),
+    }
+}
+
+/// False for null and empty containers.
+fn is_set(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::Null => false,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        _ => true,
+    }
+}
+
+/// True if a Dungeondraft value holds map content rather than just default
+/// settings: any non-empty list or Godot pool array, at any depth.
+fn has_content(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => m.values().any(has_content),
+        Value::String(s) => s.starts_with("Pool"),
+        _ => false,
+    }
+}

@@ -32,7 +32,12 @@ pub struct Color {
 }
 
 impl Color {
-    pub const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
+    pub const WHITE: Color = Color {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
 }
 
 impl Default for Color {
@@ -51,8 +56,18 @@ pub fn parse_color(s: &str) -> Result<Color, Error> {
             .ok_or_else(bad)
     };
     match hex.len() {
-        8 => Ok(Color { a: byte(0)?, r: byte(2)?, g: byte(4)?, b: byte(6)? }),
-        6 => Ok(Color { r: byte(0)?, g: byte(2)?, b: byte(4)?, a: 255 }),
+        8 => Ok(Color {
+            a: byte(0)?,
+            r: byte(2)?,
+            g: byte(4)?,
+            b: byte(6)?,
+        }),
+        6 => Ok(Color {
+            r: byte(0)?,
+            g: byte(2)?,
+            b: byte(4)?,
+            a: 255,
+        }),
         _ => Err(bad()),
     }
 }
@@ -71,7 +86,10 @@ fn args<'a>(s: &'a str, name: &str) -> Result<impl Iterator<Item = &'a str>, Err
 
 fn numbers<T: std::str::FromStr>(s: &str, name: &str) -> Result<Vec<T>, Error> {
     args(s, name)?
-        .map(|a| a.parse().map_err(|_| Error::Corrupt(format!("bad number {a:?} in {name}"))))
+        .map(|a| {
+            a.parse()
+                .map_err(|_| Error::Corrupt(format!("bad number {a:?} in {name}")))
+        })
         .collect()
 }
 
@@ -85,9 +103,13 @@ pub fn parse_vector2(s: &str) -> Result<Vec2, Error> {
 pub fn parse_vector2_array(s: &str) -> Result<Vec<Vec2>, Error> {
     let n = numbers::<f32>(s, "PoolVector2Array")?;
     if n.len() % 2 != 0 {
-        return Err(Error::Corrupt("PoolVector2Array has odd component count".into()));
+        return Err(Error::Corrupt(
+            "PoolVector2Array has odd component count".into(),
+        ));
     }
-    Ok(n.chunks_exact(2).map(|c| Vec2 { x: c[0], y: c[1] }).collect())
+    Ok(n.chunks_exact(2)
+        .map(|c| Vec2 { x: c[0], y: c[1] })
+        .collect())
 }
 
 pub fn parse_int_array(s: &str) -> Result<Vec<i32>, Error> {
@@ -163,16 +185,43 @@ mod tests {
 
     #[test]
     fn colors() {
-        assert_eq!(parse_color("7f000000").unwrap(), Color { r: 0, g: 0, b: 0, a: 0x7f });
-        assert_eq!(parse_color("ffffad58").unwrap(), Color { r: 0xff, g: 0xad, b: 0x58, a: 0xff });
-        assert_eq!(parse_color("#102030").unwrap(), Color { r: 0x10, g: 0x20, b: 0x30, a: 255 });
+        assert_eq!(
+            parse_color("7f000000").unwrap(),
+            Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0x7f
+            }
+        );
+        assert_eq!(
+            parse_color("ffffad58").unwrap(),
+            Color {
+                r: 0xff,
+                g: 0xad,
+                b: 0x58,
+                a: 0xff
+            }
+        );
+        assert_eq!(
+            parse_color("#102030").unwrap(),
+            Color {
+                r: 0x10,
+                g: 0x20,
+                b: 0x30,
+                a: 255
+            }
+        );
         assert!(parse_color("fff").is_err());
         assert!(parse_color("zzzzzzzz").is_err());
     }
 
     #[test]
     fn vectors() {
-        assert_eq!(parse_vector2("Vector2( 6138.67, -2302.44 )").unwrap(), Vec2::new(6138.67, -2302.44));
+        assert_eq!(
+            parse_vector2("Vector2( 6138.67, -2302.44 )").unwrap(),
+            Vec2::new(6138.67, -2302.44)
+        );
         assert_eq!(
             parse_vector2_array("PoolVector2Array( 0, 0, -1664, 256 )").unwrap(),
             [Vec2::new(0.0, 0.0), Vec2::new(-1664.0, 256.0)]
@@ -185,8 +234,14 @@ mod tests {
 
     #[test]
     fn pools() {
-        assert_eq!(parse_int_array("PoolIntArray( -1, 92, 5 )").unwrap(), [-1, 92, 5]);
-        assert_eq!(parse_byte_array("PoolByteArray( 135, 0, 255 )").unwrap(), [135, 0, 255]);
+        assert_eq!(
+            parse_int_array("PoolIntArray( -1, 92, 5 )").unwrap(),
+            [-1, 92, 5]
+        );
+        assert_eq!(
+            parse_byte_array("PoolByteArray( 135, 0, 255 )").unwrap(),
+            [135, 0, 255]
+        );
         assert!(parse_byte_array("PoolByteArray( 256 )").is_err());
     }
 }

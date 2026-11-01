@@ -78,7 +78,9 @@ fn remap_path(text: &str) -> Option<&str> {
         if !in_remap {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         let value = value.trim().trim_matches('"');
         match key.trim() {
             "path" => return Some(value),
@@ -123,11 +125,13 @@ source_file="res://textures/chair.png"
         let img = sample_image();
         let stex = build_webp_stex(&img);
         let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
 
         let mut gdim = b"GDIM\x03\0\0\0png".to_vec();
         gdim.extend_from_slice(&png);
-        let brush_import = "[remap]\nimporter=\"image\"\npath=\"res://.import/brush.png-1.image\"\n";
+        let brush_import =
+            "[remap]\nimporter=\"image\"\npath=\"res://.import/brush.png-1.image\"\n";
 
         let bytes = build_pck(&[
             ("res://textures/chair.png.import", IMPORT.as_bytes()),
@@ -141,12 +145,18 @@ source_file="res://textures/chair.png"
         assert_eq!(load(&pck, "res://textures/chair.png").unwrap(), img);
         assert_eq!(load(&pck, "res://packs/x/textures/table.png").unwrap(), img);
         assert_eq!(load(&pck, "res://brush.png").unwrap(), img);
-        assert!(matches!(load(&pck, "res://nope.png"), Err(Error::NotFound(p)) if p == "res://nope.png"));
+        assert!(
+            matches!(load(&pck, "res://nope.png"), Err(Error::NotFound(p)) if p == "res://nope.png")
+        );
 
         let paths: Vec<_> = texture_paths(&pck).collect();
         assert_eq!(
             paths,
-            ["res://textures/chair.png", "res://packs/x/textures/table.png", "res://brush.png"]
+            [
+                "res://textures/chair.png",
+                "res://packs/x/textures/table.png",
+                "res://brush.png"
+            ]
         );
     }
 }

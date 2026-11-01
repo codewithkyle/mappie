@@ -97,9 +97,16 @@ impl Pck {
             let mut md5 = [0u8; 16];
             r.read_exact(&mut md5)?;
             if offset.checked_add(size).is_none_or(|end| end > file_len) {
-                return Err(Error::Corrupt(format!("entry {path} extends past end of file")));
+                return Err(Error::Corrupt(format!(
+                    "entry {path} extends past end of file"
+                )));
             }
-            entries.push(Entry { path, offset, size, md5 });
+            entries.push(Entry {
+                path,
+                offset,
+                size,
+                md5,
+            });
         }
         drop(r);
 
@@ -108,7 +115,14 @@ impl Pck {
             .enumerate()
             .map(|(i, e)| (e.path.clone(), i))
             .collect();
-        Ok(Self { file, file_path, pack_version, engine, entries, by_path })
+        Ok(Self {
+            file,
+            file_path,
+            pack_version,
+            engine,
+            entries,
+            by_path,
+        })
     }
 
     pub fn file_path(&self) -> &Path {
@@ -139,7 +153,9 @@ impl Pck {
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>, Error> {
-        let entry = self.entry(path).ok_or_else(|| Error::NotFound(path.to_string()))?;
+        let entry = self
+            .entry(path)
+            .ok_or_else(|| Error::NotFound(path.to_string()))?;
         self.read_entry(entry)
     }
 }
@@ -197,7 +213,10 @@ pub(crate) mod tests {
         header.extend_from_slice(&(files.len() as u32).to_le_bytes());
 
         // Index size is needed up front to compute absolute data offsets.
-        let index_len: usize = files.iter().map(|(p, _)| 4 + padded(p.len()) + 8 + 8 + 16).sum();
+        let index_len: usize = files
+            .iter()
+            .map(|(p, _)| 4 + padded(p.len()) + 8 + 8 + 16)
+            .sum();
         let mut offset = (header.len() + index_len) as u64;
         let mut index = Vec::new();
         for (path, data) in files {
@@ -239,7 +258,14 @@ pub(crate) mod tests {
         let path = write_temp("basic.pck", &bytes);
         let pck = Pck::open(&path).unwrap();
 
-        assert_eq!(pck.engine, EngineVersion { major: 3, minor: 4, patch: 2 });
+        assert_eq!(
+            pck.engine,
+            EngineVersion {
+                major: 3,
+                minor: 4,
+                patch: 2
+            }
+        );
         assert_eq!(pck.entries().len(), 2);
         assert_eq!(pck.read("res://pack.json").unwrap(), b"{\"name\":\"x\"}");
         assert_eq!(pck.read("textures/a.png").unwrap(), b"abc");

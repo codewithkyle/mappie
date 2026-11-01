@@ -1,0 +1,317 @@
+//! The Mappie document model and `.mappie` file format.
+//!
+//! Modeled on Dungeondraft's map structure so imports are lossless for
+//! everything we understand, but owned by us: new features (lighting,
+//! shadows...) add fields here rather than living in a sidecar.
+//!
+//! Asset references stay as Dungeondraft `res://` paths so they resolve
+//! against the same asset packs.
+
+mod color;
+mod import;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use glam::Vec2;
+use serde::{Deserialize, Serialize};
+
+pub use color::Color;
+pub use import::import_dungeondraft;
+
+pub const FORMAT_NAME: &str = "mappie";
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Unique within a document. Imported elements keep Dungeondraft's node id.
+pub type ElementId = u64;
+
+/// A `res://` asset path, e.g. `res://packs/FA35OB01/textures/objects/chair.png`.
+pub type AssetPath = String;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("not a mappie file")]
+    NotMappie,
+    #[error("mappie file version {0} is newer than this build supports ({FORMAT_VERSION})")]
+    TooNew(u32),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Document {
+    pub format: String,
+    pub version: u32,
+    pub grid: Grid,
+    /// Asset packs the map uses.
+    pub packs: Vec<PackRef>,
+    pub uses_default_assets: bool,
+    pub next_id: ElementId,
+    pub levels: Vec<Level>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<ImportSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportSource {
+    pub file_name: String,
+    pub dungeondraft_build: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grid {
+    /// World units (pixels at 100% zoom) per grid cell.
+    pub cell_size: f32,
+    /// Map size in cells.
+    pub width: u32,
+    pub height: u32,
+    pub color: Color,
+    #[serde(default)]
+    pub texture: Option<AssetPath>,
+}
+
+impl Grid {
+    pub fn world_size(&self) -> Vec2 {
+        Vec2::new(self.width as f32, self.height as f32) * self.cell_size
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackRef {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Level {
+    pub id: i32,
+    pub name: String,
+    pub ambient_light: Color,
+    pub layers: Vec<Layer>,
+    pub terrain: Option<Terrain>,
+    pub tiles: Option<Tiles>,
+    pub cave: Option<Cave>,
+    pub patterns: Vec<Pattern>,
+    pub walls: Vec<Wall>,
+    /// All doors/windows, freestanding or attached to a wall.
+    pub portals: Vec<Portal>,
+    pub paths: Vec<PathElement>,
+    pub objects: Vec<Object>,
+    pub lights: Vec<Light>,
+    /// Dungeondraft level data we don't model yet (roofs, text, water...),
+    /// carried along so a later version can still use it.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub unmodeled: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Elements draw in ascending layer order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Layer {
+    pub z: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transform {
+    pub position: Vec2,
+    /// Radians, clockwise (y points down).
+    pub rotation: f32,
+    pub scale: Vec2,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            position: Vec2::ZERO,
+            rotation: 0.0,
+            scale: Vec2::ONE,
+        }
+    }
+}
+
+/// Splat-blended terrain covering the whole map.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Terrain {
+    pub enabled: bool,
+    pub smooth_blending: bool,
+    /// Texture per slot; weight channel `i` blends `slots[i]`.
+    pub slots: Vec<Option<AssetPath>>,
+    /// Weight samples per grid cell along each axis.
+    pub samples_per_cell: u32,
+    /// Row-major `(width * spc) x (height * spc)` samples, `slots.len()`
+    /// interleaved bytes each.
+    #[serde(with = "base64_bytes")]
+    pub weights: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tiles {
+    /// Row-major per grid cell: key into `tilesets`, or -1 for empty.
+    pub cells: Vec<i32>,
+    pub colors: Vec<Color>,
+    pub tilesets: BTreeMap<i32, AssetPath>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cave {
+    /// Dungeondraft's encoding, not yet decoded.
+    #[serde(with = "base64_bytes")]
+    pub dd_bitmap: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    pub dd_entrance_bitmap: Vec<u8>,
+    pub ground_color: Color,
+    pub wall_color: Color,
+    pub texture: Option<AssetPath>,
+}
+
+/// A textured polygon (floors, rugs...).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pattern {
+    pub id: ElementId,
+    pub transform: Transform,
+    pub shape_rotation: f32,
+    /// Polygon in local space.
+    pub points: Vec<Vec2>,
+    pub layer: i32,
+    pub color: Color,
+    pub outline: bool,
+    pub texture: AssetPath,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Wall {
+    pub id: ElementId,
+    /// World-space polyline.
+    pub points: Vec<Vec2>,
+    pub closed: bool,
+    pub texture: AssetPath,
+    pub color: Color,
+    /// Dungeondraft wall type / joint style (meaning TBD).
+    pub kind: u32,
+    pub joint: u32,
+    pub normalize_uv: bool,
+    pub shadow: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Portal {
+    pub id: ElementId,
+    pub transform: Transform,
+    pub direction: Option<Vec2>,
+    pub texture: AssetPath,
+    pub radius: f32,
+    pub closed: bool,
+    pub wall: Option<WallAttachment>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WallAttachment {
+    pub wall: ElementId,
+    /// Index of the wall segment (from `points[segment]` to the next point).
+    pub segment: u32,
+    /// 0..1 along that segment.
+    pub t: f32,
+}
+
+/// A textured spline (roads, rivers, fences...).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathElement {
+    pub id: ElementId,
+    pub transform: Transform,
+    /// Control points relative to `transform`.
+    pub points: Vec<Vec2>,
+    pub closed: bool,
+    pub smoothness: f32,
+    pub texture: AssetPath,
+    pub width: f32,
+    pub layer: i32,
+    pub fade_in: bool,
+    pub fade_out: bool,
+    pub grow: bool,
+    pub shrink: bool,
+    pub block_light: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Object {
+    pub id: ElementId,
+    pub transform: Transform,
+    pub mirror: bool,
+    pub texture: AssetPath,
+    pub layer: i32,
+    pub shadow: bool,
+    pub block_light: bool,
+    pub custom_color: Option<Color>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Light {
+    pub id: ElementId,
+    pub position: Vec2,
+    pub rotation: f32,
+    /// Radius in grid cells.
+    pub range: f32,
+    pub intensity: f32,
+    pub color: Color,
+    pub texture: AssetPath,
+    pub shadows: bool,
+}
+
+impl Document {
+    pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
+        #[derive(Deserialize)]
+        struct Probe {
+            format: Option<String>,
+            version: Option<u32>,
+        }
+        let probe: Probe = serde_json::from_slice(bytes)?;
+        if probe.format.as_deref() != Some(FORMAT_NAME) {
+            return Err(Error::NotMappie);
+        }
+        match probe.version {
+            Some(v) if v > FORMAT_VERSION => Err(Error::TooNew(v)),
+            _ => Ok(serde_json::from_slice(bytes)?),
+        }
+    }
+
+    pub fn to_json(&self) -> Result<Vec<u8>, Error> {
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::from_json(&std::fs::read(path)?)
+    }
+
+    /// Writes via a temp file + rename so a crash never leaves a half-written map.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path = path.as_ref();
+        let tmp = path.with_extension("mappie.tmp");
+        std::fs::write(&tmp, self.to_json()?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+mod base64_bytes {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(d)?;
+        STANDARD.decode(s).map_err(serde::de::Error::custom)
+    }
+}
