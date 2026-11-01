@@ -17,7 +17,7 @@ use mappie_doc::{Document, Level};
 use wgpu::util::DeviceExt;
 
 use mesh::{Batch, Vertex};
-use textures::{TextureCache, Wrap};
+use textures::{TextureCache, TextureKind, Wrap};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -222,6 +222,16 @@ impl Renderer {
                 texture_entry(4),
                 sampler_entry(5),
                 sampler_entry(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let terrain_shader = shader("terrain", include_str!("shaders/terrain.wgsl"));
@@ -322,12 +332,28 @@ impl Renderer {
             return LoadReport::default();
         };
 
-        let paths = level_textures(level);
-        let failed = self
-            .textures
-            .load_all(device, queue, assets, paths.iter().copied());
+        let sprites = sprite_textures(level);
+        let terrain_slots: BTreeSet<&str> = level
+            .terrain
+            .iter()
+            .flat_map(|t| t.slots.iter().flatten().map(String::as_str))
+            .collect();
+        let mut failed = self.textures.load_all(
+            device,
+            queue,
+            assets,
+            TextureKind::Color,
+            sprites.iter().copied(),
+        );
+        failed.extend(self.textures.load_all(
+            device,
+            queue,
+            assets,
+            TextureKind::Data,
+            terrain_slots.iter().copied(),
+        ));
 
-        let mesh = mesh::build_level(level, |p| self.textures.size(p));
+        let mesh = mesh::build_level(level, |p| self.textures.size(TextureKind::Color, p));
         // wgpu rejects zero-sized buffers; keep one dummy element.
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene vertices"),
@@ -366,7 +392,7 @@ impl Renderer {
             grid_color: [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a],
         });
         LoadReport {
-            textures: paths.len(),
+            textures: sprites.len() + terrain_slots.len(),
             failed,
             elapsed: start.elapsed(),
         }
@@ -408,8 +434,13 @@ impl Renderer {
             &rgba,
         );
         let splat_view = splat.create_view(&Default::default());
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain params"),
+            contents: bytemuck::cast_slice(&[u32::from(terrain.smooth_blending), 0, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let slot_view = |i: usize| match terrain.slots.get(i).and_then(|s| s.as_deref()) {
-            Some(path) => &self.textures.get_or_missing(path).view,
+            Some(path) => &self.textures.get_or_missing(TextureKind::Data, path).view,
             None => &self.textures.neutral.view,
         };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -443,6 +474,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(self.textures.sampler(Wrap::Repeat)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: params.as_entire_binding(),
                 },
             ],
         })
@@ -506,7 +541,9 @@ impl Renderer {
         pass.set_vertex_buffer(0, scene.vertices.slice(..));
         pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
         for batch in &scene.batches {
-            let tex = self.textures.get_or_missing(&batch.texture);
+            let tex = self
+                .textures
+                .get_or_missing(TextureKind::Color, &batch.texture);
             pass.set_bind_group(1, tex.bind_group(batch.wrap), &[]);
             pass.draw_indexed(batch.indices.clone(), 0, 0..1);
         }
@@ -569,17 +606,14 @@ impl Renderer {
     }
 }
 
-/// Every texture a level draws.
-fn level_textures(level: &Level) -> BTreeSet<&str> {
+/// Every texture a level draws as a sprite (everything but terrain).
+fn sprite_textures(level: &Level) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     out.extend(level.patterns.iter().map(|p| p.texture.as_str()));
     out.extend(level.paths.iter().map(|p| p.texture.as_str()));
     out.extend(level.objects.iter().map(|o| o.texture.as_str()));
     out.extend(level.walls.iter().map(|w| w.texture.as_str()));
     out.extend(level.portals.iter().map(|p| p.texture.as_str()));
-    if let Some(t) = &level.terrain {
-        out.extend(t.slots.iter().flatten().map(String::as_str));
-    }
     out
 }
 

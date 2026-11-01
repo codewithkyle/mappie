@@ -3,6 +3,8 @@
 use std::ops::Range;
 
 use glam::{UVec2, Vec2};
+#[cfg(test)]
+use mappie_doc::WallAttachment;
 use mappie_doc::{Color, Level, Object, PathElement, Pattern, Portal, Transform, Wall};
 
 use crate::textures::Wrap;
@@ -36,6 +38,9 @@ const MISSING_SIZE: UVec2 = UVec2::new(256, 256);
 /// Draw-order layer for walls and portals. Dungeondraft's "Above Walls"
 /// layer is 700 and user layers top out at 400, so walls sit in between.
 const WALL_LAYER: i32 = 600;
+
+/// Pieces of wall shorter than this (world units) around a gap are dropped.
+const GAP_EPSILON: f32 = 0.01;
 
 /// Samples per segment when smoothing paths.
 const PATH_SUBDIVISIONS: usize = 8;
@@ -84,7 +89,7 @@ pub fn build_level(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) 
                 let tex = size(&o.texture);
                 mesh.quad(&o.texture, &o.transform, tex, o.mirror, Color::WHITE);
             }
-            Item::Wall(w) => wall(&mut mesh, w, size(&w.texture)),
+            Item::Wall(w) => wall(&mut mesh, w, &level.portals, size(&w.texture)),
             Item::Portal(p) => {
                 let mut t = p.transform;
                 if let Some(dir) = p.direction {
@@ -169,7 +174,10 @@ impl SceneMesh {
     }
 
     /// A ribbon along `points`: `u` runs along the length (one repeat every
-    /// `repeat_len` world units), `v` goes 0..1 across `width`.
+    /// `repeat_len` world units), `v` goes 0..1 across `width`. `gaps` are
+    /// sorted, non-overlapping `(start, end)` distances along the ribbon that
+    /// are left open (e.g. for doors); they get square ends, not miters.
+    #[allow(clippy::too_many_arguments)]
     fn strip(
         &mut self,
         texture: &str,
@@ -178,6 +186,7 @@ impl SceneMesh {
         width: f32,
         repeat_len: f32,
         tint: Color,
+        gaps: &[(f32, f32)],
     ) {
         let mut pts: Vec<Vec2> = points.to_vec();
         pts.dedup_by(|a, b| a.distance_squared(*b) < 1e-6);
@@ -192,57 +201,80 @@ impl SceneMesh {
         let half = width * 0.5;
         let n = pts.len();
         let looped = closed && n > 3;
-        let base = self.vertices.len() as u32;
-        let mut length = 0.0;
-        for i in 0..n {
-            if i > 0 {
-                length += pts[i].distance(pts[i - 1]);
-            }
-            // Incoming/outgoing directions; at loop seams use the wrap-around neighbor.
-            let prev = if i > 0 {
-                Some(pts[i - 1])
-            } else if looped {
-                Some(pts[n - 2])
-            } else {
-                None
-            };
-            let next = if i + 1 < n {
-                Some(pts[i + 1])
-            } else if looped {
-                Some(pts[1])
-            } else {
-                None
-            };
-            let d_in = prev.map(|p| (pts[i] - p).normalize_or_zero());
-            let d_out = next.map(|q| (q - pts[i]).normalize_or_zero());
-            let (normal, miter) = match (d_in, d_out) {
-                (Some(a), Some(b)) => {
-                    let tangent = (a + b).normalize_or(b);
-                    let normal = tangent.perp();
-                    // Lengthen the offset at corners so edges stay parallel,
-                    // capped so sharp angles don't spike.
-                    let scale = 1.0 / normal.dot(b.perp()).max(0.25);
-                    (normal, scale)
+
+        // Offset of each joint's edge vertices from the centerline (mitered).
+        let offsets: Vec<Vec2> = (0..n)
+            .map(|i| {
+                // Incoming/outgoing directions; at loop seams use the wrap-around neighbor.
+                let prev = if i > 0 {
+                    Some(pts[i - 1])
+                } else if looped {
+                    Some(pts[n - 2])
+                } else {
+                    None
+                };
+                let next = if i + 1 < n {
+                    Some(pts[i + 1])
+                } else if looped {
+                    Some(pts[1])
+                } else {
+                    None
+                };
+                let d_in = prev.map(|p| (pts[i] - p).normalize_or_zero());
+                let d_out = next.map(|q| (q - pts[i]).normalize_or_zero());
+                match (d_in, d_out) {
+                    (Some(a), Some(b)) => {
+                        let normal = (a + b).normalize_or(b).perp();
+                        // Lengthen the offset at corners so edges stay parallel,
+                        // capped so sharp angles don't spike.
+                        normal * half / normal.dot(b.perp()).max(0.25)
+                    }
+                    (Some(d), None) | (None, Some(d)) => d.perp() * half,
+                    (None, None) => Vec2::Y * half,
                 }
-                (Some(d), None) | (None, Some(d)) => (d.perp(), 1.0),
-                (None, None) => (Vec2::Y, 1.0),
-            };
-            let u = length / repeat_len;
-            let offset = normal * half * miter;
-            self.vertices.push(Vertex {
-                pos: (pts[i] - offset).into(),
-                uv: [u, 0.0],
-                color,
-            });
-            self.vertices.push(Vertex {
-                pos: (pts[i] + offset).into(),
-                uv: [u, 1.0],
-                color,
-            });
-        }
-        for i in 0..(n as u32 - 1) {
-            let a = base + i * 2;
-            self.indices.extend([a, a + 1, a + 3, a, a + 3, a + 2]);
+            })
+            .collect();
+
+        // Each segment gets its own four vertices. `u` is distance along the
+        // segment's direction, so mitered (trapezoid) ends cut the texture
+        // cleanly instead of shearing it across the quad's diagonal.
+        let mut length = 0.0;
+        for i in 0..n - 1 {
+            let (a, b) = (pts[i], pts[i + 1]);
+            let seg_len = a.distance(b);
+            let dir = (b - a) / seg_len.max(1e-6);
+            let square = dir.perp() * half;
+            for (d0, d1) in subtract_gaps(length, length + seg_len, gaps) {
+                let (d0, d1) = (d0 - length, d1 - length);
+                // Joints keep their miter; cuts at a gap are square.
+                let start = if d0 <= GAP_EPSILON {
+                    offsets[i]
+                } else {
+                    square
+                };
+                let end = if d1 >= seg_len - GAP_EPSILON {
+                    offsets[i + 1]
+                } else {
+                    square
+                };
+                let (p0, p1) = (a + dir * d0, a + dir * d1);
+                let base = self.vertices.len() as u32;
+                for (p, v) in [
+                    (p0 - start, 0.0),
+                    (p0 + start, 1.0),
+                    (p1 - end, 0.0),
+                    (p1 + end, 1.0),
+                ] {
+                    let u = (length + (p - a).dot(dir)) / repeat_len;
+                    self.vertices.push(Vertex {
+                        pos: p.into(),
+                        uv: [u, v],
+                        color,
+                    });
+                }
+                self.indices.extend([0, 1, 3, 0, 3, 2].map(|k| base + k));
+            }
+            length += seg_len;
         }
         self.end();
     }
@@ -294,14 +326,66 @@ fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
         p.width,
         repeat_len,
         Color::WHITE,
+        &[],
     );
 }
 
-fn wall(mesh: &mut SceneMesh, w: &Wall, tex_size: Vec2) {
+fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
+    if w.points.len() < 2 {
+        return;
+    }
+    // Distance along the wall at the start of each segment, in the original
+    // point order that portal attachments refer to.
+    let mut seg_start = vec![0.0];
+    let segments = w.points.len() - 1 + usize::from(w.closed && w.points.len() > 2);
+    for i in 0..segments {
+        let (a, b) = (w.points[i], w.points[(i + 1) % w.points.len()]);
+        seg_start.push(seg_start[i] + a.distance(b));
+    }
+    let mut gaps: Vec<(f32, f32)> = portals
+        .iter()
+        .filter_map(|p| {
+            let at = p.wall.filter(|at| at.wall == w.id)?;
+            let i = at.segment as usize;
+            if i >= segments {
+                return None;
+            }
+            let center = seg_start[i] + (seg_start[i + 1] - seg_start[i]) * at.t;
+            Some((center - p.radius, center + p.radius))
+        })
+        .collect();
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Merge overlapping openings.
+    let mut merged: Vec<(f32, f32)> = Vec::with_capacity(gaps.len());
+    for g in gaps {
+        match merged.last_mut() {
+            Some(last) if g.0 <= last.1 => last.1 = last.1.max(g.1),
+            _ => merged.push(g),
+        }
+    }
     // Walls draw at the texture's native thickness, repeating along their length.
     mesh.strip(
-        &w.texture, &w.points, w.closed, tex_size.y, tex_size.x, w.color,
+        &w.texture, &w.points, w.closed, tex_size.y, tex_size.x, w.color, &merged,
     );
+}
+
+/// Parts of `start..end` not covered by `gaps` (sorted, non-overlapping).
+fn subtract_gaps(start: f32, end: f32, gaps: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    let mut cursor = start;
+    for &(g0, g1) in gaps {
+        if g1 <= cursor || g0 >= end {
+            continue;
+        }
+        if g0 > cursor + GAP_EPSILON {
+            out.push((cursor, g0));
+        }
+        cursor = cursor.max(g1);
+    }
+    if end > cursor + GAP_EPSILON {
+        out.push((cursor, end));
+    }
+    out
 }
 
 /// Uniform Catmull-Rom through every point.
@@ -431,6 +515,63 @@ mod tests {
         assert_eq!(mesh.vertices[2].uv, [2.0, 0.0]);
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.batches[0].wrap, Wrap::RepeatU);
+    }
+
+    #[test]
+    fn portals_cut_their_wall() {
+        // An L-shaped wall with a door in the middle of its second segment.
+        let wall = Wall {
+            id: 7,
+            points: vec![Vec2::ZERO, Vec2::new(200.0, 0.0), Vec2::new(200.0, 400.0)],
+            closed: false,
+            texture: "w".into(),
+            color: Color::WHITE,
+            kind: 0,
+            joint: 0,
+            normalize_uv: false,
+            shadow: false,
+        };
+        let door = |wall| Portal {
+            id: 8,
+            transform: Transform::default(),
+            direction: None,
+            texture: "door".into(),
+            radius: 50.0,
+            closed: false,
+            wall: Some(WallAttachment {
+                wall,
+                segment: 1,
+                t: 0.5,
+            }),
+        };
+        let level = Level {
+            walls: vec![wall],
+            // The second door belongs to another wall and must not cut this one.
+            portals: vec![door(7), door(99)],
+            ..Default::default()
+        };
+        let mesh = build_level(&level, |_| Some(UVec2::new(100, 20)));
+        let wall_verts: Vec<Vec2> = mesh.vertices[..12].iter().map(|v| v.pos.into()).collect();
+        // First segment untouched, second split at 150 and 250.
+        assert_eq!(wall_verts[2], Vec2::new(210.0, -10.0)); // mitered corner
+        assert_eq!(wall_verts[3], Vec2::new(190.0, 10.0));
+        assert_eq!(wall_verts[6], Vec2::new(210.0, 150.0));
+        assert_eq!(wall_verts[7], Vec2::new(190.0, 150.0));
+        assert_eq!(wall_verts[8], Vec2::new(210.0, 250.0));
+        // `u` keeps running across the gap: 200 + 150 = 350 world units.
+        assert!((mesh.vertices[8].uv[0] - 4.5).abs() < 1e-4);
+        // Two portal quads follow the three wall pieces.
+        assert_eq!(mesh.vertices.len(), 12 + 8);
+    }
+
+    #[test]
+    fn subtract_gaps_splits_and_clips() {
+        assert_eq!(subtract_gaps(0.0, 10.0, &[]), [(0.0, 10.0)]);
+        assert_eq!(
+            subtract_gaps(0.0, 10.0, &[(-5.0, 2.0), (4.0, 6.0)]),
+            [(2.0, 4.0), (6.0, 10.0)]
+        );
+        assert!(subtract_gaps(0.0, 10.0, &[(-1.0, 11.0)]).is_empty());
     }
 
     #[test]

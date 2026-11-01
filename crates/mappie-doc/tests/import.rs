@@ -72,6 +72,28 @@ fn imports_mini_map() {
 }
 
 #[test]
+fn portals_snap_to_their_wall_position() {
+    // `wall_distance` is stale for the first portal (the wall was split after
+    // it was placed); the second sits exactly on a corner.
+    let json = r#"{"header": {}, "world": {"format": 3, "width": 2, "height": 1, "levels": {"0": {
+        "walls": [{"points": "PoolVector2Array( 0, 0, 256, 0, 512, 0, 512, 256 )",
+                   "texture": "res://w.png", "node_id": "11", "portals": [
+            {"position": "Vector2( 384, 0 )", "texture": "res://d.png",
+             "point_index": 0, "wall_distance": 0.75, "node_id": "12"},
+            {"position": "Vector2( 512, 0 )", "texture": "res://d.png",
+             "point_index": 2, "wall_distance": 2.0, "node_id": "13"}]}]
+    }}}}"#;
+    let dd = DdMap::from_slice(json.as_bytes()).unwrap();
+    let (doc, _) = import_dungeondraft(&dd, "portals.dungeondraft_map");
+    let attach: Vec<_> = doc.levels[0]
+        .portals
+        .iter()
+        .map(|p| p.wall.map(|a| (a.wall, a.segment, a.t)))
+        .collect();
+    assert_eq!(attach, [Some((0x11, 1, 0.5)), Some((0x11, 2, 0.0))]);
+}
+
+#[test]
 fn bad_terrain_size_is_dropped_with_warning() {
     let dd = DdMap::from_slice(MINI.as_bytes()).unwrap();
     let (doc, warnings) = import_dungeondraft(&dd, "mini");

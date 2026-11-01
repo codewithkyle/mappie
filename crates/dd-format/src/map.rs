@@ -282,12 +282,14 @@ pub struct Portal {
     pub texture: String,
     #[serde(default)]
     pub radius: f32,
-    /// Index of the wall segment this portal sits on.
+    /// Index of the wall segment this portal sits on. Can be stale after
+    /// the wall is edited.
     #[serde(default)]
     pub point_index: Option<u32>,
     #[serde(default)]
     pub wall_id: Option<String>,
-    /// 0..1 along the wall segment.
+    /// Position along the wall in segments: 2.5 is halfway along segment 2.
+    /// Can be stale after the wall is edited; `position` is authoritative.
     #[serde(default)]
     pub wall_distance: Option<f32>,
     #[serde(default)]

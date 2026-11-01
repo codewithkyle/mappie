@@ -175,10 +175,9 @@ impl Importer {
         let mut portals: Vec<Portal> = l.portals.iter().map(|p| self.portal(p, None)).collect();
         for (dd_wall, wall) in l.walls.iter().zip(&walls) {
             for p in &dd_wall.portals {
-                let attach = WallAttachment {
-                    wall: wall.id,
-                    segment: p.point_index.unwrap_or(0),
-                    t: p.wall_distance.unwrap_or(0.5),
+                let Some(attach) = attach_to_wall(wall, v(&p.position), p.wall_distance) else {
+                    self.warn(format!("level {id}: portal on a wall with no segments"));
+                    continue;
                 };
                 let portal = self.portal(p, Some(attach));
                 portals.push(portal);
@@ -350,6 +349,38 @@ impl Importer {
             weights: t.splat.clone(),
         })
     }
+}
+
+/// Finds where `pos` sits on `wall`. Dungeondraft's own `wall_distance`
+/// and `point_index` aren't updated when a wall is edited, so the portal's
+/// position decides; `wall_distance` only breaks ties (e.g. at corners).
+fn attach_to_wall(wall: &Wall, pos: Vec2, wall_distance: Option<f32>) -> Option<WallAttachment> {
+    let n = wall.points.len();
+    let segments = if wall.closed && n > 2 {
+        n
+    } else {
+        n.saturating_sub(1)
+    };
+    let hint = wall_distance.map(|d| d.floor() as isize);
+    (0..segments)
+        .map(|i| {
+            let (a, b) = (wall.points[i], wall.points[(i + 1) % n]);
+            let ab = b - a;
+            let t = ((pos - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            let dist = pos.distance(a + ab * t);
+            let miss = hint.map_or(0, |h| (h - i as isize).unsigned_abs());
+            (i, t, dist, miss)
+        })
+        // Within half a unit counts as on the segment.
+        .min_by(|x, y| {
+            let key = |d: f32| (d * 2.0).round();
+            key(x.2).total_cmp(&key(y.2)).then(x.3.cmp(&y.3))
+        })
+        .map(|(i, t, _, _)| WallAttachment {
+            wall: wall.id,
+            segment: i as u32,
+            t,
+        })
 }
 
 fn parse_node_id(s: &str) -> Option<ElementId> {

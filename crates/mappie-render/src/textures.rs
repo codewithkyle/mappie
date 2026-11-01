@@ -23,6 +23,15 @@ pub enum Wrap {
 
 const WRAPS: [Wrap; 3] = [Wrap::Clamp, Wrap::Repeat, Wrap::RepeatU];
 
+/// How a texture's alpha channel is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureKind {
+    /// Alpha is coverage; stored premultiplied.
+    Color,
+    /// Alpha is data (terrain textures keep a height map there); stored as-is.
+    Data,
+}
+
 pub struct GpuTexture {
     pub size: UVec2,
     pub view: wgpu::TextureView,
@@ -46,7 +55,7 @@ pub struct PreparedTexture {
 pub struct TextureCache {
     pub layout: wgpu::BindGroupLayout,
     samplers: [wgpu::Sampler; 3],
-    textures: HashMap<String, GpuTexture>,
+    textures: HashMap<(TextureKind, String), GpuTexture>,
     /// Magenta checker for assets that couldn't be found or decoded.
     pub missing: GpuTexture,
     /// Mid-gray, for unused slots.
@@ -92,7 +101,7 @@ impl TextureCache {
             &layout,
             &samplers,
             "missing",
-            &prepare(checker, 64),
+            &prepare(checker, 64, TextureKind::Color),
         );
         let neutral = upload(
             device,
@@ -100,7 +109,7 @@ impl TextureCache {
             &layout,
             &samplers,
             "neutral",
-            &prepare(gray, 4),
+            &prepare(gray, 4, TextureKind::Color),
         );
         Self {
             layout,
@@ -115,17 +124,17 @@ impl TextureCache {
         &self.samplers[WRAPS.iter().position(|&w| w == wrap).unwrap()]
     }
 
-    pub fn get(&self, path: &str) -> Option<&GpuTexture> {
-        self.textures.get(path)
+    pub fn get(&self, kind: TextureKind, path: &str) -> Option<&GpuTexture> {
+        self.textures.get(&(kind, path.to_owned()))
     }
 
     /// The texture for `path`, or the missing-texture checker.
-    pub fn get_or_missing(&self, path: &str) -> &GpuTexture {
-        self.textures.get(path).unwrap_or(&self.missing)
+    pub fn get_or_missing(&self, kind: TextureKind, path: &str) -> &GpuTexture {
+        self.get(kind, path).unwrap_or(&self.missing)
     }
 
-    pub fn size(&self, path: &str) -> Option<UVec2> {
-        self.textures.get(path).map(|t| t.size)
+    pub fn size(&self, kind: TextureKind, path: &str) -> Option<UVec2> {
+        self.get(kind, path).map(|t| t.size)
     }
 
     /// Loads every path not already cached. Decoding runs on all cores.
@@ -135,11 +144,12 @@ impl TextureCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         assets: &AssetLibrary,
+        kind: TextureKind,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> Vec<(String, String)> {
         let todo: Vec<&str> = paths
             .into_iter()
-            .filter(|p| !self.textures.contains_key(*p))
+            .filter(|p| self.get(kind, p).is_none())
             .collect();
         let max_dim = device.limits().max_texture_dimension_2d;
 
@@ -154,7 +164,7 @@ impl TextureCache {
                         let Some(&path) = todo.get(i) else { break };
                         let result = assets
                             .load_image(path)
-                            .map(|img| prepare(img, max_dim))
+                            .map(|img| prepare(img, max_dim, kind))
                             .map_err(|e| e.to_string());
                         results.lock().unwrap().push((path, result));
                     }
@@ -167,7 +177,7 @@ impl TextureCache {
             match result {
                 Ok(prepared) => {
                     let tex = upload(device, queue, &self.layout, &self.samplers, path, &prepared);
-                    self.textures.insert(path.to_owned(), tex);
+                    self.textures.insert((kind, path.to_owned()), tex);
                 }
                 Err(e) => failures.push((path.to_owned(), e)),
             }
@@ -248,18 +258,20 @@ fn upload(
     }
 }
 
-/// Premultiplies alpha, caps size at `max_dim`, and builds the mip chain.
-pub fn prepare(mut img: RgbaImage, max_dim: u32) -> PreparedTexture {
+/// Caps size at `max_dim`, premultiplies color textures, and builds the mip chain.
+pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedTexture {
     if img.width() > max_dim || img.height() > max_dim {
         let scale = max_dim as f32 / img.width().max(img.height()) as f32;
         let w = ((img.width() as f32 * scale) as u32).max(1);
         let h = ((img.height() as f32 * scale) as u32).max(1);
         img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     }
-    for p in img.pixels_mut() {
-        let a = p[3] as u16;
-        for c in &mut p.0[..3] {
-            *c = ((*c as u16 * a + 127) / 255) as u8;
+    if kind == TextureKind::Color {
+        for p in img.pixels_mut() {
+            let a = p[3] as u16;
+            for c in &mut p.0[..3] {
+                *c = ((*c as u16 * a + 127) / 255) as u8;
+            }
         }
     }
 
@@ -318,7 +330,7 @@ mod tests {
                 image::Rgba([255, 255, 255, 0])
             }
         });
-        let t = prepare(img, 4096);
+        let t = prepare(img, 4096, TextureKind::Color);
         assert_eq!(t.size, UVec2::new(4, 2));
         // 4x2, 2x1, 1x1
         assert_eq!(t.mip_count, 3);
@@ -332,8 +344,15 @@ mod tests {
     }
 
     #[test]
+    fn data_textures_keep_alpha() {
+        let img = RgbaImage::from_pixel(2, 2, image::Rgba([200, 100, 50, 64]));
+        let t = prepare(img, 4096, TextureKind::Data);
+        assert_eq!(&t.data[..4], &[200, 100, 50, 64]);
+    }
+
+    #[test]
     fn prepare_caps_size() {
-        let t = prepare(RgbaImage::new(100, 50), 64);
+        let t = prepare(RgbaImage::new(100, 50), 64, TextureKind::Color);
         assert_eq!(t.size, UVec2::new(64, 32));
     }
 }
