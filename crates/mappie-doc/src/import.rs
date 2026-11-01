@@ -88,6 +88,10 @@ pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<S
             .collect(),
         uses_default_assets: map.header.uses_default_assets,
         next_id: cx.next_id,
+        object_shadows: DropShadow {
+            enabled: map.world.object_shadow,
+            ..Default::default()
+        },
         levels,
         imported_from: Some(ImportSource {
             file_name: file_name.into(),
@@ -191,11 +195,23 @@ impl Importer {
                     t.cells.len()
                 ));
             }
-            Tiles {
+            let tiles = Tiles {
                 cells: t.cells.clone(),
                 colors: t.colors.iter().map(|&c| c.into()).collect(),
                 tilesets: t.lookup.clone(),
+            };
+            let smart: usize = tiles
+                .used_tilesets()
+                .into_iter()
+                .filter(|(path, _)| Tiles::is_smart(path))
+                .map(|(_, n)| n)
+                .sum();
+            if smart > 0 {
+                self.warn(format!(
+                    "level {id}: {smart} cells use smart tilesets, which don't draw yet"
+                ));
             }
+            tiles
         });
 
         let terrain = l.terrain.as_ref().and_then(|t| self.terrain(id, t, world));

@@ -49,9 +49,36 @@ pub struct Document {
     pub packs: Vec<PackRef>,
     pub uses_default_assets: bool,
     pub next_id: ElementId,
+    /// Drop shadow under objects that have `shadow` set.
+    #[serde(default)]
+    pub object_shadows: DropShadow,
     pub levels: Vec<Level>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<ImportSource>,
+}
+
+/// A soft shadow cast by an element's silhouette onto what's beneath it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DropShadow {
+    pub enabled: bool,
+    /// Alpha is the shadow's opacity.
+    pub color: Color,
+    /// World units; points away from the light.
+    pub offset: Vec2,
+    /// Blur radius in world units.
+    pub blur: f32,
+}
+
+impl Default for DropShadow {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            color: Color::rgba(0, 0, 0, 140),
+            offset: Vec2::new(12.0, 18.0),
+            blur: 48.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +185,25 @@ pub struct Tiles {
     pub cells: Vec<i32>,
     pub colors: Vec<Color>,
     pub tilesets: BTreeMap<i32, AssetPath>,
+}
+
+impl Tiles {
+    /// Smart tilesets are edge-aware sheets (borders between tiles); simple
+    /// ones are a single seamless texture.
+    pub fn is_smart(tileset: &str) -> bool {
+        tileset.contains("/tilesets/smart")
+    }
+
+    /// Tilesets painted on at least one cell, with how many cells use each.
+    pub fn used_tilesets(&self) -> BTreeMap<&str, usize> {
+        let mut out = BTreeMap::new();
+        for cell in &self.cells {
+            if let Some(path) = self.tilesets.get(cell) {
+                *out.entry(path.as_str()).or_default() += 1;
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

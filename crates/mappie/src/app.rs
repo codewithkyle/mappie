@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use mappie_assets::AssetLibrary;
-use mappie_doc::Document;
+use mappie_doc::{Color, Document};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
@@ -235,10 +235,70 @@ impl App {
                     }
                 });
         }
-        self.packs_section(ui);
-
         if let Some(i) = switch_to {
             self.load_level(i);
+        }
+        self.shadow_section(ui);
+        self.packs_section(ui);
+    }
+
+    /// Map-wide object shadow settings; edits re-render live.
+    fn shadow_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        let shadow = &mut open.doc.object_shadows;
+        let before = *shadow;
+        ui.separator();
+        ui.strong("Object shadows");
+        ui.checkbox(&mut shadow.enabled, "Enabled");
+        ui.add_enabled_ui(shadow.enabled, |ui| {
+            egui::Grid::new("shadow").num_columns(2).show(ui, |ui| {
+                ui.label("Color");
+                let mut rgba = egui::Rgba::from(egui::Color32::from_rgba_unmultiplied(
+                    shadow.color.r,
+                    shadow.color.g,
+                    shadow.color.b,
+                    shadow.color.a,
+                ));
+                if egui::color_picker::color_edit_button_rgba(
+                    ui,
+                    &mut rgba,
+                    egui::color_picker::Alpha::OnlyBlend,
+                )
+                .changed()
+                {
+                    let [r, g, b, a] = egui::Color32::from(rgba).to_srgba_unmultiplied();
+                    shadow.color = Color::rgba(r, g, b, a);
+                }
+                ui.end_row();
+
+                ui.label("Opacity");
+                let mut opacity = shadow.color.a as f32 / 255.0;
+                if ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0)).changed() {
+                    shadow.color.a = (opacity * 255.0).round() as u8;
+                }
+                ui.end_row();
+
+                ui.label("Softness");
+                ui.add(egui::Slider::new(&mut shadow.blur, 0.0..=128.0).integer());
+                ui.end_row();
+
+                // Edit the offset as distance + light angle; it's easier to reason about.
+                let mut distance = shadow.offset.length();
+                let mut angle = shadow.offset.y.atan2(shadow.offset.x).to_degrees();
+                ui.label("Distance");
+                let d = ui.add(egui::Slider::new(&mut distance, 0.0..=128.0).integer());
+                ui.end_row();
+                ui.label("Angle");
+                let a = ui.add(egui::Slider::new(&mut angle, -180.0..=180.0).suffix("°"));
+                ui.end_row();
+                if d.changed() || a.changed() {
+                    shadow.offset = glam::Vec2::from_angle(angle.to_radians()) * distance;
+                }
+            });
+        });
+        if *shadow != before {
+            let level = self.level;
+            self.load_level(level);
         }
     }
 

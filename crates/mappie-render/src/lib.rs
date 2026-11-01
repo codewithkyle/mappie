@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use glam::{Mat4, UVec2, Vec2};
 use mappie_assets::AssetLibrary;
-use mappie_doc::{Document, Level};
+use mappie_doc::{Document, Level, Tiles};
 use wgpu::util::DeviceExt;
 
 use mesh::{Batch, Vertex};
@@ -352,8 +352,20 @@ impl Renderer {
             TextureKind::Data,
             terrain_slots.iter().copied(),
         ));
+        // Shadows bake from the same assets, so their failures are already reported.
+        let shadow = &doc.object_shadows;
+        let shadow_kind = mesh::shadow_kind(shadow);
+        self.textures.retain_shadows(shadow_kind);
+        let casters: BTreeSet<&str> = mesh::shadow_casters(level, shadow)
+            .map(|o| o.texture.as_str())
+            .filter(|p| !failed.iter().any(|(f, _)| f == p))
+            .collect();
+        self.textures
+            .load_all(device, queue, assets, shadow_kind, casters);
 
-        let mesh = mesh::build_level(level, |p| self.textures.size(TextureKind::Color, p));
+        let mesh = mesh::build_level(level, &doc.grid, shadow, |p| {
+            self.textures.size(TextureKind::Color, p)
+        });
         // wgpu rejects zero-sized buffers; keep one dummy element.
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene vertices"),
@@ -541,9 +553,12 @@ impl Renderer {
         pass.set_vertex_buffer(0, scene.vertices.slice(..));
         pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
         for batch in &scene.batches {
-            let tex = self
-                .textures
-                .get_or_missing(TextureKind::Color, &batch.texture);
+            let Some(tex) = self.textures.get(batch.kind, &batch.texture).or_else(|| {
+                // A missing asset shows as the checker; its shadow is just skipped.
+                (batch.kind == TextureKind::Color).then_some(&self.textures.missing)
+            }) else {
+                continue;
+            };
             pass.set_bind_group(1, tex.bind_group(batch.wrap), &[]);
             pass.draw_indexed(batch.indices.clone(), 0, 0..1);
         }
@@ -614,6 +629,14 @@ fn sprite_textures(level: &Level) -> BTreeSet<&str> {
     out.extend(level.objects.iter().map(|o| o.texture.as_str()));
     out.extend(level.walls.iter().map(|w| w.texture.as_str()));
     out.extend(level.portals.iter().map(|p| p.texture.as_str()));
+    if let Some(tiles) = &level.tiles {
+        out.extend(
+            tiles
+                .used_tilesets()
+                .into_keys()
+                .filter(|p| !Tiles::is_smart(p)),
+        );
+    }
     out
 }
 

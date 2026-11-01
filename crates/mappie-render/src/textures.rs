@@ -30,7 +30,13 @@ pub enum TextureKind {
     Color,
     /// Alpha is data (terrain textures keep a height map there); stored as-is.
     Data,
+    /// The asset's silhouette blurred by this radius (world units at scale
+    /// 1), padded by the radius on every side. White, premultiplied.
+    Shadow(u32),
 }
+
+/// Shadow silhouettes are baked at most this big; they're blurry anyway.
+const SHADOW_MAX_DIM: u32 = 256;
 
 pub struct GpuTexture {
     pub size: UVec2,
@@ -135,6 +141,12 @@ impl TextureCache {
 
     pub fn size(&self, kind: TextureKind, path: &str) -> Option<UVec2> {
         self.get(kind, path).map(|t| t.size)
+    }
+
+    /// Drops shadow textures baked with a different blur than `keep`.
+    pub fn retain_shadows(&mut self, keep: TextureKind) {
+        self.textures
+            .retain(|(kind, _), _| !matches!(kind, TextureKind::Shadow(_)) || *kind == keep);
     }
 
     /// Loads every path not already cached. Decoding runs on all cores.
@@ -260,13 +272,16 @@ fn upload(
 
 /// Caps size at `max_dim`, premultiplies color textures, and builds the mip chain.
 pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedTexture {
+    if let TextureKind::Shadow(radius) = kind {
+        img = bake_shadow(&img, radius);
+    }
     if img.width() > max_dim || img.height() > max_dim {
         let scale = max_dim as f32 / img.width().max(img.height()) as f32;
         let w = ((img.width() as f32 * scale) as u32).max(1);
         let h = ((img.height() as f32 * scale) as u32).max(1);
         img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     }
-    if kind == TextureKind::Color {
+    if kind != TextureKind::Data {
         for p in img.pixels_mut() {
             let a = p[3] as u16;
             for c in &mut p.0[..3] {
@@ -295,6 +310,56 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
     }
 }
 
+/// White silhouette of `img`'s alpha, padded by `radius` texels on each side
+/// and Gaussian-blurred so the falloff reaches about `radius`.
+fn bake_shadow(img: &RgbaImage, radius: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let full = w.max(h) + 2 * radius;
+    let scale = (SHADOW_MAX_DIM as f32 / full as f32).min(1.0);
+    let sw = ((w as f32 * scale) as u32).max(1);
+    let sh = ((h as f32 * scale) as u32).max(1);
+    let pad = (radius as f32 * scale) as u32;
+    let small = image::imageops::resize(img, sw, sh, image::imageops::FilterType::Triangle);
+
+    let (cw, ch) = ((sw + 2 * pad) as usize, (sh + 2 * pad) as usize);
+    let mut alpha = vec![0.0f32; cw * ch];
+    for (x, y, p) in small.enumerate_pixels() {
+        alpha[(y + pad) as usize * cw + (x + pad) as usize] = p[3] as f32 / 255.0;
+    }
+    // Three sigma covers the visible falloff.
+    let sigma = radius as f32 * scale / 3.0;
+    if sigma > 0.3 {
+        let reach = (sigma * 3.0).ceil() as isize;
+        let kernel: Vec<f32> = (-reach..=reach)
+            .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
+            .collect();
+        let total: f32 = kernel.iter().sum();
+        let kernel: Vec<f32> = kernel.iter().map(|k| k / total).collect();
+        let blur = |src: &[f32], stride: usize, len: usize, lines: usize, step: usize| {
+            let mut out = vec![0.0f32; src.len()];
+            for line in 0..lines {
+                for i in 0..len {
+                    let mut sum = 0.0;
+                    for (k, weight) in kernel.iter().enumerate() {
+                        let j = i as isize + k as isize - reach;
+                        if (0..len as isize).contains(&j) {
+                            sum += src[line * stride + j as usize * step] * weight;
+                        }
+                    }
+                    out[line * stride + i * step] = sum;
+                }
+            }
+            out
+        };
+        alpha = blur(&alpha, cw, cw, ch, 1); // rows
+        alpha = blur(&alpha, 1, ch, cw, cw); // columns
+    }
+    RgbaImage::from_fn(cw as u32, ch as u32, |x, y| {
+        let a = (alpha[y as usize * cw + x as usize] * 255.0).round() as u8;
+        image::Rgba([255, 255, 255, a])
+    })
+}
+
 /// 2x2 box filter (edge texels clamp for odd sizes).
 fn downsample(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((nw * nh * 4) as usize);
@@ -320,6 +385,25 @@ fn downsample(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_is_padded_blurred_silhouette() {
+        // 20x10 opaque block.
+        let img = RgbaImage::from_pixel(20, 10, image::Rgba([10, 200, 30, 255]));
+        let s = bake_shadow(&img, 6);
+        assert_eq!(s.dimensions(), (32, 22));
+        // White, soft at the edge, solid in the middle, clear in the corner.
+        let center = s.get_pixel(16, 11);
+        assert_eq!(center.0[..3], [255, 255, 255]);
+        assert!(center[3] > 240, "{center:?}");
+        let edge = s.get_pixel(6, 11)[3];
+        assert!((100..160).contains(&edge), "{edge}");
+        assert_eq!(s.get_pixel(0, 0)[3], 0);
+
+        // Huge sprites are baked small.
+        let big = RgbaImage::from_pixel(2048, 1024, image::Rgba([0, 0, 0, 255]));
+        assert!(bake_shadow(&big, 64).width() <= SHADOW_MAX_DIM);
+    }
 
     #[test]
     fn prepare_premultiplies_and_builds_mips() {

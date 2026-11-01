@@ -5,9 +5,11 @@ use std::ops::Range;
 use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
-use mappie_doc::{Color, Level, Object, PathElement, Pattern, Portal, Transform, Wall};
+use mappie_doc::{
+    Color, DropShadow, Grid, Level, Object, PathElement, Pattern, Portal, Tiles, Transform, Wall,
+};
 
-use crate::textures::Wrap;
+use crate::textures::{TextureKind, Wrap};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -20,6 +22,7 @@ pub struct Vertex {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
+    pub kind: TextureKind,
     pub texture: String,
     pub wrap: Wrap,
     pub indices: Range<u32>,
@@ -49,30 +52,54 @@ const PATH_SUBDIVISIONS: usize = 8;
 enum Item<'a> {
     Pattern(&'a Pattern),
     Path(&'a PathElement),
+    Shadow(&'a Object),
     Object(&'a Object),
     Wall(&'a Wall),
     Portal(&'a Portal),
 }
 
 impl Item<'_> {
-    /// (layer, kind) — within a layer, floors draw under paths under objects.
+    /// (layer, kind) — within a layer, floors draw under paths under
+    /// shadows under objects. A layer's shadows all go down before its
+    /// objects, so neighbors in the same layer don't shade each other.
     fn order(&self) -> (i32, u8) {
         match self {
             Item::Pattern(p) => (p.layer, 0),
             Item::Path(p) => (p.layer, 1),
-            Item::Object(o) => (o.layer, 2),
-            Item::Wall(_) => (WALL_LAYER, 3),
-            Item::Portal(_) => (WALL_LAYER, 4),
+            Item::Shadow(o) => (o.layer, 2),
+            Item::Object(o) => (o.layer, 3),
+            Item::Wall(_) => (WALL_LAYER, 4),
+            Item::Portal(_) => (WALL_LAYER, 5),
         }
     }
 }
 
+/// The texture kind holding `shadow`'s blurred silhouettes.
+pub fn shadow_kind(shadow: &DropShadow) -> TextureKind {
+    TextureKind::Shadow(shadow.blur.max(0.0).round() as u32)
+}
+
+/// Objects that cast `shadow`.
+pub fn shadow_casters<'a>(
+    level: &'a Level,
+    shadow: &DropShadow,
+) -> impl Iterator<Item = &'a Object> + use<'a> {
+    let enabled = shadow.enabled && shadow.color.to_f32()[3] > 0.0;
+    level.objects.iter().filter(move |o| enabled && o.shadow)
+}
+
 /// Builds the level's geometry. `texture_size` gives the pixel size of a
 /// loaded texture, or `None` if it's missing.
-pub fn build_level(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) -> SceneMesh {
+pub fn build_level(
+    level: &Level,
+    grid: &Grid,
+    shadow: &DropShadow,
+    texture_size: impl Fn(&str) -> Option<UVec2>,
+) -> SceneMesh {
     let mut items: Vec<Item> = Vec::new();
     items.extend(level.patterns.iter().map(Item::Pattern));
     items.extend(level.paths.iter().map(Item::Path));
+    items.extend(shadow_casters(level, shadow).map(Item::Shadow));
     items.extend(level.objects.iter().map(Item::Object));
     items.extend(level.walls.iter().map(Item::Wall));
     items.extend(level.portals.iter().map(Item::Portal));
@@ -81,13 +108,30 @@ pub fn build_level(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) 
 
     let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
     let mut mesh = SceneMesh::default();
+    // Tiles are painted straight onto the ground, under every layer.
+    if let Some(t) = &level.tiles {
+        tiles(&mut mesh, t, grid, &size);
+    }
     for item in items {
         match item {
             Item::Pattern(p) => pattern(&mut mesh, p, size(&p.texture)),
             Item::Path(p) => path(&mut mesh, p, size(&p.texture)),
+            Item::Shadow(o) => {
+                let kind = shadow_kind(shadow);
+                let TextureKind::Shadow(pad) = kind else {
+                    unreachable!()
+                };
+                let t = Transform {
+                    position: o.transform.position + shadow.offset,
+                    ..o.transform
+                };
+                let half = size(&o.texture) * 0.5 + pad as f32;
+                mesh.quad(kind, &o.texture, &t, half, o.mirror, shadow.color);
+            }
             Item::Object(o) => {
-                let tex = size(&o.texture);
-                mesh.quad(&o.texture, &o.transform, tex, o.mirror, Color::WHITE);
+                let half = size(&o.texture) * 0.5;
+                let kind = TextureKind::Color;
+                mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
             }
             Item::Wall(w) => wall(&mut mesh, w, &level.portals, size(&w.texture)),
             Item::Portal(p) => {
@@ -95,7 +139,15 @@ pub fn build_level(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) 
                 if let Some(dir) = p.direction {
                     t.rotation = dir.y.atan2(dir.x);
                 }
-                mesh.quad(&p.texture, &t, size(&p.texture), false, Color::WHITE);
+                let half = size(&p.texture) * 0.5;
+                mesh.quad(
+                    TextureKind::Color,
+                    &p.texture,
+                    &t,
+                    half,
+                    false,
+                    Color::WHITE,
+                );
             }
         }
     }
@@ -131,11 +183,16 @@ fn apply(t: &Transform, local: Vec2) -> Vec2 {
 
 impl SceneMesh {
     /// Starts geometry for `texture`, merging with the previous batch if possible.
-    fn begin(&mut self, texture: &str, wrap: Wrap) {
+    fn begin(&mut self, kind: TextureKind, texture: &str, wrap: Wrap) {
         let at = self.indices.len() as u32;
         match self.batches.last_mut() {
-            Some(b) if b.texture == texture && b.wrap == wrap && b.indices.end == at => {}
+            Some(b)
+                if b.kind == kind
+                    && b.texture == texture
+                    && b.wrap == wrap
+                    && b.indices.end == at => {}
             _ => self.batches.push(Batch {
+                kind,
                 texture: texture.to_owned(),
                 wrap,
                 indices: at..at,
@@ -150,10 +207,17 @@ impl SceneMesh {
         }
     }
 
-    /// A texture-sized sprite centered on the transform.
-    fn quad(&mut self, texture: &str, t: &Transform, tex_size: Vec2, mirror: bool, tint: Color) {
-        self.begin(texture, Wrap::Clamp);
-        let half = tex_size * 0.5;
+    /// A sprite centered on the transform, `half` its unscaled half-size.
+    fn quad(
+        &mut self,
+        kind: TextureKind,
+        texture: &str,
+        t: &Transform,
+        half: Vec2,
+        mirror: bool,
+        tint: Color,
+    ) {
+        self.begin(kind, texture, Wrap::Clamp);
         let base = self.vertices.len() as u32;
         let color = premultiplied(tint);
         for (corner, uv) in [
@@ -196,7 +260,7 @@ impl SceneMesh {
         if pts.len() < 2 {
             return;
         }
-        self.begin(texture, Wrap::RepeatU);
+        self.begin(TextureKind::Color, texture, Wrap::RepeatU);
         let color = premultiplied(tint);
         let half = width * 0.5;
         let n = pts.len();
@@ -280,6 +344,40 @@ impl SceneMesh {
     }
 }
 
+/// One quad per painted cell, grouped by tileset. Simple tilesets repeat
+/// across the world at one texel per unit, so neighboring cells line up.
+fn tiles(mesh: &mut SceneMesh, t: &Tiles, grid: &Grid, size: &impl Fn(&str) -> Vec2) {
+    let width = grid.width as usize;
+    for (&index, path) in &t.tilesets {
+        if Tiles::is_smart(path) {
+            continue;
+        }
+        let tex_size = size(path);
+        let mut begun = false;
+        for (cell, _) in t.cells.iter().enumerate().filter(|&(_, &c)| c == index) {
+            if !begun {
+                mesh.begin(TextureKind::Color, path, Wrap::Repeat);
+                begun = true;
+            }
+            let origin = Vec2::new((cell % width) as f32, (cell / width) as f32) * grid.cell_size;
+            let color = premultiplied(t.colors.get(cell).copied().unwrap_or(Color::WHITE));
+            let base = mesh.vertices.len() as u32;
+            for corner in [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y] {
+                let pos = origin + corner * grid.cell_size;
+                mesh.vertices.push(Vertex {
+                    pos: pos.into(),
+                    uv: (pos / tex_size).into(),
+                    color,
+                });
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        }
+        if begun {
+            mesh.end();
+        }
+    }
+}
+
 fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
     let shape = Transform {
         rotation: p.shape_rotation,
@@ -294,7 +392,7 @@ fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
     if tris.is_empty() {
         return;
     }
-    mesh.begin(&p.texture, Wrap::Repeat);
+    mesh.begin(TextureKind::Color, &p.texture, Wrap::Repeat);
     let base = mesh.vertices.len() as u32;
     let color = premultiplied(p.color);
     for &v in &world {
@@ -424,6 +522,21 @@ fn catmull_rom(points: &[Vec2], closed: bool) -> Vec<Vec2> {
 mod tests {
     use super::*;
 
+    const GRID: Grid = Grid {
+        cell_size: 256.0,
+        width: 3,
+        height: 2,
+        color: Color::BLACK,
+        texture: None,
+    };
+
+    const NO_SHADOW: DropShadow = DropShadow {
+        enabled: false,
+        color: Color::BLACK,
+        offset: Vec2::ZERO,
+        blur: 0.0,
+    };
+
     fn object(texture: &str, layer: i32, x: f32) -> Object {
         Object {
             id: 0,
@@ -450,7 +563,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_level(&level, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
         assert_eq!(mesh.vertices.len(), 12);
         let batches: Vec<_> = mesh
             .batches
@@ -472,11 +585,84 @@ mod tests {
             objects: vec![o],
             ..Default::default()
         };
-        let mesh = build_level(&level, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
         assert_eq!(mesh.vertices[0].uv, [1.0, 0.0]);
         // (-50, -25) rotated 90° clockwise (y down) -> (25, -50).
         let p = Vec2::from(mesh.vertices[0].pos);
         assert!(p.distance(Vec2::new(25.0, -50.0)) < 1e-4, "{p}");
+    }
+
+    #[test]
+    fn shadows_go_under_their_layer() {
+        let mut a = object("a", 100, 0.0);
+        a.shadow = true;
+        let b = object("b", 100, 300.0); // no shadow
+        let mut c = object("c", 200, 0.0);
+        c.shadow = true;
+        let level = Level {
+            objects: vec![a, b, c],
+            ..Default::default()
+        };
+        let shadow = DropShadow {
+            enabled: true,
+            color: Color::rgba(0, 0, 0, 128),
+            offset: Vec2::new(5.0, 10.0),
+            blur: 20.0,
+        };
+        let mesh = build_level(&level, &GRID, &shadow, |_| Some(UVec2::new(100, 50)));
+        let order: Vec<_> = mesh
+            .batches
+            .iter()
+            .map(|b| (b.kind, b.texture.as_str()))
+            .collect();
+        let s = TextureKind::Shadow(20);
+        let c_ = TextureKind::Color;
+        assert_eq!(order, [(s, "a"), (c_, "a"), (c_, "b"), (s, "c"), (c_, "c")]);
+        // Padded by the blur radius and offset.
+        assert_eq!(
+            mesh.vertices[0].pos,
+            [-50.0 - 20.0 + 5.0, -25.0 - 20.0 + 10.0]
+        );
+        assert_eq!(mesh.vertices[0].color[3], 128.0 / 255.0);
+
+        let off = DropShadow {
+            enabled: false,
+            ..shadow
+        };
+        assert_eq!(build_level(&level, &GRID, &off, |_| None).batches.len(), 3);
+    }
+
+    #[test]
+    fn simple_tiles_draw_per_cell() {
+        let level = Level {
+            tiles: Some(Tiles {
+                cells: vec![-1, 0, 0, 1, -1, 2],
+                colors: vec![Color::WHITE; 6],
+                tilesets: [
+                    (0, "simple".into()),
+                    (1, "res://textures/tilesets/smart/wood.png".into()),
+                    (2, "other".into()),
+                ]
+                .into(),
+            }),
+            ..Default::default()
+        };
+        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(512, 512)));
+        let batches: Vec<_> = mesh
+            .batches
+            .iter()
+            .map(|b| (b.texture.as_str(), b.indices.len(), b.wrap))
+            .collect();
+        // Smart tileset skipped; cells of one tileset share a batch.
+        assert_eq!(
+            batches,
+            [("simple", 12, Wrap::Repeat), ("other", 6, Wrap::Repeat)]
+        );
+        // Cell 1 is (1, 0); uv follows world position.
+        assert_eq!(mesh.vertices[0].pos, [256.0, 0.0]);
+        assert_eq!(mesh.vertices[0].uv, [0.5, 0.0]);
+        // Cell 5 is (2, 1).
+        assert_eq!(mesh.vertices[8].pos, [512.0, 256.0]);
     }
 
     #[test]
@@ -485,7 +671,7 @@ mod tests {
             objects: vec![object("gone", 0, 0.0)],
             ..Default::default()
         };
-        let mesh = build_level(&level, |_| None);
+        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| None);
         assert_eq!(mesh.vertices[2].pos, [128.0, 128.0]);
     }
 
@@ -506,7 +692,7 @@ mod tests {
             walls: vec![wall],
             ..Default::default()
         };
-        let mesh = build_level(&level, |_| Some(UVec2::new(100, 20)));
+        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
         let pos: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.pos).collect();
         assert_eq!(
             pos,
@@ -550,7 +736,7 @@ mod tests {
             portals: vec![door(7), door(99)],
             ..Default::default()
         };
-        let mesh = build_level(&level, |_| Some(UVec2::new(100, 20)));
+        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
         let wall_verts: Vec<Vec2> = mesh.vertices[..12].iter().map(|v| v.pos.into()).collect();
         // First segment untouched, second split at 150 and 250.
         assert_eq!(wall_verts[2], Vec2::new(210.0, -10.0)); // mitered corner
@@ -595,7 +781,7 @@ mod tests {
             patterns: vec![p],
             ..Default::default()
         };
-        let mesh = build_level(&level, |_| Some(UVec2::new(256, 256)));
+        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.vertices[2].uv, [2.0, 2.0]);
     }
