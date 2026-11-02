@@ -1,0 +1,742 @@
+//! The select tool: pick, move, rotate and scale elements.
+//!
+//! Selection is explicit and easy to drop: clicking empty map, Esc, or
+//! switching level or document clears it, and kinds turned off in the
+//! filter can't stay selected.
+
+use std::collections::BTreeSet;
+
+use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
+use glam::Vec2;
+use mappie_doc::Document;
+use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
+
+use crate::pick::{self, Filter, Quad, Shape, Sprites};
+use crate::viewport::View;
+
+pub type Selection = BTreeSet<ElementRef>;
+
+const ACCENT: Color32 = Color32::from_rgb(64, 160, 255);
+/// Screen-space sizes, in UI points.
+const HANDLE_RADIUS: f32 = 4.5;
+const HANDLE_GRAB: f32 = 8.0;
+const ROTATE_KNOB_GAP: f32 = 22.0;
+const LIGHT_ICON_RADIUS: f32 = 7.0;
+const PICK_SLOP: f32 = 4.0;
+/// Shift-rotation steps.
+const ROTATE_STEP: f32 = std::f32::consts::PI / 12.0;
+
+/// What changed, so the app knows what to redraw.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Changed {
+    /// Element geometry changed: rebuild the meshes.
+    pub geometry: bool,
+    /// Lighting should be recomputed.
+    pub lighting: bool,
+}
+
+impl Changed {
+    const EDIT: Changed = Changed {
+        geometry: true,
+        lighting: true,
+    };
+
+    pub fn merge(&mut self, other: Changed) {
+        self.geometry |= other.geometry;
+        self.lighting |= other.lighting;
+    }
+}
+
+/// The open document's editable state.
+pub struct Target<'a> {
+    pub doc: &'a mut Document,
+    pub level: usize,
+    pub history: &'a mut History,
+    pub selection: &'a mut Selection,
+}
+
+impl Target<'_> {
+    fn level(&self) -> &mappie_doc::Level {
+        &self.doc.levels[self.level]
+    }
+
+    /// Selected elements that still exist, with their collection index.
+    fn selected(&self) -> Vec<(usize, Element)> {
+        let level = self.level();
+        self.selection
+            .iter()
+            .filter_map(|&r| {
+                let i = level.index_of(r)?;
+                Some((i, level.element_at(r.kind, i)?))
+            })
+            .collect()
+    }
+
+    fn commit(&mut self, edit: Edit) -> Changed {
+        if edit.is_empty() {
+            return Changed::default();
+        }
+        self.history.push(edit);
+        Changed::EDIT
+    }
+
+    pub fn delete(&mut self) -> Changed {
+        let refs: Vec<ElementRef> = self.selection.iter().copied().collect();
+        let mut b = EditBuilder::new(self.doc, self.level, "Delete");
+        for r in refs {
+            b.remove(r);
+        }
+        self.selection.clear();
+        let edit = b.finish();
+        self.commit(edit)
+    }
+
+    /// Copies the selection, shifted by `offset`, and selects the copies.
+    pub fn duplicate(&mut self, offset: Vec2) -> Changed {
+        let mut originals = self.selected();
+        // Keep the copies' stacking order the same as the originals'.
+        originals.sort_by_key(|(i, e)| (e.kind(), *i));
+        let mut b = EditBuilder::new(self.doc, self.level, "Duplicate");
+        let copies: Vec<ElementRef> = originals
+            .iter()
+            .map(|(_, e)| b.add(e.transformed(&Similarity::translate(offset))))
+            .collect();
+        *self.selection = copies.into_iter().collect();
+        let edit = b.finish();
+        self.commit(edit)
+    }
+
+    pub fn transform(&mut self, s: &Similarity, label: &str) -> Changed {
+        let selected = self.selected();
+        let mut b = EditBuilder::new(self.doc, self.level, label);
+        for (_, e) in selected {
+            b.modify(e.transformed(s));
+        }
+        let edit = b.finish();
+        self.commit(edit)
+    }
+
+    /// Mirrors selected objects left to right.
+    pub fn flip(&mut self) -> Changed {
+        let selected = self.selected();
+        let mut b = EditBuilder::new(self.doc, self.level, "Flip");
+        for (_, mut e) in selected {
+            if let Element::Object(o) = &mut e {
+                o.mirror = !o.mirror;
+                b.modify(e);
+            }
+        }
+        let edit = b.finish();
+        self.commit(edit)
+    }
+
+    pub fn select_all(&mut self, filter: Filter) {
+        *self.selection = pick::all(self.level(), filter).into_iter().collect();
+    }
+
+    /// Drops selected elements that no longer exist or that `filter` hides.
+    pub fn prune(&mut self, filter: Filter) {
+        let level = &self.doc.levels[self.level];
+        self.selection
+            .retain(|&r| filter.allows(r.kind) && level.index_of(r).is_some());
+    }
+}
+
+/// Rotation as the user sees it, for snapping.
+fn rotation(e: &Element) -> f32 {
+    match e {
+        Element::Pattern(p) => p.shape_rotation,
+        Element::Path(p) => p.transform.rotation,
+        Element::Object(o) => o.transform.rotation,
+        Element::Portal(p) => p.direction.map_or(p.transform.rotation, |d| d.y.atan2(d.x)),
+        Element::Light(l) => l.rotation,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Handle {
+    /// Corner `i` of the selection box (clockwise from top-left).
+    Corner(usize),
+    Rotate,
+}
+
+enum GestureKind {
+    Move { anchor: Vec2 },
+    Rotate { pivot: Vec2 },
+    Scale { pivot: Vec2, handle: Vec2 },
+    Marquee { additive: bool },
+}
+
+struct Gesture {
+    kind: GestureKind,
+    /// World positions where the drag began and where the pointer is now.
+    press: Vec2,
+    current: Vec2,
+    /// The selection as it was when the gesture began.
+    start: Vec<(usize, Element)>,
+}
+
+pub struct SelectTool {
+    pub filter: Filter,
+    /// Snap moved elements to half grid cells. Ctrl inverts it while dragging.
+    pub snap: bool,
+    gesture: Option<Gesture>,
+}
+
+impl Default for SelectTool {
+    fn default() -> Self {
+        Self {
+            filter: Filter::default(),
+            snap: true,
+            gesture: None,
+        }
+    }
+}
+
+impl SelectTool {
+    pub fn is_busy(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    /// Abandons a drag in progress, putting everything back.
+    pub fn cancel(&mut self, t: &mut Target) -> Changed {
+        let Some(g) = self.gesture.take() else {
+            return Changed::default();
+        };
+        if matches!(g.kind, GestureKind::Marquee { .. }) {
+            return Changed::default();
+        }
+        let level = &mut t.doc.levels[t.level];
+        for (i, e) in g.start {
+            level.replace(i, e);
+        }
+        Changed::EDIT
+    }
+
+    pub fn options_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Pick:");
+            for kind in Kind::ALL {
+                let mut on = self.filter.allows(kind);
+                let label = match kind {
+                    Kind::Pattern => "Floors",
+                    Kind::Path => "Paths",
+                    Kind::Object => "Objects",
+                    Kind::Portal => "Portals",
+                    Kind::Light => "Lights",
+                };
+                let r = ui.toggle_value(&mut on, label);
+                let r = if kind == Kind::Portal {
+                    r.on_hover_text(
+                        "Freestanding doors and windows. Ones set in walls move with their wall.",
+                    )
+                } else {
+                    r
+                };
+                if r.changed() {
+                    self.filter.set(kind, on);
+                }
+            }
+            ui.separator();
+            ui.checkbox(&mut self.snap, "Snap").on_hover_text(
+                "Snap moves to half grid cells. Hold Ctrl while dragging to invert.",
+            );
+        });
+    }
+
+    /// Handles input over the map and draws the selection on top of it.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        view: &View,
+        panning: bool,
+        t: &mut Target,
+        sprites: &Sprites,
+    ) -> Changed {
+        let mut changed = Changed::default();
+        let cell = t.doc.grid.cell_size;
+        let wpp = view.world_per_point();
+        let slop = PICK_SLOP * wpp;
+        let light_slop = LIGHT_ICON_RADIUS * wpp;
+        let modifiers = ui.input(|i| i.modifiers);
+        t.prune(self.filter);
+
+        let sel_box = |t: &Target| {
+            let shapes: Vec<Shape> = t
+                .selected()
+                .iter()
+                .map(|(_, e)| Shape::of(e, cell, sprites))
+                .collect();
+            pick::selection_box(&shapes)
+        };
+        let filter = self.filter;
+        let hits_at = |t: &Target, p: Vec2| {
+            let mut hits = pick::hits(t.level(), filter, cell, sprites, p, slop);
+            // Light icons are bigger than the general pick slop.
+            if filter.allows(Kind::Light) {
+                hits.retain(|r| r.kind != Kind::Light);
+                let lights = t.level().lights.iter().rev();
+                let near = lights.filter(|l| l.position.distance(p) <= light_slop);
+                let icons = near.map(|l| ElementRef {
+                    kind: Kind::Light,
+                    id: l.id,
+                });
+                hits.splice(0..0, icons.collect::<Vec<_>>());
+            }
+            hits
+        };
+
+        // Keyboard.
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if self.gesture.is_some() {
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    changed.merge(self.cancel(t));
+                }
+            } else {
+                changed.merge(self.keyboard(ui, t, sel_box(t)));
+            }
+        }
+
+        // Pointer.
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let world = |p: Pos2| view.to_world(p);
+        let box_now = sel_box(t);
+        let handle_at = |p: Pos2| box_now.and_then(|b| handle_at(view, &b, p));
+
+        if self.gesture.is_some() {
+            if let Some(p) = pointer {
+                changed.merge(self.update(t, world(p), modifiers, cell));
+            }
+            if !response.dragged_by(PointerButton::Primary) {
+                changed.merge(self.finish(t, cell, sprites));
+            }
+        } else if !panning && response.drag_started_by(PointerButton::Primary) {
+            let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
+            if let Some(origin) = origin {
+                let start = world(origin);
+                let kind = match handle_at(origin).zip(box_now) {
+                    Some((handle, b)) => {
+                        let corners = b.corners();
+                        match handle {
+                            Handle::Rotate => GestureKind::Rotate { pivot: b.center },
+                            Handle::Corner(i) => GestureKind::Scale {
+                                pivot: if modifiers.alt {
+                                    b.center
+                                } else {
+                                    corners[(i + 2) % 4]
+                                },
+                                handle: corners[i],
+                            },
+                        }
+                    }
+                    None => {
+                        let (kind, c) = grab(t, &hits_at(t, start), start, modifiers);
+                        changed.merge(c);
+                        kind
+                    }
+                };
+                self.gesture = Some(Gesture {
+                    kind,
+                    press: start,
+                    current: start,
+                    start: t.selected(),
+                });
+                if let Some(p) = pointer {
+                    changed.merge(self.update(t, world(p), modifiers, cell));
+                }
+            }
+        } else if !panning
+            && response.clicked_by(PointerButton::Primary)
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            click(t, &hits_at(t, world(p)), modifiers);
+        }
+
+        // Cursor.
+        if let Some(g) = &self.gesture {
+            let icon = match g.kind {
+                GestureKind::Move { .. } => CursorIcon::Grabbing,
+                GestureKind::Rotate { .. } => CursorIcon::Grabbing,
+                GestureKind::Scale { .. } => CursorIcon::Crosshair,
+                GestureKind::Marquee { .. } => CursorIcon::Default,
+            };
+            ui.ctx().set_cursor_icon(icon);
+        } else if let Some(h) = response
+            .hover_pos()
+            .filter(|_| !panning)
+            .and_then(&handle_at)
+        {
+            ui.ctx().set_cursor_icon(match h {
+                Handle::Corner(0 | 2) => CursorIcon::ResizeNwSe,
+                Handle::Corner(_) => CursorIcon::ResizeNeSw,
+                Handle::Rotate => CursorIcon::Grab,
+            });
+        }
+
+        // Overlay.
+        let painter = ui.painter_at(view.rect);
+        let hover = response
+            .hover_pos()
+            .filter(|_| self.gesture.is_none() && !panning)
+            .and_then(|p| hits_at(t, world(p)).first().copied())
+            .filter(|r| !t.selection.contains(r));
+        self.paint(&painter, view, t, sprites, hover, pointer);
+        changed
+    }
+
+    fn keyboard(&mut self, ui: &egui::Ui, t: &mut Target, sel_box: Option<Quad>) -> Changed {
+        let cell = t.doc.grid.cell_size;
+        let pivot = sel_box.map_or(Vec2::ZERO, |b| b.center);
+        let mut changed = Changed::default();
+        let key = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
+
+        if key(Modifiers::NONE, Key::Escape) {
+            t.selection.clear();
+        }
+        if key(Modifiers::COMMAND, Key::A) {
+            t.select_all(self.filter);
+        }
+        if t.selection.is_empty() {
+            return changed;
+        }
+        if key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace) {
+            changed.merge(t.delete());
+        }
+        if key(Modifiers::COMMAND, Key::D) {
+            changed.merge(t.duplicate(Vec2::splat(cell * 0.5)));
+        }
+        if key(Modifiers::NONE, Key::F) {
+            changed.merge(t.flip());
+        }
+        for (m, angle) in [
+            (Modifiers::SHIFT, -std::f32::consts::FRAC_PI_2),
+            (Modifiers::NONE, std::f32::consts::FRAC_PI_2),
+        ] {
+            if key(m, Key::R) {
+                let s = Similarity {
+                    pivot,
+                    rotation: angle,
+                    ..Default::default()
+                };
+                changed.merge(t.transform(&s, "Rotate"));
+            }
+        }
+        for (k, dir) in [
+            (Key::ArrowLeft, Vec2::NEG_X),
+            (Key::ArrowRight, Vec2::X),
+            (Key::ArrowUp, Vec2::NEG_Y),
+            (Key::ArrowDown, Vec2::Y),
+        ] {
+            for (m, step) in [(Modifiers::SHIFT, cell), (Modifiers::NONE, cell / 8.0)] {
+                if key(m, k) {
+                    changed.merge(t.transform(&Similarity::translate(dir * step), "Nudge"));
+                }
+            }
+        }
+        changed
+    }
+
+    /// Previews the gesture with the pointer at `p`.
+    fn update(&mut self, t: &mut Target, p: Vec2, modifiers: Modifiers, cell: f32) -> Changed {
+        let Some(g) = &mut self.gesture else {
+            return Changed::default();
+        };
+        g.current = p;
+        let s = match g.kind {
+            GestureKind::Marquee { .. } => return Changed::default(),
+            GestureKind::Move { anchor } => {
+                let mut delta = p - g.press;
+                if self.snap != modifiers.command {
+                    let step = cell * 0.5;
+                    delta = ((anchor + delta) / step).round() * step - anchor;
+                }
+                Similarity::translate(delta)
+            }
+            GestureKind::Rotate { pivot } => {
+                let angle = |q: Vec2| (q - pivot).y.atan2((q - pivot).x);
+                let mut delta = angle(p) - angle(g.press);
+                if modifiers.shift {
+                    // Snap the result: a lone element to absolute angles, a group by steps.
+                    let base = match g.start.as_slice() {
+                        [(_, e)] => rotation(e),
+                        _ => 0.0,
+                    };
+                    delta = ((base + delta) / ROTATE_STEP).round() * ROTATE_STEP - base;
+                }
+                Similarity {
+                    pivot,
+                    rotation: delta,
+                    ..Default::default()
+                }
+            }
+            GestureKind::Scale { pivot, handle } => {
+                let axis = handle - pivot;
+                let scale = ((p - pivot).dot(axis) / axis.length_squared().max(1e-6)).max(0.01);
+                Similarity {
+                    pivot,
+                    scale,
+                    ..Default::default()
+                }
+            }
+        };
+        let level = &mut t.doc.levels[t.level];
+        for (i, e) in &g.start {
+            level.replace(*i, e.transformed(&s));
+        }
+        Changed {
+            geometry: true,
+            // Moving lights is worth relighting live; everything else waits for release.
+            lighting: g.start.iter().any(|(_, e)| e.kind() == Kind::Light),
+        }
+    }
+
+    /// Ends the gesture, recording it in the history.
+    fn finish(&mut self, t: &mut Target, cell: f32, sprites: &Sprites) -> Changed {
+        let Some(g) = self.gesture.take() else {
+            return Changed::default();
+        };
+        let label = match g.kind {
+            GestureKind::Marquee { additive } => {
+                let found = pick::in_box(t.level(), self.filter, cell, sprites, g.press, g.current);
+                if !additive {
+                    t.selection.clear();
+                }
+                t.selection.extend(found);
+                return Changed::default();
+            }
+            GestureKind::Move { .. } => "Move",
+            GestureKind::Rotate { .. } => "Rotate",
+            GestureKind::Scale { .. } => "Scale",
+        };
+        let mut b = EditBuilder::new(t.doc, t.level, label);
+        for (_, e) in g.start {
+            b.modified_from(e);
+        }
+        let edit = b.finish();
+        let mut changed = t.commit(edit);
+        changed.geometry = false;
+        changed
+    }
+
+    fn paint(
+        &self,
+        painter: &egui::Painter,
+        view: &View,
+        t: &Target,
+        sprites: &Sprites,
+        hover: Option<ElementRef>,
+        pointer: Option<Pos2>,
+    ) {
+        let cell = t.doc.grid.cell_size;
+        let level = t.level();
+        let thin = Stroke::new(1.0, ACCENT);
+        let shadow = Stroke::new(3.0, Color32::from_black_alpha(110));
+        let outline = |e: &Element, stroke: Stroke| {
+            let screen =
+                |pts: &[Vec2]| -> Vec<Pos2> { pts.iter().map(|&p| view.to_screen(p)).collect() };
+            match Shape::of(e, cell, sprites) {
+                Shape::Sprite { quad, .. } => {
+                    let pts = screen(&quad.corners());
+                    painter.add(egui::Shape::closed_line(pts.clone(), shadow));
+                    painter.add(egui::Shape::closed_line(pts, stroke));
+                }
+                Shape::Polygon(points) => {
+                    painter.add(egui::Shape::closed_line(screen(&points), stroke));
+                }
+                Shape::Line { points, closed, .. } => {
+                    let pts = screen(&points);
+                    if closed {
+                        painter.add(egui::Shape::closed_line(pts, stroke));
+                    } else {
+                        painter.add(egui::Shape::line(pts, stroke));
+                    }
+                }
+                Shape::Light { center, radius } => {
+                    let r = radius / view.world_per_point();
+                    painter.circle_stroke(view.to_screen(center), r, stroke);
+                }
+            }
+        };
+
+        if let Some(e) = hover.and_then(|r| level.element(r)) {
+            outline(&e, Stroke::new(1.0, ACCENT.gamma_multiply(0.6)));
+        }
+
+        // Light icons, so lights can be found and grabbed.
+        if self.filter.allows(Kind::Light) {
+            for l in &level.lights {
+                let r = ElementRef {
+                    kind: Kind::Light,
+                    id: l.id,
+                };
+                let c = view.to_screen(l.position);
+                let [red, g, b, _] = l.color.to_array();
+                let ring = if t.selection.contains(&r) || hover == Some(r) {
+                    ACCENT
+                } else {
+                    Color32::from_gray(20)
+                };
+                painter.circle(
+                    c,
+                    LIGHT_ICON_RADIUS - 1.0,
+                    Color32::from_rgb(red, g, b),
+                    Stroke::new(2.0, ring),
+                );
+                painter.circle_filled(c, 2.0, Color32::from_gray(20));
+            }
+        }
+
+        let selected = t.selected();
+        for (_, e) in &selected {
+            // Several lights' ranges would just be clutter; their icons show selection.
+            if e.kind() != Kind::Light || selected.len() == 1 {
+                outline(e, thin);
+            }
+        }
+
+        // Transform box and handles.
+        let shapes: Vec<Shape> = selected
+            .iter()
+            .map(|(_, e)| Shape::of(e, cell, sprites))
+            .collect();
+        let dragging_box = matches!(
+            self.gesture,
+            Some(Gesture {
+                kind: GestureKind::Move { .. } | GestureKind::Marquee { .. },
+                ..
+            })
+        );
+        if let Some(b) = pick::selection_box(&shapes).filter(|_| !dragging_box) {
+            let corners = b.corners().map(|c| view.to_screen(c));
+            if selected.len() > 1 {
+                painter.add(egui::Shape::dashed_line(
+                    &[corners[0], corners[1], corners[2], corners[3], corners[0]],
+                    thin,
+                    4.0,
+                    3.0,
+                ));
+            }
+            let (top, knob) = rotate_knob(view, &b);
+            painter.line_segment([top, knob], thin);
+            painter.circle(knob, HANDLE_RADIUS, Color32::WHITE, thin);
+            for c in corners {
+                let r = egui::Rect::from_center_size(c, egui::Vec2::splat(HANDLE_RADIUS * 2.0));
+                painter.rect(r, 1.0, Color32::WHITE, thin, egui::StrokeKind::Middle);
+            }
+        }
+
+        // Marquee.
+        if let (Some(g), Some(p)) = (&self.gesture, pointer)
+            && matches!(g.kind, GestureKind::Marquee { .. })
+        {
+            let r = egui::Rect::from_two_pos(view.to_screen(g.press), p);
+            painter.rect(
+                r,
+                0.0,
+                ACCENT.gamma_multiply(0.12),
+                thin,
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+}
+
+/// Picks what a drag starting at `press` grabs, updating the selection.
+/// Dragging anything already selected moves the whole selection, even if
+/// it's beneath something else; empty space starts a marquee.
+fn grab(
+    t: &mut Target,
+    hits: &[ElementRef],
+    press: Vec2,
+    modifiers: Modifiers,
+) -> (GestureKind, Changed) {
+    let mut changed = Changed::default();
+    let grabbed = hits
+        .iter()
+        .find(|r| t.selection.contains(r))
+        .or(hits.first())
+        .copied();
+    let Some(mut grabbed) = grabbed else {
+        if !modifiers.shift {
+            t.selection.clear();
+        }
+        return (
+            GestureKind::Marquee {
+                additive: modifiers.shift,
+            },
+            changed,
+        );
+    };
+    if !t.selection.contains(&grabbed) {
+        if !modifiers.shift {
+            t.selection.clear();
+        }
+        t.selection.insert(grabbed);
+    }
+    // Alt-drag drags a copy, leaving the original behind.
+    if modifiers.alt {
+        let originals: Vec<ElementRef> = t.selection.iter().copied().collect();
+        changed.merge(t.duplicate(Vec2::ZERO));
+        // Copies get increasing ids in the originals' stacking order, so
+        // match the grabbed one up by its rank.
+        let mut by_stack = originals.clone();
+        by_stack.sort_by_key(|&r| (r.kind, t.level().index_of(r)));
+        let rank = by_stack.iter().position(|&r| r == grabbed);
+        let mut copies: Vec<ElementRef> = t.selection.iter().copied().collect();
+        copies.sort_by_key(|r| r.id);
+        if let Some(copy) = rank.and_then(|i| copies.get(i)) {
+            grabbed = *copy;
+        }
+    }
+    let anchor = t.level().element(grabbed).map_or(press, |e| e.position());
+    (GestureKind::Move { anchor }, changed)
+}
+
+/// A click without dragging: select the top element under the pointer.
+/// Shift toggles it in the selection; Alt picks the next one down each
+/// click, to reach things buried under others.
+fn click(t: &mut Target, hits: &[ElementRef], modifiers: Modifiers) {
+    let Some(&top) = hits.first() else {
+        if !modifiers.shift {
+            t.selection.clear();
+        }
+        return;
+    };
+    if modifiers.shift {
+        if !t.selection.remove(&top) {
+            t.selection.insert(top);
+        }
+        return;
+    }
+    let pick = if modifiers.alt {
+        let current = match t.selection.iter().collect::<Vec<_>>().as_slice() {
+            [only] => hits.iter().position(|r| r == *only),
+            _ => None,
+        };
+        current.map_or(top, |i| hits[(i + 1) % hits.len()])
+    } else {
+        top
+    };
+    t.selection.clear();
+    t.selection.insert(pick);
+}
+
+/// The rotate knob: where it attaches to the box's top edge, and the knob.
+pub(crate) fn rotate_knob(view: &View, b: &Quad) -> (Pos2, Pos2) {
+    let up = Vec2::from_angle(b.rotation).rotate(Vec2::NEG_Y);
+    let top = b.center + up * b.half.y;
+    let knob = top + up * ROTATE_KNOB_GAP * view.world_per_point();
+    (view.to_screen(top), view.to_screen(knob))
+}
+
+fn handle_at(view: &View, b: &Quad, p: Pos2) -> Option<Handle> {
+    let (_, knob) = rotate_knob(view, b);
+    if knob.distance(p) <= HANDLE_GRAB {
+        return Some(Handle::Rotate);
+    }
+    b.corners()
+        .iter()
+        .position(|&c| view.to_screen(c).distance(p) <= HANDLE_GRAB)
+        .map(Handle::Corner)
+}

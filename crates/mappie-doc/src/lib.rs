@@ -8,6 +8,7 @@
 //! against the same asset packs.
 
 mod color;
+pub mod edit;
 mod import;
 
 use std::collections::BTreeMap;
@@ -251,7 +252,7 @@ pub struct Cave {
 }
 
 /// A textured polygon (floors, rugs...).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pattern {
     pub id: ElementId,
     pub transform: Transform,
@@ -264,7 +265,7 @@ pub struct Pattern {
     pub texture: AssetPath,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Wall {
     pub id: ElementId,
     /// World-space polyline.
@@ -279,7 +280,7 @@ pub struct Wall {
     pub shadow: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Portal {
     pub id: ElementId,
     pub transform: Transform,
@@ -290,7 +291,7 @@ pub struct Portal {
     pub wall: Option<WallAttachment>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WallAttachment {
     pub wall: ElementId,
     /// Index of the wall segment (from `points[segment]` to the next point).
@@ -300,7 +301,7 @@ pub struct WallAttachment {
 }
 
 /// A textured spline (roads, rivers, fences...).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathElement {
     pub id: ElementId,
     pub transform: Transform,
@@ -318,7 +319,7 @@ pub struct PathElement {
     pub block_light: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Object {
     pub id: ElementId,
     pub transform: Transform,
@@ -330,7 +331,7 @@ pub struct Object {
     pub custom_color: Option<Color>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Light {
     pub id: ElementId,
     pub position: Vec2,

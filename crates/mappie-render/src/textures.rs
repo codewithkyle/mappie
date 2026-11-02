@@ -41,7 +41,31 @@ const SHADOW_MAX_DIM: u32 = 256;
 pub struct GpuTexture {
     pub size: UVec2,
     pub view: wgpu::TextureView,
+    /// Low-res coverage for picking; color textures only.
+    pub alpha: Option<AlphaMask>,
     bind_groups: [wgpu::BindGroup; 3],
+}
+
+/// A texture's alpha at low resolution, kept on the CPU so clicks on
+/// transparent parts of a sprite fall through to what's beneath.
+#[derive(Debug, Clone)]
+pub struct AlphaMask {
+    pub size: UVec2,
+    pub data: Vec<u8>,
+}
+
+/// Alpha masks are taken from the first mip level at most this big.
+const ALPHA_MASK_MAX_DIM: u32 = 128;
+
+impl AlphaMask {
+    /// Alpha at `uv` (0..1 across the texture), nearest texel.
+    pub fn sample(&self, uv: glam::Vec2) -> u8 {
+        let p = (uv * self.size.as_vec2()).floor().as_ivec2();
+        let p = p
+            .clamp(glam::IVec2::ZERO, self.size.as_ivec2() - 1)
+            .as_uvec2();
+        self.data[(p.y * self.size.x + p.x) as usize]
+    }
 }
 
 impl GpuTexture {
@@ -56,6 +80,7 @@ pub struct PreparedTexture {
     pub size: UVec2,
     pub mip_count: u32,
     pub data: Vec<u8>,
+    pub alpha: Option<AlphaMask>,
 }
 
 pub struct TextureCache {
@@ -266,6 +291,7 @@ fn upload(
     GpuTexture {
         size: tex.size,
         view,
+        alpha: tex.alpha.clone(),
         bind_groups,
     }
 }
@@ -295,7 +321,18 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
     let mut level_start = 0;
     let (mut w, mut h) = (size.x, size.y);
     let mut mip_count = 1;
-    while w > 1 || h > 1 {
+    let mut alpha = None;
+    loop {
+        if alpha.is_none() && kind == TextureKind::Color && w.max(h) <= ALPHA_MASK_MAX_DIM {
+            let texels = &data[level_start..level_start + (w * h * 4) as usize];
+            alpha = Some(AlphaMask {
+                size: UVec2::new(w, h),
+                data: texels.chunks_exact(4).map(|t| t[3]).collect(),
+            });
+        }
+        if w == 1 && h == 1 {
+            break;
+        }
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let next = downsample(&data[level_start..], w, h, nw, nh);
         level_start = data.len();
@@ -307,6 +344,7 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
         size,
         mip_count,
         data,
+        alpha,
     }
 }
 

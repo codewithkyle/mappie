@@ -11,6 +11,40 @@ pub struct Viewport {
     pub fit_pending: bool,
     /// World position under the cursor, if hovering.
     pub cursor_world: Option<Vec2>,
+    /// The view is being panned (or Space is held for it), so tools should
+    /// ignore the primary button.
+    pub panning: bool,
+    /// Where the map was drawn last frame.
+    pub last_view: Option<View>,
+}
+
+/// Where the map is on screen this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct View {
+    pub rect: egui::Rect,
+    camera: Camera,
+    ppp: f32,
+}
+
+impl View {
+    fn viewport_px(self) -> Vec2 {
+        Vec2::new(self.rect.width(), self.rect.height()) * self.ppp
+    }
+
+    pub fn to_world(self, p: egui::Pos2) -> Vec2 {
+        let px = Vec2::new(p.x - self.rect.min.x, p.y - self.rect.min.y) * self.ppp;
+        self.camera.screen_to_world(px, self.viewport_px())
+    }
+
+    pub fn to_screen(self, w: Vec2) -> egui::Pos2 {
+        let px = self.camera.world_to_screen(w, self.viewport_px()) / self.ppp;
+        self.rect.min + egui::vec2(px.x, px.y)
+    }
+
+    /// World units per UI point, for sizing things in screen terms.
+    pub fn world_per_point(self) -> f32 {
+        self.ppp / self.camera.zoom
+    }
 }
 
 impl Default for Viewport {
@@ -22,13 +56,21 @@ impl Default for Viewport {
             },
             fit_pending: true,
             cursor_world: None,
+            panning: false,
+            last_view: None,
         }
     }
 }
 
 impl Viewport {
-    /// Draws the map into the remaining space and handles pan/zoom input.
-    pub fn ui(&mut self, ui: &mut egui::Ui, world_size: Vec2, options: ViewOptions) {
+    /// Draws the map into the remaining space and handles pan/zoom input:
+    /// middle-drag or Space+drag pans, the wheel zooms.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        world_size: Vec2,
+        options: ViewOptions,
+    ) -> (egui::Response, View) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let ppp = ui.ctx().pixels_per_point();
@@ -40,11 +82,20 @@ impl Viewport {
             self.fit_pending = false;
         }
 
-        if response.dragged_by(egui::PointerButton::Primary)
-            || response.dragged_by(egui::PointerButton::Middle)
-        {
+        let space = ui.input(|i| i.key_down(egui::Key::Space)) && !ui.egui_wants_keyboard_input();
+        let pan = response.dragged_by(egui::PointerButton::Middle)
+            || (space && response.dragged_by(egui::PointerButton::Primary));
+        if pan {
             let d = response.drag_delta();
             self.camera.center -= Vec2::new(d.x, d.y) * ppp / self.camera.zoom;
+        }
+        self.panning = pan || (space && response.hovered());
+        if self.panning {
+            ui.ctx().set_cursor_icon(if pan {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
         }
 
         self.cursor_world = None;
@@ -66,6 +117,13 @@ impl Viewport {
                 options,
             },
         ));
+        let view = View {
+            rect,
+            camera: self.camera,
+            ppp,
+        };
+        self.last_view = Some(view);
+        (response, view)
     }
 }
 

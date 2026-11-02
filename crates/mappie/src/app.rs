@@ -5,29 +5,66 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use mappie_assets::AssetLibrary;
+use mappie_doc::edit::{EditBuilder, Element, History};
 use mappie_doc::{Color, Document};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
+use crate::inspector;
+use crate::pick::Sprite;
+use crate::select::{Changed, SelectTool, Selection, Target};
 use crate::viewport::Viewport;
 
 pub struct App {
-    render_state: RenderState,
+    pub(crate) render_state: RenderState,
     assets: AssetLibrary,
     /// Problems loading asset packs at startup.
     asset_errors: Vec<String>,
-    doc: Option<OpenDoc>,
-    level: usize,
-    viewport: Viewport,
+    pub(crate) doc: Option<OpenDoc>,
+    pub(crate) level: usize,
+    pub(crate) viewport: Viewport,
     view: ViewOptions,
+    pub(crate) select: SelectTool,
+    /// Waiting on the unsaved-changes prompt before doing this.
+    confirm: Option<Pending>,
+    /// Unsaved changes were dealt with; let the window close.
+    allow_close: bool,
+    title: String,
     error: Option<String>,
 }
 
-struct OpenDoc {
-    doc: Document,
+pub(crate) struct OpenDoc {
+    pub(crate) doc: Document,
     path: PathBuf,
     import_warnings: Vec<String>,
     report: LoadReport,
+    pub(crate) history: History,
+    pub(crate) selection: Selection,
+    /// `history.state()` when last saved.
+    saved_state: u64,
+    /// Map-wide settings (lighting, shadows) changed since the last save.
+    settings_changed: bool,
+}
+
+impl OpenDoc {
+    fn is_dirty(&self) -> bool {
+        self.settings_changed || self.history.state() != self.saved_state
+    }
+
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    }
+}
+
+/// Something that discards the open document once unsaved changes are
+/// saved or dropped.
+#[derive(Debug, Clone)]
+enum Pending {
+    /// Ask for a map and open it.
+    Open,
+    Quit,
 }
 
 impl App {
@@ -56,6 +93,10 @@ impl App {
             level: 0,
             viewport: Viewport::default(),
             view: ViewOptions::default(),
+            select: SelectTool::default(),
+            confirm: None,
+            allow_close: false,
+            title: String::new(),
             error: None,
         };
         if let Some(map) = &args.map {
@@ -72,6 +113,10 @@ impl App {
                     path: path.to_owned(),
                     import_warnings,
                     report: LoadReport::default(),
+                    history: History::default(),
+                    selection: Selection::new(),
+                    saved_state: 0,
+                    settings_changed: false,
                 });
                 self.load_level(0);
                 self.viewport.fit_pending = true;
@@ -83,6 +128,9 @@ impl App {
 
     fn load_level(&mut self, index: usize) {
         let Some(open) = &mut self.doc else { return };
+        if index != self.level {
+            open.selection.clear();
+        }
         self.level = index;
         let rs = &self.render_state;
         let mut renderer = rs.renderer.write();
@@ -92,15 +140,92 @@ impl App {
 
     /// Recomputes lighting after lights or lighting settings change.
     fn relight(&mut self) {
-        let Some(open) = &self.doc else { return };
+        self.refresh(Changed {
+            geometry: false,
+            lighting: true,
+        });
+    }
+
+    /// Brings the renderer up to date after the level's elements change.
+    fn refresh(&mut self, changed: Changed) {
+        let Some(open) = &mut self.doc else { return };
+        if !changed.geometry && !changed.lighting {
+            return;
+        }
         let rs = &self.render_state;
         let mut renderer = rs.renderer.write();
         let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
-        r.relight(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+        if changed.geometry {
+            let failed = r.update_level(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+            for f in failed {
+                if !open.report.failed.contains(&f) {
+                    open.report.failed.push(f);
+                }
+            }
+        }
+        if changed.lighting {
+            r.relight(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+        }
     }
 
-    fn save_as(&mut self) {
+    /// Runs `f` on the open document's current level and redraws what it changed.
+    fn edit(&mut self, f: impl FnOnce(&mut Target) -> Changed) {
         let Some(open) = &mut self.doc else { return };
+        if self.select.is_busy() {
+            return;
+        }
+        let changed = f(&mut Target {
+            doc: &mut open.doc,
+            level: self.level,
+            history: &mut open.history,
+            selection: &mut open.selection,
+        });
+        self.refresh(changed);
+    }
+
+    fn undo(&mut self, redo: bool) {
+        let Some(open) = &mut self.doc else { return };
+        if self.select.is_busy() {
+            return;
+        }
+        let edit = if redo {
+            open.history.redo(&mut open.doc)
+        } else {
+            open.history.undo(&mut open.doc)
+        };
+        let Some(edit) = edit else { return };
+        // Select what the step touched, so it's visible what changed.
+        let (level, touched) = (edit.level, edit.touched(redo));
+        if level == self.level {
+            self.refresh(Changed {
+                geometry: true,
+                lighting: true,
+            });
+        } else {
+            self.load_level(level);
+        }
+        if let Some(open) = &mut self.doc {
+            open.selection = touched.into_iter().collect();
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.doc.as_ref().is_some_and(OpenDoc::is_dirty)
+    }
+
+    /// Saves in place if the map is already a .mappie file. Returns whether it saved.
+    fn save(&mut self) -> bool {
+        let Some(open) = &self.doc else { return false };
+        if open.path.extension().is_none_or(|e| e != "mappie") {
+            return self.save_as();
+        }
+        let path = open.path.clone();
+        self.save_to(path)
+    }
+
+    /// Returns whether it saved.
+    fn save_as(&mut self) -> bool {
+        let Some(open) = &self.doc else { return false };
         let stem = open
             .path
             .file_stem()
@@ -110,31 +235,112 @@ impl App {
             .set_file_name(format!("{stem}.mappie"))
             .save_file()
         else {
-            return;
+            return false;
+        };
+        self.save_to(path)
+    }
+
+    fn save_to(&mut self, path: PathBuf) -> bool {
+        let Some(open) = &mut self.doc else {
+            return false;
         };
         match open.doc.save(&path) {
-            Ok(()) => open.path = path,
-            Err(e) => self.error = Some(format!("Saving {}: {e}", path.display())),
+            Ok(()) => {
+                open.path = path;
+                open.saved_state = open.history.state();
+                open.settings_changed = false;
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("Saving {}: {e}", path.display()));
+                false
+            }
         }
     }
 
-    fn pick_and_open(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Maps", &["mappie", "dungeondraft_map"])
-            .pick_file()
-        {
-            self.open(&path);
+    /// Does `action`, first asking about unsaved changes if there are any.
+    fn request(&mut self, ctx: &egui::Context, action: Pending) {
+        if self.is_dirty() {
+            self.confirm = Some(action);
+        } else {
+            self.perform(ctx, action);
+        }
+    }
+
+    fn perform(&mut self, ctx: &egui::Context, action: Pending) {
+        match action {
+            Pending::Open => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Maps", &["mappie", "dungeondraft_map"])
+                    .pick_file()
+                {
+                    self.open(&path);
+                }
+            }
+            Pending::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.confirm.clone() else {
+            return;
+        };
+        let name = self.doc.as_ref().map(OpenDoc::name).unwrap_or_default();
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.heading("Unsaved changes");
+            ui.label(format!("Save changes to {name} first?"));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("Don't save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    choice = Some(2);
+                }
+            });
+        });
+        match choice {
+            Some(0) => {
+                self.confirm = None;
+                if self.save() {
+                    self.perform(ctx, action);
+                }
+            }
+            Some(1) => {
+                self.confirm = None;
+                self.perform(ctx, action);
+            }
+            Some(_) => self.confirm = None,
+            None => {}
         }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let has_doc = self.doc.is_some();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Open…").clicked() {
-                    self.pick_and_open();
+                    self.request(ui.ctx(), Pending::Open);
                 }
                 if ui
-                    .add_enabled(self.doc.is_some(), egui::Button::new("Save As…"))
+                    .add_enabled(has_doc, egui::Button::new("Save").shortcut_text("Ctrl+S"))
+                    .clicked()
+                {
+                    self.save();
+                }
+                if ui
+                    .add_enabled(
+                        has_doc,
+                        egui::Button::new("Save As…").shortcut_text("Ctrl+Shift+S"),
+                    )
                     .clicked()
                 {
                     self.save_as();
@@ -144,11 +350,76 @@ impl App {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            ui.menu_button("Edit", |ui| {
+                let history = self.doc.as_ref().map(|o| &o.history);
+                let undo = history
+                    .and_then(History::undo_label)
+                    .map(|l| format!("Undo {l}"));
+                let redo = history
+                    .and_then(History::redo_label)
+                    .map(|l| format!("Redo {l}"));
+                let selected = self.doc.as_ref().is_some_and(|o| !o.selection.is_empty());
+                let item = |ui: &mut egui::Ui, enabled: bool, text: &str, keys: &str| {
+                    ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(keys))
+                        .clicked()
+                };
+                if item(
+                    ui,
+                    undo.is_some(),
+                    undo.as_deref().unwrap_or("Undo"),
+                    "Ctrl+Z",
+                ) {
+                    self.undo(false);
+                }
+                if item(
+                    ui,
+                    redo.is_some(),
+                    redo.as_deref().unwrap_or("Redo"),
+                    "Ctrl+Shift+Z",
+                ) {
+                    self.undo(true);
+                }
+                ui.separator();
+                if item(ui, selected, "Duplicate", "Ctrl+D") {
+                    let offset = self
+                        .doc
+                        .as_ref()
+                        .map_or(0.0, |o| o.doc.grid.cell_size * 0.5);
+                    self.edit(|t| t.duplicate(glam::Vec2::splat(offset)));
+                }
+                if item(ui, selected, "Delete", "Del") {
+                    self.edit(|t| t.delete());
+                }
+                ui.separator();
+                if item(ui, has_doc, "Select All", "Ctrl+A") {
+                    let filter = self.select.filter;
+                    self.edit(|t| {
+                        t.select_all(filter);
+                        Changed::default()
+                    });
+                }
+                if item(ui, selected, "Deselect", "Esc") {
+                    self.edit(|t| {
+                        t.selection.clear();
+                        Changed::default()
+                    });
+                }
+            });
             ui.menu_button("View", |ui| {
                 if ui.button("Fit map (Home)").clicked() {
                     self.viewport.fit_pending = true;
                 }
                 ui.checkbox(&mut self.view.show_grid, "Grid (G)");
+            });
+            ui.menu_button("Help", |ui| {
+                ui.set_min_width(320.0);
+                egui::Grid::new("keys").num_columns(2).show(ui, |ui| {
+                    for (keys, what) in CONTROLS {
+                        ui.label(*keys);
+                        ui.label(*what);
+                        ui.end_row();
+                    }
+                });
             });
         });
     }
@@ -247,6 +518,7 @@ impl App {
         if let Some(i) = switch_to {
             self.load_level(i);
         }
+        self.selection_section(ui);
         self.lighting_section(ui);
         self.shadow_section(ui);
         self.packs_section(ui);
@@ -294,6 +566,7 @@ impl App {
             });
         });
         if (*lighting, level.ambient_light) != before {
+            open.settings_changed = true;
             self.relight();
         }
     }
@@ -352,8 +625,51 @@ impl App {
             });
         });
         if *shadow != before {
+            open.settings_changed = true;
             let level = self.level;
             self.load_level(level);
+        }
+    }
+
+    /// What's selected, with its properties editable for a single element.
+    fn selection_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        ui.separator();
+        ui.strong("Selection");
+        self.select.options_ui(ui);
+        let level = &open.doc.levels[self.level];
+        let selected: Vec<Element> = open
+            .selection
+            .iter()
+            .filter_map(|&r| level.element(r))
+            .collect();
+        let edited = match selected.as_slice() {
+            [] => {
+                ui.weak("Nothing selected. Click to select, drag on empty map to box-select.");
+                None
+            }
+            [one] => inspector::ui(ui, one, open.doc.grid.cell_size),
+            many => {
+                let mut counts = BTreeMap::new();
+                for e in many {
+                    *counts.entry(e.kind()).or_insert(0) += 1;
+                }
+                let parts: Vec<String> = counts
+                    .iter()
+                    .map(|(k, n)| format!("{n} {}{}", k.name(), if *n == 1 { "" } else { "s" }))
+                    .collect();
+                ui.label(format!("{} selected: {}", many.len(), parts.join(", ")));
+                None
+            }
+        };
+        if let Some((e, label, merge)) = edited {
+            let mut b = EditBuilder::new(&mut open.doc, self.level, label);
+            b.modify(e);
+            open.history.push_merging(b.finish(), merge);
+            self.refresh(Changed {
+                geometry: true,
+                lighting: true,
+            });
         }
     }
 
@@ -373,6 +689,10 @@ impl App {
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(format!("Zoom {:.0}%", self.viewport.camera.zoom * 100.0));
+            if let Some(open) = self.doc.as_ref().filter(|o| !o.selection.is_empty()) {
+                ui.separator();
+                ui.label(format!("{} selected", open.selection.len()));
+            }
             if let (Some(w), Some(open)) = (self.viewport.cursor_world, &self.doc) {
                 let cell = w / open.doc.grid.cell_size;
                 ui.separator();
@@ -391,37 +711,121 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let (open, fit, grid) = ui.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
-                i.key_pressed(egui::Key::Home),
-                i.key_pressed(egui::Key::G),
-            )
-        });
-        if open {
-            self.pick_and_open();
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Pending::Quit);
         }
-        self.viewport.fit_pending |= fit;
-        if grid && !ui.ctx().egui_wants_keyboard_input() {
-            self.view.show_grid ^= true;
+        let title = match &self.doc {
+            Some(open) => format!(
+                "{}{} — Mappie",
+                if open.is_dirty() { "• " } else { "" },
+                open.name()
+            ),
+            None => "Mappie".to_owned(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+
+        if self.confirm.is_none() {
+            self.shortcuts(&ctx);
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("info")
             .resizable(true)
-            .default_size(260.0)
+            .default_size(280.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
             });
-        egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
-            Some(open) => self.viewport.ui(ui, open.doc.grid.world_size(), self.view),
-            None => {
-                ui.centered_and_justified(|ui| ui.label("Open a map to get started (Ctrl+O)"));
-            }
-        });
+        let changed = egui::CentralPanel::no_frame()
+            .show(ui, |ui| {
+                let Some(open) = &mut self.doc else {
+                    ui.centered_and_justified(|ui| ui.label("Open a map to get started (Ctrl+O)"));
+                    return Changed::default();
+                };
+                let (response, view) = self.viewport.ui(ui, open.doc.grid.world_size(), self.view);
+                let guard = self.render_state.renderer.read();
+                let r = guard.callback_resources.get::<Renderer>().unwrap();
+                let sprites = |p: &str| {
+                    r.sprite(p).map(|t| Sprite {
+                        size: t.size.as_vec2(),
+                        alpha: t.alpha.as_ref(),
+                    })
+                };
+                let mut target = Target {
+                    doc: &mut open.doc,
+                    level: self.level,
+                    history: &mut open.history,
+                    selection: &mut open.selection,
+                };
+                let panning = self.viewport.panning || self.confirm.is_some();
+                self.select
+                    .ui(ui, &response, &view, panning, &mut target, &sprites)
+            })
+            .inner;
+        self.refresh(changed);
+        self.confirm_dialog(&ctx);
     }
 }
+
+impl App {
+    /// App-wide shortcuts. The select tool handles its own.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let typing = ctx.egui_wants_keyboard_input();
+        let key = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if key(Modifiers::COMMAND, Key::O) {
+            self.request(ctx, Pending::Open);
+        }
+        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+            self.save_as();
+        } else if key(Modifiers::COMMAND, Key::S) {
+            self.save();
+        }
+        if typing {
+            return;
+        }
+        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || key(Modifiers::COMMAND, Key::Y) {
+            self.undo(true);
+        } else if key(Modifiers::COMMAND, Key::Z) {
+            self.undo(false);
+        }
+        if key(Modifiers::NONE, Key::Home) {
+            self.viewport.fit_pending = true;
+        }
+        if key(Modifiers::NONE, Key::G) {
+            self.view.show_grid ^= true;
+        }
+    }
+}
+
+/// Shown under Help.
+const CONTROLS: &[(&str, &str)] = &[
+    ("Click", "Select"),
+    ("Shift+click", "Add to / remove from selection"),
+    ("Alt+click", "Select the next thing down"),
+    ("Drag empty map", "Box-select (Shift adds)"),
+    ("Drag", "Move (Ctrl toggles snapping)"),
+    ("Alt+drag", "Move a copy"),
+    ("Corner handles", "Scale (Alt: about the center)"),
+    ("Round handle", "Rotate (Shift: 15° steps)"),
+    ("Esc", "Cancel drag / deselect"),
+    ("Arrows", "Nudge ⅛ cell (Shift: 1 cell)"),
+    ("R / Shift+R", "Rotate 90° / −90°"),
+    ("F", "Flip objects"),
+    ("Ctrl+D", "Duplicate"),
+    ("Del", "Delete"),
+    ("Ctrl+A", "Select all"),
+    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+    ("Middle-drag, Space+drag", "Pan"),
+    ("Wheel", "Zoom"),
+    ("Home", "Fit map"),
+    ("G", "Toggle grid"),
+];
 
 fn load_assets(dd: &Path, pack_dirs: &[PathBuf]) -> (AssetLibrary, Vec<String>) {
     let mut lib = AssetLibrary::new();

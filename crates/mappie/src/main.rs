@@ -1,4 +1,9 @@
 mod app;
+mod inspector;
+mod pick;
+mod select;
+#[cfg(test)]
+mod ui_tests;
 mod viewport;
 
 use std::path::PathBuf;

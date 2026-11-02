@@ -406,11 +406,7 @@ fn tiles(mesh: &mut SceneMesh, t: &Tiles, grid: &Grid, size: &impl Fn(&str) -> V
 }
 
 fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
-    let shape = Transform {
-        rotation: p.shape_rotation,
-        ..p.transform
-    };
-    let world: Vec<Vec2> = p.points.iter().map(|&pt| apply(&shape, pt)).collect();
+    let world = pattern_outline(p);
     if world.len() < 3 {
         return;
     }
@@ -435,13 +431,27 @@ fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
     mesh.end();
 }
 
-fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
+/// A path's centerline in world space, smoothed if it's curved.
+pub fn path_centerline(p: &PathElement) -> Vec<Vec2> {
     let world: Vec<Vec2> = p.points.iter().map(|&pt| apply(&p.transform, pt)).collect();
-    let pts = if p.smoothness > 0.0 {
+    if p.smoothness > 0.0 {
         catmull_rom(&world, p.closed)
     } else {
         world
+    }
+}
+
+/// A pattern's polygon in world space.
+pub fn pattern_outline(p: &Pattern) -> Vec<Vec2> {
+    let shape = Transform {
+        rotation: p.shape_rotation,
+        ..p.transform
     };
+    p.points.iter().map(|&pt| apply(&shape, pt)).collect()
+}
+
+fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
+    let pts = path_centerline(p);
     // The texture's height spans the path width; keep its aspect along the length.
     let repeat_len = tex_size.x * (p.width / tex_size.y);
     mesh.strip(

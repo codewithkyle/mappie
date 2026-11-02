@@ -1,0 +1,270 @@
+//! Drives the real app (wgpu rendering, simulated mouse and keyboard) on
+//! the sample Outpost map. Skipped when the sample data isn't present.
+//!
+//! Set `MAPPIE_SHOT_DIR` to also save screenshots of each step.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
+use egui_kittest::Harness;
+use glam::Vec2;
+use mappie_doc::edit::{Element, ElementRef, Kind};
+use mappie_render::Renderer;
+
+use crate::app::App;
+use crate::pick::{self, Sprite};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn harness() -> Option<Harness<'static, App>> {
+    let map = root().join("samples/Dune Reavers Outpost - 328.dungeondraft_map");
+    let dd = root().join("dd/Dungeondraft.pck");
+    if !map.exists() || !dd.exists() {
+        eprintln!("sample data missing; skipping");
+        return None;
+    }
+    let args = crate::Args {
+        map: Some(map),
+        dd,
+        packs: vec![root().join("samples")],
+    };
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_max_steps(20)
+        // Settings sliders sit beside grid labels rather than owning one.
+        .with_accessibility_check(false)
+        .wgpu()
+        .build_eframe(|cc| App::new(cc, args));
+    h.run_steps(3);
+    Some(h)
+}
+
+fn shot(h: &mut Harness<App>, name: &str) {
+    let Ok(dir) = std::env::var("MAPPIE_SHOT_DIR") else {
+        return;
+    };
+    let img = h.render().expect("render");
+    img.save(Path::new(&dir).join(format!("{name}.png")))
+        .unwrap();
+}
+
+fn press(h: &Harness<App>, p: Pos2, pressed: bool, modifiers: Modifiers) {
+    h.event(Event::PointerButton {
+        pos: p,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    });
+}
+
+fn click(h: &mut Harness<App>, p: Pos2, modifiers: Modifiers) {
+    h.event(Event::ModifiersChanged(modifiers));
+    h.hover_at(p);
+    h.step();
+    press(h, p, true, modifiers);
+    h.step();
+    press(h, p, false, modifiers);
+    h.step();
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+}
+
+fn drag(h: &mut Harness<App>, from: Pos2, to: Pos2) {
+    h.hover_at(from);
+    h.step();
+    press(h, from, true, Modifiers::NONE);
+    h.step();
+    for i in 1..=8 {
+        h.hover_at(from + (to - from) * (i as f32 / 8.0));
+        h.step();
+    }
+    press(h, to, false, Modifiers::NONE);
+    h.step();
+    h.step();
+}
+
+fn key(h: &mut Harness<App>, modifiers: Modifiers, k: Key) {
+    h.key_press_modifiers(modifiers, k);
+    h.step();
+    h.step();
+}
+
+fn selection(h: &Harness<App>) -> Vec<ElementRef> {
+    h.state()
+        .doc
+        .as_ref()
+        .unwrap()
+        .selection
+        .iter()
+        .copied()
+        .collect()
+}
+
+fn position(h: &Harness<App>, r: ElementRef) -> Vec2 {
+    let app = h.state();
+    let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+    level.element(r).unwrap().position()
+}
+
+/// An object whose center shows the object itself on top, so clicking
+/// there should pick it.
+fn clickable_object(h: &Harness<App>) -> (ElementRef, Pos2) {
+    let app = h.state();
+    let open = app.doc.as_ref().unwrap();
+    let level = &open.doc.levels[app.level];
+    let view = app.viewport.last_view.unwrap();
+    let guard = app.render_state.renderer.read();
+    let r = guard.callback_resources.get::<Renderer>().unwrap();
+    let sprites = |p: &str| {
+        r.sprite(p).map(|t| Sprite {
+            size: t.size.as_vec2(),
+            alpha: t.alpha.as_ref(),
+        })
+    };
+    let cell = open.doc.grid.cell_size;
+    let slop = 4.0 * view.world_per_point();
+    let mut objects: Vec<_> = level.objects.iter().collect();
+    // Prefer middling sizes so a drag starting at the center grabs it easily.
+    objects.sort_by_key(|o| (o.transform.scale.x * 1000.0) as i32);
+    for o in objects.iter().rev() {
+        let at = view.to_screen(o.transform.position);
+        if !view.rect.shrink(100.0).contains(at) {
+            continue;
+        }
+        let me = ElementRef {
+            kind: Kind::Object,
+            id: o.id,
+        };
+        let hits = pick::hits(
+            level,
+            app.select.filter,
+            cell,
+            &sprites,
+            o.transform.position,
+            slop,
+        );
+        let no_light_nearby = level
+            .lights
+            .iter()
+            .all(|l| view.to_screen(l.position).distance(at) > 20.0);
+        if hits.first() == Some(&me) && no_light_nearby {
+            return (me, at);
+        }
+    }
+    panic!("no clickable object");
+}
+
+#[test]
+fn select_move_undo_deselect() {
+    let Some(mut h) = harness() else { return };
+    shot(&mut h, "0-opened");
+    let (obj, at) = clickable_object(&h);
+    let start = position(&h, obj);
+
+    // Click selects exactly the object under the pointer.
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [obj]);
+    shot(&mut h, "1-selected");
+
+    // Dragging moves it, snapped to half cells, as one undo step.
+    let delta = egui::vec2(160.0, 90.0);
+    drag(&mut h, at, at + delta);
+    let moved = position(&h, obj);
+    assert_ne!(moved, start);
+    let half = 128.0;
+    let snapped = moved / half;
+    assert!(
+        (snapped - snapped.round()).abs().max_element() < 1e-3,
+        "{moved}"
+    );
+    assert_eq!(selection(&h), [obj], "still selected after the drag");
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().history.undo_label(),
+        Some("Move")
+    );
+    shot(&mut h, "2-moved");
+
+    // Undo puts it back and keeps it selected.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(position(&h, obj), start);
+    assert_eq!(selection(&h), [obj]);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(position(&h, obj), moved);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+
+    // The round handle rotates about the box center; Shift snaps to 15°.
+    let (rot_before, knob, center) = {
+        let app = h.state();
+        let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+        let e = level.element(obj).unwrap();
+        let view = app.viewport.last_view.unwrap();
+        let guard = app.render_state.renderer.read();
+        let r = guard.callback_resources.get::<Renderer>().unwrap();
+        let sprites = |p: &str| {
+            r.sprite(p).map(|t| Sprite {
+                size: t.size.as_vec2(),
+                alpha: t.alpha.as_ref(),
+            })
+        };
+        let shape = pick::Shape::of(&e, 256.0, &sprites);
+        let b = pick::selection_box(std::slice::from_ref(&shape)).unwrap();
+        let (_, knob) = crate::select::rotate_knob(&view, &b);
+        let Element::Object(o) = e else {
+            unreachable!()
+        };
+        (o.transform.rotation, knob, view.to_screen(b.center))
+    };
+    // A quarter turn clockwise around the center, plus a little extra that snapping removes.
+    let arm = knob - center;
+    let turned = center + egui::vec2(-arm.y, arm.x) * 1.0 + egui::vec2(0.0, 6.0);
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    drag(&mut h, knob, turned);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    let rot_after = match h.state().doc.as_ref().unwrap().doc.levels[0].element(obj) {
+        Some(Element::Object(o)) => o.transform.rotation,
+        _ => unreachable!(),
+    };
+    let turn = (rot_after - rot_before).to_degrees();
+    assert!((turn - 90.0).abs() < 1e-3, "turned {turn}°");
+    assert_eq!(position(&h, obj), start, "rotating about its own center");
+    shot(&mut h, "2b-rotated");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+
+    // Clicking empty space (outside the map) deselects.
+    let view = h.state().viewport.last_view.unwrap();
+    let empty = view.rect.left_top() + egui::vec2(5.0, 5.0);
+    click(&mut h, empty, Modifiers::NONE);
+    assert!(selection(&h).is_empty());
+
+    // So does Esc.
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [obj]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(selection(&h).is_empty());
+
+    // Box-select from empty space picks up whole elements inside the box.
+    let to = view.rect.center();
+    drag(&mut h, empty, to);
+    let boxed = selection(&h);
+    assert!(!boxed.is_empty());
+    shot(&mut h, "3-marquee");
+
+    // Delete removes them in one step; undo brings them all back.
+    let count = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level]
+            .objects
+            .len()
+    };
+    let before = count(&h);
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    assert!(count(&h) < before);
+    assert!(selection(&h).is_empty());
+    shot(&mut h, "4-deleted");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(count(&h), before);
+    assert_eq!(selection(&h), boxed);
+}

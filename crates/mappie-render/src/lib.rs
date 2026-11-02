@@ -19,7 +19,8 @@ use wgpu::util::DeviceExt;
 
 use lighting::{LightBaker, LightGrid};
 use mesh::{Batch, SceneMesh, Vertex};
-use textures::{TextureCache, TextureKind, Wrap};
+pub use textures::AlphaMask;
+use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -47,6 +48,11 @@ impl Camera {
             center: world_size * 0.5,
             zoom: zoom.max(1e-4),
         }
+    }
+
+    /// Inverse of [`Camera::screen_to_world`].
+    pub fn world_to_screen(&self, world: Vec2, viewport_px: Vec2) -> Vec2 {
+        (world - self.center) * self.zoom + viewport_px * 0.5
     }
 
     /// `screen_px` is relative to the viewport's top-left corner.
@@ -428,7 +434,6 @@ impl Renderer {
             return LoadReport::default();
         };
 
-        let sprites = sprite_textures(level);
         let terrain_slots: BTreeSet<&str> = level
             .terrain
             .iter()
@@ -438,31 +443,9 @@ impl Renderer {
             device,
             queue,
             assets,
-            TextureKind::Color,
-            sprites.iter().copied(),
-        );
-        failed.extend(self.textures.load_all(
-            device,
-            queue,
-            assets,
             TextureKind::Data,
             terrain_slots.iter().copied(),
-        ));
-        // Shadows bake from the same assets, so their failures are already reported.
-        let shadow = &doc.object_shadows;
-        let shadow_kind = mesh::shadow_kind(shadow);
-        self.textures.retain_shadows(shadow_kind);
-        let casters: BTreeSet<&str> = mesh::shadow_casters(level, shadow)
-            .map(|o| o.texture.as_str())
-            .filter(|p| !failed.iter().any(|(f, _)| f == p))
-            .collect();
-        self.textures
-            .load_all(device, queue, assets, shadow_kind, casters);
-
-        let size = |p: &str| self.textures.size(TextureKind::Color, p);
-        let mesh = GpuMesh::new(device, mesh::build_level(level, &doc.grid, shadow, size));
-        let occluders = GpuMesh::new(device, mesh::build_occluders(level, size));
-
+        );
         let terrain = level
             .terrain
             .as_ref()
@@ -472,19 +455,88 @@ impl Renderer {
         let grid = &doc.grid;
         let [r, g, b, a] = grid.color.to_f32();
         self.scene = Some(Scene {
-            mesh,
-            occluders,
+            mesh: GpuMesh::new(device, SceneMesh::default()),
+            occluders: GpuMesh::new(device, SceneMesh::default()),
             terrain,
             map_size: grid.world_size(),
             cell_size: grid.cell_size,
             grid_color: [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a],
         });
+        let (sprites, sprite_failures) = self.build_geometry(device, queue, doc, level, assets);
+        failed.extend(sprite_failures);
         self.relight(device, queue, doc, level_index, assets);
         LoadReport {
-            textures: sprites.len() + terrain_slots.len(),
+            textures: sprites + terrain_slots.len(),
             failed,
             elapsed: start.elapsed(),
         }
+    }
+
+    /// Rebuilds the loaded level's sprites, walls and occluders after its
+    /// elements change, loading any new textures. Terrain and lighting are
+    /// left as they are; call [`Renderer::relight`] if lighting should
+    /// follow. Returns textures that failed to load.
+    pub fn update_level(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level_index: usize,
+        assets: &AssetLibrary,
+    ) -> Vec<(String, String)> {
+        match doc.levels.get(level_index) {
+            Some(level) if self.scene.is_some() => {
+                self.build_geometry(device, queue, doc, level, assets).1
+            }
+            _ => {
+                self.load_level(device, queue, doc, level_index, assets)
+                    .failed
+            }
+        }
+    }
+
+    /// Loads sprite textures and rebuilds the scene's meshes. Returns the
+    /// number of sprite textures and the ones that failed.
+    fn build_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level: &Level,
+        assets: &AssetLibrary,
+    ) -> (usize, Vec<(String, String)>) {
+        let sprites = sprite_textures(level);
+        let failed = self.textures.load_all(
+            device,
+            queue,
+            assets,
+            TextureKind::Color,
+            sprites.iter().copied(),
+        );
+        // Shadows bake from the same assets, so their failures are already reported.
+        let shadow = &doc.object_shadows;
+        let shadow_kind = mesh::shadow_kind(shadow);
+        self.textures.retain_shadows(shadow_kind);
+        let casters: BTreeSet<&str> = mesh::shadow_casters(level, shadow)
+            .map(|o| o.texture.as_str())
+            .filter(|&p| self.textures.get(TextureKind::Color, p).is_some())
+            .collect();
+        self.textures
+            .load_all(device, queue, assets, shadow_kind, casters);
+
+        let size = |p: &str| self.textures.size(TextureKind::Color, p);
+        let mesh = GpuMesh::new(device, mesh::build_level(level, &doc.grid, shadow, size));
+        let occluders = GpuMesh::new(device, mesh::build_occluders(level, size));
+        if let Some(scene) = &mut self.scene {
+            scene.mesh = mesh;
+            scene.occluders = occluders;
+        }
+        (sprites.len(), failed)
+    }
+
+    /// A loaded sprite texture: its size and alpha mask, for picking.
+    pub fn sprite(&self, path: &str) -> Option<&GpuTexture> {
+        self.textures.get(TextureKind::Color, path)
     }
 
     fn terrain_bind_group(
