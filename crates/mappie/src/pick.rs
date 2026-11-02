@@ -35,7 +35,7 @@ impl Default for Filter {
     /// Floors are off: they cover most of a map, so clicking "empty" ground
     /// would grab one.
     fn default() -> Self {
-        Self([false, true, true, true, true])
+        Self([false, true, true, true, true, true])
     }
 }
 
@@ -136,6 +136,12 @@ impl Shape<'_> {
                 closed: p.closed,
                 half_width: p.width * 0.5,
             },
+            // Walls draw at their texture's thickness.
+            Element::Wall(w) => Shape::Line {
+                points: w.points.clone(),
+                closed: w.closed && w.points.len() > 2,
+                half_width: sprites(&w.texture).map_or(MISSING_SIZE, |s| s.size).y * 0.5,
+            },
             Element::Light(l) => Shape::Light {
                 center: l.position,
                 radius: l.range * cell_size,
@@ -211,13 +217,14 @@ fn order(level: &Level, kind: Kind, index: usize) -> (i32, u8, usize) {
         Kind::Pattern => level.patterns[index].layer,
         Kind::Path => level.paths[index].layer,
         Kind::Object => level.objects[index].layer,
-        Kind::Portal => WALL_LAYER,
+        Kind::Wall | Kind::Portal => WALL_LAYER,
         Kind::Light => i32::MAX,
     };
     let kind_order = match kind {
         Kind::Pattern => 0,
         Kind::Path => 1,
         Kind::Object => 3,
+        Kind::Wall => 4,
         Kind::Portal => 5,
         Kind::Light => 6,
     };

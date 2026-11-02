@@ -4,12 +4,12 @@
 //! switching level or document clears it, and kinds turned off in the
 //! filter can't stay selected.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
 use glam::Vec2;
-use mappie_doc::Document;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
+use mappie_doc::{Document, ElementId};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
 use crate::viewport::View;
@@ -60,16 +60,30 @@ impl Target<'_> {
         &self.doc.levels[self.level]
     }
 
-    /// Selected elements that still exist, with their collection index.
+    /// Selected elements that still exist, with their collection index,
+    /// plus the portals set in selected walls, which go where their wall goes.
     fn selected(&self) -> Vec<(usize, Element)> {
         let level = self.level();
-        self.selection
+        let mut out: Vec<(usize, Element)> = self
+            .selection
             .iter()
             .filter_map(|&r| {
                 let i = level.index_of(r)?;
                 Some((i, level.element_at(r.kind, i)?))
             })
-            .collect()
+            .collect();
+        let walls: BTreeSet<ElementId> = self
+            .selection
+            .iter()
+            .filter(|r| r.kind == Kind::Wall)
+            .map(|r| r.id)
+            .collect();
+        for (i, p) in level.portals.iter().enumerate() {
+            if p.wall.is_some_and(|at| walls.contains(&at.wall)) {
+                out.push((i, Element::Portal(p.clone())));
+            }
+        }
+        out
     }
 
     fn commit(&mut self, edit: Edit) -> Changed {
@@ -81,7 +95,7 @@ impl Target<'_> {
     }
 
     pub fn delete(&mut self) -> Changed {
-        let refs: Vec<ElementRef> = self.selection.iter().copied().collect();
+        let refs: Vec<ElementRef> = self.selected().iter().map(|(_, e)| e.reference()).collect();
         let mut b = EditBuilder::new(self.doc, self.level, "Delete");
         for r in refs {
             b.remove(r);
@@ -97,11 +111,28 @@ impl Target<'_> {
         // Keep the copies' stacking order the same as the originals'.
         originals.sort_by_key(|(i, e)| (e.kind(), *i));
         let mut b = EditBuilder::new(self.doc, self.level, "Duplicate");
-        let copies: Vec<ElementRef> = originals
-            .iter()
-            .map(|(_, e)| b.add(e.transformed(&Similarity::translate(offset))))
-            .collect();
-        *self.selection = copies.into_iter().collect();
+        // Walls sort before portals, so their copies' ids are known by the
+        // time the portals set in them are copied.
+        let mut wall_copies = BTreeMap::new();
+        let mut copies = Selection::new();
+        for (_, e) in &originals {
+            let mut copy = e.transformed(&Similarity::translate(offset));
+            if let Element::Portal(p) = &mut copy
+                && let Some(at) = &mut p.wall
+            {
+                if let Some(&wall) = wall_copies.get(&at.wall) {
+                    at.wall = wall;
+                    b.add(copy);
+                }
+                continue;
+            }
+            let r = b.add(copy);
+            if r.kind == Kind::Wall {
+                wall_copies.insert(e.id(), r.id);
+            }
+            copies.insert(r);
+        }
+        *self.selection = copies;
         let edit = b.finish();
         self.commit(edit)
     }
@@ -134,11 +165,13 @@ impl Target<'_> {
         *self.selection = pick::all(self.level(), filter).into_iter().collect();
     }
 
-    /// Drops selected elements that no longer exist or that `filter` hides.
+    /// Drops selected elements that no longer exist, that `filter` hides,
+    /// or that go with something else (portals set in walls).
     pub fn prune(&mut self, filter: Filter) {
         let level = &self.doc.levels[self.level];
-        self.selection
-            .retain(|&r| filter.allows(r.kind) && level.index_of(r).is_some());
+        self.selection.retain(|&r| {
+            filter.allows(r.kind) && level.element(r).is_some_and(|e| pick::selectable(&e))
+        });
     }
 }
 
@@ -148,6 +181,7 @@ fn rotation(e: &Element) -> f32 {
         Element::Pattern(p) => p.shape_rotation,
         Element::Path(p) => p.transform.rotation,
         Element::Object(o) => o.transform.rotation,
+        Element::Wall(_) => 0.0,
         Element::Portal(p) => p.direction.map_or(p.transform.rotation, |d| d.y.atan2(d.x)),
         Element::Light(l) => l.rotation,
     }
@@ -222,6 +256,7 @@ impl SelectTool {
                     Kind::Pattern => "Floors",
                     Kind::Path => "Paths",
                     Kind::Object => "Objects",
+                    Kind::Wall => "Walls",
                     Kind::Portal => "Portals",
                     Kind::Light => "Lights",
                 };
@@ -739,4 +774,152 @@ fn handle_at(view: &View, b: &Quad, p: Pos2) -> Option<Handle> {
         .iter()
         .position(|&c| view.to_screen(c).distance(p) <= HANDLE_GRAB)
         .map(Handle::Corner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mappie_doc::{Color, Grid, Level, Portal, Transform, Wall, WallAttachment};
+
+    const WALL: ElementRef = ElementRef {
+        kind: Kind::Wall,
+        id: 1,
+    };
+    const DOOR: ElementRef = ElementRef {
+        kind: Kind::Portal,
+        id: 2,
+    };
+
+    /// A wall with a door set in its middle.
+    fn doc() -> Document {
+        let wall = Wall {
+            id: 1,
+            points: vec![Vec2::ZERO, Vec2::new(512.0, 0.0)],
+            closed: false,
+            texture: "wall".into(),
+            color: Color::WHITE,
+            kind: 0,
+            joint: 0,
+            normalize_uv: false,
+            shadow: false,
+            block_light: true,
+        };
+        let door = Portal {
+            id: 2,
+            transform: Transform {
+                position: Vec2::new(256.0, 0.0),
+                ..Default::default()
+            },
+            direction: None,
+            texture: "door".into(),
+            radius: 64.0,
+            closed: true,
+            wall: Some(WallAttachment {
+                wall: 1,
+                segment: 0,
+                t: 0.5,
+            }),
+        };
+        Document {
+            format: mappie_doc::FORMAT_NAME.into(),
+            version: mappie_doc::FORMAT_VERSION,
+            grid: Grid {
+                cell_size: 256.0,
+                width: 4,
+                height: 4,
+                color: Color::BLACK,
+                texture: None,
+            },
+            packs: Vec::new(),
+            uses_default_assets: true,
+            next_id: 10,
+            object_shadows: Default::default(),
+            lighting: Default::default(),
+            levels: vec![Level {
+                walls: vec![wall],
+                portals: vec![door],
+                ..Default::default()
+            }],
+            imported_from: None,
+        }
+    }
+
+    fn with_wall_selected(f: impl FnOnce(&mut Target)) -> (Document, Selection) {
+        let mut doc = doc();
+        let mut history = History::default();
+        let mut selection = Selection::from([WALL]);
+        f(&mut Target {
+            doc: &mut doc,
+            level: 0,
+            history: &mut history,
+            selection: &mut selection,
+        });
+        (doc, selection)
+    }
+
+    #[test]
+    fn doors_move_with_their_wall() {
+        let s = Similarity {
+            pivot: Vec2::ZERO,
+            offset: Vec2::new(100.0, 50.0),
+            rotation: 0.0,
+            scale: 2.0,
+        };
+        let (doc, selection) = with_wall_selected(|t| {
+            t.transform(&s, "Scale");
+        });
+        let level = &doc.levels[0];
+        assert_eq!(level.walls[0].points[1], Vec2::new(1124.0, 50.0));
+        assert_eq!(level.portals[0].transform.position, Vec2::new(612.0, 50.0));
+        // The opening doesn't grow, so neither does the door.
+        assert_eq!(level.portals[0].transform.scale, Vec2::ONE);
+        assert_eq!(selection, Selection::from([WALL]));
+    }
+
+    #[test]
+    fn duplicated_walls_get_their_own_doors() {
+        let (doc, selection) = with_wall_selected(|t| {
+            t.duplicate(Vec2::new(0.0, 256.0));
+        });
+        let level = &doc.levels[0];
+        assert_eq!(level.walls.len(), 2);
+        assert_eq!(level.portals.len(), 2);
+        let copy = level.walls[1].id;
+        assert_eq!(level.portals[1].wall.unwrap().wall, copy);
+        assert_eq!(level.portals[1].transform.position, Vec2::new(256.0, 256.0));
+        assert_eq!(
+            selection,
+            Selection::from([ElementRef {
+                kind: Kind::Wall,
+                id: copy
+            }])
+        );
+    }
+
+    #[test]
+    fn deleting_a_wall_deletes_its_doors() {
+        let mut doc = doc();
+        let mut history = History::default();
+        let mut selection = Selection::from([WALL]);
+        let mut t = Target {
+            doc: &mut doc,
+            level: 0,
+            history: &mut history,
+            selection: &mut selection,
+        };
+        t.delete();
+        assert!(t.level().walls.is_empty() && t.level().portals.is_empty());
+        t.history.undo(t.doc);
+        assert_eq!(t.level().walls.len(), 1);
+        assert_eq!(t.level().portals.len(), 1);
+    }
+
+    #[test]
+    fn doors_in_walls_cant_stay_selected() {
+        let (_, selection) = with_wall_selected(|t| {
+            t.selection.insert(DOOR);
+            t.prune(Filter::default());
+        });
+        assert_eq!(selection, Selection::from([WALL]));
+    }
 }

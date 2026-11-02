@@ -291,6 +291,13 @@ pub struct Wall {
     pub joint: u32,
     pub normalize_uv: bool,
     pub shadow: bool,
+    /// Dungeondraft walls always block light; ours can be turned off.
+    #[serde(default = "yes")]
+    pub block_light: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

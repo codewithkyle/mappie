@@ -268,3 +268,47 @@ fn select_move_undo_deselect() {
     assert_eq!(count(&h), before);
     assert_eq!(selection(&h), boxed);
 }
+
+#[test]
+fn group_toggle_walls() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let Some(mut h) = harness() else { return };
+    let walls = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level]
+            .walls
+            .iter()
+            .map(|w| w.block_light)
+            .collect::<Vec<_>>()
+    };
+    let count = walls(&h).len();
+    assert!(count > 1);
+
+    // Pick only walls, then select them all.
+    {
+        let filter = &mut h.state_mut().select.filter;
+        for kind in Kind::ALL {
+            filter.set(kind, kind == Kind::Wall);
+        }
+    }
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    assert_eq!(selection(&h).len(), count);
+    assert!(selection(&h).iter().all(|r| r.kind == Kind::Wall));
+    shot(&mut h, "5-walls-selected");
+
+    // Their shared toggle turns light blocking off for every one, as one step.
+    h.get_by_role_and_label(Role::CheckBox, "Blocks light")
+        .click();
+    h.run_steps(2);
+    assert!(walls(&h).iter().all(|b| !b));
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().history.undo_label(),
+        Some("Edit light blocking")
+    );
+    shot(&mut h, "6-walls-unblocked");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(walls(&h).iter().all(|b| *b));
+    assert_eq!(selection(&h).len(), count, "undo reselects the walls");
+}

@@ -174,6 +174,7 @@ impl Importer {
                 joint: w.joint,
                 normalize_uv: w.normalize_uv,
                 shadow: w.shadow,
+                block_light: true,
             })
             .collect();
 

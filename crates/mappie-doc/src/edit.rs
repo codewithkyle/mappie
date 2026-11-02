@@ -6,7 +6,7 @@
 
 use glam::Vec2;
 
-use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal};
+use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Wall};
 
 /// The element types that can be selected and edited as a unit. Ordered
 /// bottom to top within a layer.
@@ -15,15 +15,17 @@ pub enum Kind {
     Pattern,
     Path,
     Object,
+    Wall,
     Portal,
     Light,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Pattern,
         Kind::Path,
         Kind::Object,
+        Kind::Wall,
         Kind::Portal,
         Kind::Light,
     ];
@@ -33,6 +35,7 @@ impl Kind {
             Kind::Pattern => "pattern",
             Kind::Path => "path",
             Kind::Object => "object",
+            Kind::Wall => "wall",
             Kind::Portal => "portal",
             Kind::Light => "light",
         }
@@ -52,6 +55,7 @@ pub enum Element {
     Pattern(Pattern),
     Path(PathElement),
     Object(Object),
+    Wall(Wall),
     Portal(Portal),
     Light(Light),
 }
@@ -99,6 +103,7 @@ impl Element {
             Element::Pattern(_) => Kind::Pattern,
             Element::Path(_) => Kind::Path,
             Element::Object(_) => Kind::Object,
+            Element::Wall(_) => Kind::Wall,
             Element::Portal(_) => Kind::Portal,
             Element::Light(_) => Kind::Light,
         }
@@ -109,6 +114,7 @@ impl Element {
             Element::Pattern(e) => e.id,
             Element::Path(e) => e.id,
             Element::Object(e) => e.id,
+            Element::Wall(e) => e.id,
             Element::Portal(e) => e.id,
             Element::Light(e) => e.id,
         }
@@ -126,6 +132,7 @@ impl Element {
             Element::Pattern(e) => e.id = id,
             Element::Path(e) => e.id = id,
             Element::Object(e) => e.id = id,
+            Element::Wall(e) => e.id = id,
             Element::Portal(e) => e.id = id,
             Element::Light(e) => e.id = id,
         }
@@ -136,13 +143,17 @@ impl Element {
             Element::Pattern(e) => e.transform.position,
             Element::Path(e) => e.transform.position,
             Element::Object(e) => e.transform.position,
+            // Wall corners usually sit on the grid, so moves snap by one.
+            Element::Wall(e) => e.points.first().copied().unwrap_or_default(),
             Element::Portal(e) => e.transform.position,
             Element::Light(e) => e.position,
         }
     }
 
     /// The element moved as a rigid body by `s`. Scaling multiplies each
-    /// element's own scale; a light's scale is its range.
+    /// element's own scale; a light's scale is its range. A wall's corners
+    /// spread apart instead, and its portals keep their size, since the
+    /// openings they cut don't scale.
     pub fn transformed(&self, s: &Similarity) -> Element {
         let mut e = self.clone();
         match &mut e {
@@ -163,10 +174,17 @@ impl Element {
                 o.transform.rotation += s.rotation;
                 o.transform.scale *= s.scale;
             }
+            Element::Wall(w) => {
+                for p in &mut w.points {
+                    *p = s.apply(*p);
+                }
+            }
             Element::Portal(p) => {
                 p.transform.position = s.apply(p.transform.position);
                 p.transform.rotation += s.rotation;
-                p.transform.scale *= s.scale;
+                if p.wall.is_none() {
+                    p.transform.scale *= s.scale;
+                }
                 if let Some(d) = &mut p.direction {
                     *d = Vec2::from_angle(s.rotation).rotate(*d);
                 }
@@ -188,6 +206,7 @@ impl Level {
             Kind::Pattern => self.patterns.iter().position(|e| e.id == r.id),
             Kind::Path => self.paths.iter().position(|e| e.id == r.id),
             Kind::Object => self.objects.iter().position(|e| e.id == r.id),
+            Kind::Wall => self.walls.iter().position(|e| e.id == r.id),
             Kind::Portal => self.portals.iter().position(|e| e.id == r.id),
             Kind::Light => self.lights.iter().position(|e| e.id == r.id),
         }
@@ -198,6 +217,7 @@ impl Level {
             Kind::Pattern => self.patterns.len(),
             Kind::Path => self.paths.len(),
             Kind::Object => self.objects.len(),
+            Kind::Wall => self.walls.len(),
             Kind::Portal => self.portals.len(),
             Kind::Light => self.lights.len(),
         }
@@ -208,6 +228,7 @@ impl Level {
             Kind::Pattern => Element::Pattern(self.patterns.get(index)?.clone()),
             Kind::Path => Element::Path(self.paths.get(index)?.clone()),
             Kind::Object => Element::Object(self.objects.get(index)?.clone()),
+            Kind::Wall => Element::Wall(self.walls.get(index)?.clone()),
             Kind::Portal => Element::Portal(self.portals.get(index)?.clone()),
             Kind::Light => Element::Light(self.lights.get(index)?.clone()),
         })
@@ -244,6 +265,7 @@ impl Level {
             Element::Pattern(v) => put!(self.patterns, v),
             Element::Path(v) => put!(self.paths, v),
             Element::Object(v) => put!(self.objects, v),
+            Element::Wall(v) => put!(self.walls, v),
             Element::Portal(v) => put!(self.portals, v),
             Element::Light(v) => put!(self.lights, v),
         }
@@ -254,6 +276,7 @@ impl Level {
             Kind::Pattern => drop(self.patterns.remove(index)),
             Kind::Path => drop(self.paths.remove(index)),
             Kind::Object => drop(self.objects.remove(index)),
+            Kind::Wall => drop(self.walls.remove(index)),
             Kind::Portal => drop(self.portals.remove(index)),
             Kind::Light => drop(self.lights.remove(index)),
         }

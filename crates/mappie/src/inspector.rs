@@ -1,7 +1,8 @@
-//! Property editor for a single selected element.
+//! Property editor for the selected element, or the settings a group of
+//! same-kind elements share.
 
 use eframe::egui;
-use mappie_doc::edit::Element;
+use mappie_doc::edit::{Element, Kind};
 use mappie_doc::{Color, Transform};
 
 /// An edited copy of the element, the undo label, and whether it continues
@@ -18,6 +19,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
         Element::Pattern(p) => &p.texture,
         Element::Path(p) => &p.texture,
         Element::Object(o) => &o.texture,
+        Element::Wall(w) => &w.texture,
         Element::Portal(p) => &p.texture,
         Element::Light(l) => &l.texture,
     };
@@ -82,6 +84,11 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 n.note(ui.checkbox(&mut o.block_light, ""), "Edit light blocking");
                 ui.end_row();
             }
+            Element::Wall(w) => {
+                ui.label("Blocks light");
+                n.note(ui.checkbox(&mut w.block_light, ""), "Edit light blocking");
+                ui.end_row();
+            }
             Element::Portal(p) => {
                 transform(ui, &mut p.transform, cell, &mut n);
                 ui.label("Closed");
@@ -132,6 +139,91 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
     }
 
     n.edit.map(|(label, merge)| (out, label, merge))
+}
+
+/// An on/off setting that a group of elements can share.
+#[derive(Clone, Copy)]
+enum Toggle {
+    Flipped,
+    Shadow,
+    BlocksLight,
+}
+
+impl Toggle {
+    /// The toggles elements of `kind` have, in inspector order.
+    fn of(kind: Kind) -> &'static [Toggle] {
+        match kind {
+            Kind::Object => &[Toggle::Flipped, Toggle::Shadow, Toggle::BlocksLight],
+            Kind::Path | Kind::Wall => &[Toggle::BlocksLight],
+            Kind::Pattern | Kind::Portal | Kind::Light => &[],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Toggle::Flipped => "Flipped",
+            Toggle::Shadow => "Shadow",
+            Toggle::BlocksLight => "Blocks light",
+        }
+    }
+
+    fn undo_label(self) -> &'static str {
+        match self {
+            Toggle::Flipped => "Flip",
+            Toggle::Shadow => "Edit shadow",
+            Toggle::BlocksLight => "Edit light blocking",
+        }
+    }
+
+    fn field(self, e: &mut Element) -> Option<&mut bool> {
+        match (self, e) {
+            (Toggle::Flipped, Element::Object(o)) => Some(&mut o.mirror),
+            (Toggle::Shadow, Element::Object(o)) => Some(&mut o.shadow),
+            (Toggle::BlocksLight, Element::Object(o)) => Some(&mut o.block_light),
+            (Toggle::BlocksLight, Element::Path(p)) => Some(&mut p.block_light),
+            (Toggle::BlocksLight, Element::Wall(w)) => Some(&mut w.block_light),
+            _ => None,
+        }
+    }
+}
+
+/// Shows the toggles a group of elements of the same kind share. A toggle
+/// that's on for only some of them shows as mixed; clicking it sets it for
+/// all. Returns the edited copies and the undo label.
+pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &'static str)> {
+    let kind = group.first()?.kind();
+    if group.iter().any(|e| e.kind() != kind) {
+        return None;
+    }
+    let mut edited = None;
+    egui::Grid::new("group inspector")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for &toggle in Toggle::of(kind) {
+                let mut copies = group.to_vec();
+                let on = copies
+                    .iter_mut()
+                    .filter_map(|e| toggle.field(e))
+                    .filter(|v| **v)
+                    .count();
+                let mut all = on == copies.len();
+                let label = ui.label(toggle.label());
+                let mixed = on > 0 && !all;
+                let r = ui
+                    .add(egui::Checkbox::without_text(&mut all).indeterminate(mixed))
+                    .labelled_by(label.id);
+                if r.changed() {
+                    for e in &mut copies {
+                        if let Some(v) = toggle.field(e) {
+                            *v = all;
+                        }
+                    }
+                    edited = Some((copies, toggle.undo_label()));
+                }
+                ui.end_row();
+            }
+        });
+    edited
 }
 
 /// Which edit, if any, the widgets made this frame.
@@ -196,4 +288,75 @@ fn transform(ui: &mut egui::Ui, t: &mut Transform, cell: f32, note: &mut Notes) 
     }
     note.note(r, "Edit scale");
     ui.end_row();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use mappie_doc::Wall;
+
+    fn wall(id: u64, block_light: bool) -> Element {
+        Element::Wall(Wall {
+            id,
+            points: vec![glam::Vec2::ZERO, glam::Vec2::X],
+            closed: false,
+            texture: "wall".into(),
+            color: Color::WHITE,
+            kind: 0,
+            joint: 0,
+            normalize_uv: false,
+            shadow: false,
+            block_light,
+        })
+    }
+
+    fn blocking(group: &[Element]) -> Vec<bool> {
+        group
+            .iter()
+            .map(|e| matches!(e, Element::Wall(w) if w.block_light))
+            .collect()
+    }
+
+    #[test]
+    fn mixed_toggle_sets_the_whole_group() {
+        let group = vec![wall(1, true), wall(2, false), wall(3, true)];
+        let mut h = Harness::new_ui_state(
+            |ui, group: &mut Vec<Element>| {
+                if let Some((edited, label)) = group_ui(ui, group) {
+                    assert_eq!(label, "Edit light blocking");
+                    *group = edited;
+                }
+            },
+            group,
+        );
+        h.get_by_role_and_label(Role::CheckBox, "Blocks light")
+            .click();
+        h.run();
+        assert_eq!(blocking(h.state()), [true, true, true]);
+        h.get_by_role_and_label(Role::CheckBox, "Blocks light")
+            .click();
+        h.run();
+        assert_eq!(blocking(h.state()), [false, false, false]);
+    }
+
+    #[test]
+    fn mixed_kinds_share_nothing() {
+        let object = Element::Object(mappie_doc::Object {
+            id: 2,
+            transform: Transform::default(),
+            mirror: false,
+            texture: "crate".into(),
+            layer: 100,
+            shadow: false,
+            block_light: false,
+            custom_color: None,
+        });
+        let h = Harness::new_ui(|ui| {
+            assert!(group_ui(ui, &[wall(1, true), object.clone()]).is_none());
+        });
+        assert!(h.query_by_label("Blocks light").is_none());
+    }
 }

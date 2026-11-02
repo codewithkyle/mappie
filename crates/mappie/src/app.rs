@@ -11,6 +11,7 @@ use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
 use crate::inspector;
+use crate::pick;
 use crate::pick::Sprite;
 use crate::select::{Changed, SelectTool, Selection, Target};
 use crate::viewport::Viewport;
@@ -205,7 +206,11 @@ impl App {
             self.load_level(level);
         }
         if let Some(open) = &mut self.doc {
-            open.selection = touched.into_iter().collect();
+            let level = &open.doc.levels[self.level];
+            open.selection = touched
+                .into_iter()
+                .filter(|&r| level.element(r).is_some_and(|e| pick::selectable(&e)))
+                .collect();
         }
     }
 
@@ -648,7 +653,8 @@ impl App {
                 ui.weak("Nothing selected. Click to select, drag on empty map to box-select.");
                 None
             }
-            [one] => inspector::ui(ui, one, open.doc.grid.cell_size),
+            [one] => inspector::ui(ui, one, open.doc.grid.cell_size)
+                .map(|(e, label, merge)| (vec![e], label, merge)),
             many => {
                 let mut counts = BTreeMap::new();
                 for e in many {
@@ -659,12 +665,14 @@ impl App {
                     .map(|(k, n)| format!("{n} {}{}", k.name(), if *n == 1 { "" } else { "s" }))
                     .collect();
                 ui.label(format!("{} selected: {}", many.len(), parts.join(", ")));
-                None
+                inspector::group_ui(ui, many).map(|(es, label)| (es, label, false))
             }
         };
-        if let Some((e, label, merge)) = edited {
+        if let Some((es, label, merge)) = edited {
             let mut b = EditBuilder::new(&mut open.doc, self.level, label);
-            b.modify(e);
+            for e in es {
+                b.modify(e);
+            }
             open.history.push_merging(b.finish(), merge);
             self.refresh(Changed {
                 geometry: true,

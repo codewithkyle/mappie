@@ -190,15 +190,15 @@ pub fn build_level_with(
     mesh
 }
 
-/// Everything that blocks light: walls (open where their open portals
-/// are), closed freestanding portals, and paths and objects with
+/// Everything that blocks light: closed freestanding portals, and walls
+/// (open where their open portals are), paths and objects with
 /// `block_light`. Only the textures' alpha matters.
 pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) -> SceneMesh {
     let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
     let mut mesh = SceneMesh::default();
     let (closed, open): (Vec<Portal>, Vec<Portal>) =
         level.portals.iter().cloned().partition(|p| p.closed);
-    for w in &level.walls {
+    for w in level.walls.iter().filter(|w| w.block_light) {
         wall(&mut mesh, w, &open, size(&w.texture));
     }
     for p in closed.iter().filter(|p| p.wall.is_none()) {
@@ -988,6 +988,7 @@ mod tests {
                 joint: 0,
                 normalize_uv: false,
                 shadow: false,
+                block_light: true,
             }],
             ..Default::default()
         };
@@ -1021,6 +1022,36 @@ mod tests {
         // An open door lets light through.
         level.portals[0].closed = false;
         assert_eq!(batches(&level)[0], ("wall".to_owned(), 24));
+        // A wall can be made to let light through.
+        level.walls[0].block_light = false;
+        assert_eq!(batches(&level)[0].0, "gate");
+    }
+
+    #[test]
+    fn paths_block_light_when_asked() {
+        let fence = PathElement {
+            id: 1,
+            transform: Transform::default(),
+            points: vec![Vec2::ZERO, Vec2::new(200.0, 0.0)],
+            closed: false,
+            smoothness: 0.0,
+            texture: "fence".into(),
+            width: 40.0,
+            layer: 0,
+            fade_in: false,
+            fade_out: false,
+            grow: false,
+            shrink: false,
+            block_light: false,
+        };
+        let mut level = Level {
+            paths: vec![fence],
+            ..Default::default()
+        };
+        let occluders = |level: &Level| build_occluders(level, |_| Some(UVec2::new(64, 20)));
+        assert!(occluders(&level).batches.is_empty());
+        level.paths[0].block_light = true;
+        assert_eq!(occluders(&level).batches[0].texture, "fence");
     }
 
     #[test]
@@ -1045,6 +1076,7 @@ mod tests {
             joint: 0,
             normalize_uv: false,
             shadow: false,
+            block_light: true,
         };
         let level = Level {
             walls: vec![wall],
@@ -1081,6 +1113,7 @@ mod tests {
             joint,
             normalize_uv: false,
             shadow: false,
+            block_light: true,
         };
         let corner_points = |joint| {
             let level = Level {
@@ -1118,6 +1151,7 @@ mod tests {
             joint: 0,
             normalize_uv: false,
             shadow: false,
+            block_light: true,
         };
         let door = |wall| Portal {
             id: 8,
