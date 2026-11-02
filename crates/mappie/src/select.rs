@@ -21,10 +21,10 @@ use crate::viewport::View;
 
 pub type Selection = BTreeSet<ElementRef>;
 
-const ACCENT: Color32 = Color32::from_rgb(64, 160, 255);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(64, 160, 255);
 /// Screen-space sizes, in UI points.
-const HANDLE_RADIUS: f32 = 4.5;
-const HANDLE_GRAB: f32 = 8.0;
+pub(crate) const HANDLE_RADIUS: f32 = 4.5;
+pub(crate) const HANDLE_GRAB: f32 = 8.0;
 const ROTATE_KNOB_GAP: f32 = 22.0;
 const LIGHT_ICON_RADIUS: f32 = 7.0;
 const PICK_SLOP: f32 = 4.0;
@@ -61,7 +61,7 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
-    fn level(&self) -> &Level {
+    pub(crate) fn level(&self) -> &Level {
         &self.doc.levels[self.level]
     }
 
@@ -106,7 +106,7 @@ impl Target<'_> {
         out
     }
 
-    fn commit(&mut self, edit: Edit) -> Changed {
+    pub(crate) fn commit(&mut self, edit: Edit) -> Changed {
         if edit.is_empty() {
             return Changed::default();
         }

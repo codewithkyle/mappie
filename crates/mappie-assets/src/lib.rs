@@ -131,6 +131,13 @@ impl AssetLibrary {
         self.textures.contains_key(path)
     }
 
+    /// Every texture path with the pack providing it, in no particular order.
+    pub fn textures(&self) -> impl Iterator<Item = (&str, &Pack)> {
+        self.textures
+            .iter()
+            .map(|(path, &idx)| (path.as_str(), &self.packs[idx]))
+    }
+
     /// The custom-color rule for the pack providing `path`.
     pub fn recolor_rule(&self, path: &str) -> RecolorRule {
         self.textures

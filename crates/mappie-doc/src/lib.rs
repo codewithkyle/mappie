@@ -11,6 +11,7 @@ mod color;
 pub mod edit;
 mod import;
 pub mod points;
+pub mod rooms;
 mod tiles;
 
 use std::path::Path;

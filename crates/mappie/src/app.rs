@@ -13,6 +13,7 @@ use crate::Args;
 use crate::inspector;
 use crate::pick;
 use crate::pick::Sprite;
+use crate::room::{Asset, RoomTool, room_assets};
 use crate::select::{Changed, SelectTool, Selection, Target};
 use crate::viewport::Viewport;
 
@@ -25,7 +26,12 @@ pub struct App {
     pub(crate) level: usize,
     pub(crate) viewport: Viewport,
     view: ViewOptions,
+    pub(crate) tool: Tool,
     pub(crate) select: SelectTool,
+    pub(crate) room: RoomTool,
+    /// Floor tilesets and wall textures the room tool offers.
+    tilesets: Vec<Asset>,
+    wall_textures: Vec<Asset>,
     /// Waiting on the unsaved-changes prompt before doing this.
     confirm: Option<Pending>,
     /// Unsaved changes were dealt with; let the window close.
@@ -59,6 +65,13 @@ impl OpenDoc {
     }
 }
 
+/// What the primary button does on the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tool {
+    Select,
+    Room,
+}
+
 /// Something that discards the open document once unsaved changes are
 /// saved or dropped.
 #[derive(Debug, Clone)]
@@ -86,6 +99,7 @@ impl App {
             .insert(renderer);
 
         let (assets, asset_errors) = load_assets(&args.dd, &args.packs);
+        let (tilesets, wall_textures) = room_assets(&assets);
         let mut app = Self {
             render_state,
             assets,
@@ -94,7 +108,11 @@ impl App {
             level: 0,
             viewport: Viewport::default(),
             view: ViewOptions::default(),
+            tool: Tool::Select,
             select: SelectTool::default(),
+            room: RoomTool::default(),
+            tilesets,
+            wall_textures,
             confirm: None,
             allow_close: false,
             title: String::new(),
@@ -128,6 +146,7 @@ impl App {
     }
 
     fn load_level(&mut self, index: usize) {
+        self.room.cancel();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
             open.selection.clear();
@@ -406,6 +425,19 @@ impl App {
                     });
                 }
             });
+            ui.menu_button("Tools", |ui| {
+                for (tool, label, keys) in
+                    [(Tool::Select, "Select", "V"), (Tool::Room, "Room", "B")]
+                {
+                    let on = self.tool == tool;
+                    if ui
+                        .add(egui::Button::selectable(on, label).shortcut_text(keys))
+                        .clicked()
+                    {
+                        self.set_tool(tool);
+                    }
+                }
+            });
             ui.menu_button("View", |ui| {
                 if ui.button("Fit map (Home)").clicked() {
                     self.viewport.fit_pending = true;
@@ -520,7 +552,26 @@ impl App {
         if let Some(i) = switch_to {
             self.load_level(i);
         }
-        self.selection_section(ui);
+        ui.separator();
+        ui.horizontal(|ui| {
+            for (tool, label, tip) in [(Tool::Select, "Select", "V"), (Tool::Room, "Room", "B")] {
+                if ui
+                    .selectable_label(self.tool == tool, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.set_tool(tool);
+                }
+            }
+        });
+        match self.tool {
+            Tool::Select => self.selection_section(ui),
+            Tool::Room => {
+                ui.strong("Room");
+                self.room
+                    .options_ui(ui, &self.tilesets, &self.wall_textures);
+            }
+        }
         self.lighting_section(ui);
         self.shadow_section(ui);
         self.packs_section(ui);
@@ -633,10 +684,17 @@ impl App {
         }
     }
 
+    fn set_tool(&mut self, tool: Tool) {
+        if self.select.is_busy() {
+            return;
+        }
+        self.room.cancel();
+        self.tool = tool;
+    }
+
     /// What's selected, with its properties editable for a single element.
     fn selection_section(&mut self, ui: &mut egui::Ui) {
         let Some(open) = &mut self.doc else { return };
-        ui.separator();
         ui.strong("Selection");
         self.select.options_ui(ui);
         let level = &open.doc.levels[self.level];
@@ -768,6 +826,11 @@ impl eframe::App for App {
                     return Changed::default();
                 };
                 let (response, view) = self.viewport.ui(ui, open.doc.grid.world_size(), self.view);
+                if self.tool == Tool::Room {
+                    let level = &open.doc.levels[self.level];
+                    self.room
+                        .choose_defaults(level, &self.tilesets, &self.wall_textures);
+                }
                 let guard = self.render_state.renderer.read();
                 let r = guard.callback_resources.get::<Renderer>().unwrap();
                 let sprites = |p: &str| {
@@ -783,10 +846,23 @@ impl eframe::App for App {
                     selection: &mut open.selection,
                 };
                 let panning = self.viewport.panning || self.confirm.is_some();
-                self.select
-                    .ui(ui, &response, &view, panning, &mut target, &sprites)
+                match self.tool {
+                    Tool::Select => {
+                        self.select
+                            .ui(ui, &response, &view, panning, &mut target, &sprites)
+                    }
+                    Tool::Room => self.room.ui(ui, &response, &view, panning, &mut target),
+                }
             })
             .inner;
+        // Esc with nothing left to cancel goes back to selecting.
+        if self.tool == Tool::Room
+            && self.confirm.is_none()
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.set_tool(Tool::Select);
+        }
         self.refresh(changed);
         self.confirm_dialog(&ctx);
     }
@@ -820,11 +896,29 @@ impl App {
         if key(Modifiers::NONE, Key::G) {
             self.view.show_grid ^= true;
         }
+        if key(Modifiers::NONE, Key::V) {
+            self.set_tool(Tool::Select);
+        }
+        if key(Modifiers::NONE, Key::B) {
+            self.set_tool(Tool::Room);
+        }
     }
 }
 
 /// Shown under Help.
 const CONTROLS: &[(&str, &str)] = &[
+    ("V / B", "Select tool / Room tool"),
+    ("Room: drag", "Draw a rectangular room"),
+    (
+        "Room: click corners",
+        "Draw any shape; finish on the first corner, double-click or Enter",
+    ),
+    (
+        "Room: Alt",
+        "Cut the shape out instead (hold when finishing)",
+    ),
+    ("Room: Backspace", "Remove the last corner"),
+    ("Room: Esc", "Drop the shape, or back to Select"),
     ("Click", "Select"),
     ("Shift+click", "Add to / remove from selection"),
     ("Alt+click", "Select the next thing down"),

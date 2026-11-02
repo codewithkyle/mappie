@@ -223,7 +223,7 @@ fn seat_portals(level: &Level, mut out: Vec<Element>) -> Vec<Element> {
 }
 
 /// The ends of segment `i` of `w`.
-fn segment(w: &Wall, i: usize) -> Option<(Vec2, Vec2)> {
+pub(crate) fn segment(w: &Wall, i: usize) -> Option<(Vec2, Vec2)> {
     let n = w.points.len();
     let segments = if w.closed && n > 2 {
         n
@@ -266,7 +266,7 @@ fn reseat(p: &mut Portal, old: &Wall, new: &Wall) {
     }
 }
 
-fn angle(v: Vec2) -> f32 {
+pub(crate) fn angle(v: Vec2) -> f32 {
     v.y.atan2(v.x)
 }
 

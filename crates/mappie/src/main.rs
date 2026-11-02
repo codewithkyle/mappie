@@ -1,6 +1,7 @@
 mod app;
 mod inspector;
 mod pick;
+mod room;
 mod select;
 #[cfg(test)]
 mod ui_tests;

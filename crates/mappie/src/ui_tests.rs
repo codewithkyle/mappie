@@ -491,3 +491,111 @@ fn room_points_edit_floor_and_walls_together() {
     assert_eq!(back.walls, start.walls);
     assert_eq!(back.portals, start.portals);
 }
+
+#[test]
+fn room_tool_joins_and_cuts_rooms() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let level = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level].clone()
+    };
+    let area = |ring: &[Vec2]| {
+        let n = ring.len();
+        (0..n)
+            .map(|i| ring[i].perp_dot(ring[(i + 1) % n]))
+            .sum::<f32>()
+            .abs()
+            * 0.5
+    };
+    let start = level(&h);
+    let room = start.tiles[0].clone();
+    let wall = room.wall.unwrap();
+    let wall_of = |l: &mappie_doc::Level| l.walls.iter().find(|w| w.id == wall).unwrap().clone();
+    let view = h.state().viewport.last_view.unwrap();
+    let screen = |p: Vec2| view.to_screen(p);
+
+    // B picks the room tool, offering more of the room that's there.
+    key(&mut h, Modifiers::NONE, Key::B);
+    assert_eq!(h.state().tool, crate::app::Tool::Room);
+    assert_eq!(h.state().room.tileset, room.tileset);
+    assert_eq!(h.state().room.wall, wall_of(&start).texture);
+
+    // A rectangle over the room's bottom-right corner joins it: one floor,
+    // one wall around both, and every door still in it where it was.
+    drag(
+        &mut h,
+        screen(Vec2::new(3840.0, 4608.0)),
+        screen(Vec2::new(4864.0, 5376.0)),
+    );
+    let joined = level(&h);
+    let [floor] = joined.tiles.as_slice() else {
+        panic!("{:?}", joined.tiles)
+    };
+    let w = wall_of(&joined);
+    assert_eq!(joined.walls.len(), start.walls.len());
+    assert_eq!(floor.wall, Some(wall));
+    assert_eq!(w.points.len(), 8);
+    let added = 1024.0 * 768.0 - (4042.0 - 3840.0) * (4992.0 - 4608.0);
+    let both = area(&room.outline) + added;
+    assert!((area(&floor.outline) - both).abs() < 1.0);
+    assert!((area(&w.points) - both).abs() < 1.0);
+    assert_eq!(joined.portals.len(), start.portals.len());
+    for (before, after) in start.portals.iter().zip(&joined.portals) {
+        assert!(before.transform.position.distance(after.transform.position) < 0.01);
+        assert_eq!(before.transform.rotation, after.transform.rotation);
+        let at = after.wall.unwrap();
+        let i = at.segment as usize;
+        let on = w.points[i].lerp(w.points[(i + 1) % w.points.len()], at.t);
+        assert!(on.distance(after.transform.position) < 0.01, "{after:?}");
+    }
+    assert_eq!(
+        selection(&h),
+        [ElementRef {
+            kind: Kind::Tiles,
+            id: floor.id
+        }]
+    );
+    shot(&mut h, "12-room-joined");
+
+    // Click a notch out of the top wall, finishing with Alt to cut: the
+    // door that was there goes with it.
+    let notch = [
+        Vec2::new(3200.0, 3712.0),
+        Vec2::new(3712.0, 3712.0),
+        Vec2::new(3712.0, 4096.0),
+        Vec2::new(3200.0, 4096.0),
+    ];
+    for &c in &notch {
+        click(&mut h, screen(c), Modifiers::NONE);
+    }
+    click(&mut h, screen(notch[0]), Modifiers::ALT);
+    let cut = level(&h);
+    let [floor] = cut.tiles.as_slice() else {
+        panic!("{:?}", cut.tiles)
+    };
+    let w = wall_of(&cut);
+    assert_eq!(w.points.len(), 12);
+    let less = both - 512.0 * 256.0;
+    assert!((area(&floor.outline) - less).abs() < 1.0);
+    assert!((area(&w.points) - less).abs() < 1.0);
+    let door = Vec2::new(3456.0, 3840.0);
+    assert!(
+        cut.portals
+            .iter()
+            .all(|p| p.transform.position.distance(door) > 1.0)
+    );
+    assert_eq!(cut.portals.len(), start.portals.len() - 1);
+    shot(&mut h, "13-room-cut");
+
+    // Esc goes back to selecting, and undo takes both steps back.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().tool, crate::app::Tool::Select);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    let back = level(&h);
+    assert_eq!(back.tiles, start.tiles);
+    assert_eq!(back.walls, start.walls);
+    assert_eq!(back.portals, start.portals);
+}

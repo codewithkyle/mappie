@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use crate::{AssetPath, Color, ElementId, Error, Tiles};
 
-type Contour = Vec<[f64; 2]>;
+pub(crate) type Contour = Vec<[f64; 2]>;
 
 /// Painted cells, as Dungeondraft stores them.
 #[derive(Debug, Default, Deserialize)]
@@ -165,11 +165,11 @@ pub(crate) fn upgrade_v1(doc: &mut serde_json::Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn contour(points: &[Vec2]) -> Contour {
+pub(crate) fn contour(points: &[Vec2]) -> Contour {
     points.iter().map(|p| [p.x as f64, p.y as f64]).collect()
 }
 
-fn point(p: [f64; 2]) -> Vec2 {
+pub(crate) fn point(p: [f64; 2]) -> Vec2 {
     Vec2::new(p[0] as f32, p[1] as f32)
 }
 
@@ -179,7 +179,7 @@ fn square(min: Vec2, size: f32) -> Contour {
 }
 
 /// Total area of shapes, holes subtracted.
-fn area(shapes: &[Vec<Contour>]) -> f64 {
+pub(crate) fn area(shapes: &[Vec<Contour>]) -> f64 {
     let ring = |c: &[[f64; 2]]| {
         let n = c.len();
         (0..n)
