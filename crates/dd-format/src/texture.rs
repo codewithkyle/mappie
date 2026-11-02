@@ -45,7 +45,36 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, Error> {
         Some(rest) => unwrap_gdim(rest)?,
         None => bytes,
     };
-    Ok(image::load_from_memory(bytes)?.into_rgba8())
+    let bytes = with_webp_alpha_flag(bytes);
+    Ok(image::load_from_memory(&bytes)?.into_rgba8())
+}
+
+/// Many pack WebPs (e.g. Forgotten Adventures' shadow paths) are extended
+/// WebPs whose header leaves the "has alpha" flag clear even though the image
+/// data carries alpha. libwebp, which DD uses, decodes the alpha anyway; our
+/// decoder trusts the flag and returns an opaque image. Set the flag whenever
+/// the file holds alpha data (a lossless image or an `ALPH` chunk).
+pub(crate) fn with_webp_alpha_flag(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const ALPHA_FLAG: u8 = 0x10;
+    let extended = bytes.len() >= 30
+        && &bytes[..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && &bytes[12..16] == b"VP8X";
+    if !extended || bytes[20] & ALPHA_FLAG != 0 {
+        return bytes.into();
+    }
+    let mut at = 30;
+    while let Some(header) = bytes.get(at..at + 8) {
+        let tag = &header[..4];
+        if tag == b"VP8L" || tag == b"ALPH" {
+            let mut fixed = bytes.to_vec();
+            fixed[20] |= ALPHA_FLAG;
+            return fixed.into();
+        }
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        at += 8 + size + (size & 1);
+    }
+    bytes.into()
 }
 
 fn unwrap_gdim(rest: &[u8]) -> Result<&[u8], Error> {
@@ -111,6 +140,40 @@ metadata={
 
 source_file="res://textures/chair.png"
 "#;
+
+    /// An extended WebP holding a lossless image with alpha, but with the
+    /// header's alpha flag clear, as some Forgotten Adventures assets are.
+    #[test]
+    fn decodes_alpha_despite_missing_flag() {
+        use image::codecs::webp::WebPEncoder;
+        let img = sample_image();
+        let mut simple = Vec::new();
+        WebPEncoder::new_lossless(&mut simple)
+            .encode(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        assert_eq!(&simple[12..16], b"VP8L");
+        let vp8l = &simple[12..];
+
+        let mut vp8x = b"VP8X".to_vec();
+        vp8x.extend_from_slice(&10u32.to_le_bytes());
+        // No flags set, so no alpha.
+        vp8x.extend_from_slice(&[0, 0, 0, 0]);
+        for d in [img.width() - 1, img.height() - 1] {
+            vp8x.extend_from_slice(&d.to_le_bytes()[..3]);
+        }
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&((4 + vp8x.len() + vp8l.len()) as u32).to_le_bytes());
+        file.extend_from_slice(b"WEBP");
+        file.extend_from_slice(&vp8x);
+        file.extend_from_slice(vp8l);
+
+        assert_eq!(decode(&file).unwrap(), img);
+    }
 
     #[test]
     fn parses_remap() {

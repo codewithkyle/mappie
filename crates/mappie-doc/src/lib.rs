@@ -154,6 +154,8 @@ pub struct Level {
     pub layers: Vec<Layer>,
     pub terrain: Option<Terrain>,
     pub tiles: Option<Tiles>,
+    /// Room floors; tiles only show inside them.
+    pub rooms: Vec<Room>,
     pub cave: Option<Cave>,
     pub patterns: Vec<Pattern>,
     pub walls: Vec<Wall>,
@@ -236,6 +238,17 @@ impl Tiles {
         }
         out
     }
+}
+
+/// A room's floor outline. Tiles are clipped to rooms, so a room shows
+/// exactly its outline even where it cuts through grid cells, and painted
+/// cells left over outside every room stay hidden (as in Dungeondraft).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Room {
+    /// World-space polygon.
+    pub outline: Vec<Vec2>,
+    /// The wall built around it, if any.
+    pub wall: Option<ElementId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

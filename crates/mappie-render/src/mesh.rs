@@ -6,18 +6,27 @@ use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
 use mappie_doc::{
-    Color, DropShadow, Grid, Level, Object, PathElement, Pattern, Portal, Tiles, Transform, Wall,
+    Color, DropShadow, Grid, Level, Object, PathElement, Pattern, Portal, Room, Tiles, Transform,
+    Wall,
 };
+
+use mappie_assets::RecolorRule;
 
 use crate::textures::{TextureKind, Wrap};
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     pub pos: [f32; 2],
     pub uv: [f32; 2],
     /// Premultiplied tint.
     pub color: [f32; 4],
+    /// An object's custom color (sRGB, straight alpha); alpha 0 leaves the
+    /// texture's own colors.
+    pub recolor: [f32; 4],
+    /// Which pixels `recolor` replaces: `RecolorRule`'s min redness, min
+    /// saturation and red tolerance.
+    pub rule: [f32; 4],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +55,10 @@ const WALL_LAYER: i32 = 600;
 const GAP_EPSILON: f32 = 0.01;
 
 /// Samples per segment when smoothing paths.
+/// `Wall::joint` value for beveled corners (the outside of each corner cut
+/// off); other values draw mitered corners.
+const WALL_JOINT_BEVEL: u32 = 1;
+
 const PATH_SUBDIVISIONS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -89,12 +102,27 @@ pub fn shadow_casters<'a>(
 }
 
 /// Builds the level's geometry. `texture_size` gives the pixel size of a
-/// loaded texture, or `None` if it's missing.
+/// loaded texture, or `None` if it's missing. Custom colors use the default
+/// rule; see [`build_level_with`].
 pub fn build_level(
     level: &Level,
     grid: &Grid,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
+) -> SceneMesh {
+    build_level_with(level, grid, shadow, texture_size, |_| {
+        RecolorRule::default()
+    })
+}
+
+/// [`build_level`], with `recolor_rule` giving the custom-color rule of the
+/// pack each texture comes from.
+pub fn build_level_with(
+    level: &Level,
+    grid: &Grid,
+    shadow: &DropShadow,
+    texture_size: impl Fn(&str) -> Option<UVec2>,
+    recolor_rule: impl Fn(&str) -> RecolorRule,
 ) -> SceneMesh {
     let mut items: Vec<Item> = Vec::new();
     items.extend(level.patterns.iter().map(Item::Pattern));
@@ -110,7 +138,7 @@ pub fn build_level(
     let mut mesh = SceneMesh::default();
     // Tiles are painted straight onto the ground, under every layer.
     if let Some(t) = &level.tiles {
-        tiles(&mut mesh, t, grid, &size);
+        tiles(&mut mesh, t, &level.rooms, grid, &size);
     }
     for item in items {
         match item {
@@ -132,6 +160,14 @@ pub fn build_level(
                 let half = size(&o.texture) * 0.5;
                 let kind = TextureKind::Color;
                 mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
+                if let Some(c) = o.custom_color {
+                    let r = recolor_rule(&o.texture);
+                    let at = mesh.vertices.len() - 4;
+                    for v in &mut mesh.vertices[at..] {
+                        v.recolor = c.to_f32();
+                        v.rule = [r.min_redness, r.min_saturation, r.red_tolerance, 0.0];
+                    }
+                }
             }
             Item::Wall(w) => wall(&mut mesh, w, &level.portals, size(&w.texture)),
             Item::Portal(p) => {
@@ -258,6 +294,7 @@ impl SceneMesh {
                 pos: apply(t, corner * half).into(),
                 uv: [u, uv.y],
                 color,
+                ..Default::default()
             });
         }
         self.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
@@ -278,6 +315,7 @@ impl SceneMesh {
         repeat_len: f32,
         tint: Color,
         gaps: &[(f32, f32)],
+        bevel: bool,
     ) {
         let mut pts: Vec<Vec2> = points.to_vec();
         pts.dedup_by(|a, b| a.distance_squared(*b) < 1e-6);
@@ -293,38 +331,64 @@ impl SceneMesh {
         let n = pts.len();
         let looped = closed && n > 3;
 
-        // Offset of each joint's edge vertices from the centerline (mitered).
-        let offsets: Vec<Vec2> = (0..n)
-            .map(|i| {
-                // Incoming/outgoing directions; at loop seams use the wrap-around neighbor.
-                let prev = if i > 0 {
-                    Some(pts[i - 1])
-                } else if looped {
-                    Some(pts[n - 2])
-                } else {
-                    None
-                };
-                let next = if i + 1 < n {
-                    Some(pts[i + 1])
-                } else if looped {
-                    Some(pts[1])
-                } else {
-                    None
-                };
-                let d_in = prev.map(|p| (pts[i] - p).normalize_or_zero());
-                let d_out = next.map(|q| (q - pts[i]).normalize_or_zero());
-                match (d_in, d_out) {
-                    (Some(a), Some(b)) => {
-                        let normal = (a + b).normalize_or(b).perp();
-                        // Lengthen the offset at corners so edges stay parallel,
-                        // capped so sharp angles don't spike.
-                        normal * half / normal.dot(b.perp()).max(0.25)
-                    }
-                    (Some(d), None) | (None, Some(d)) => d.perp() * half,
-                    (None, None) => Vec2::Y * half,
+        // Each joint's edge-vertex offsets from the centerline, for the
+        // segment ending there and the one starting there, as (v = 0 side,
+        // v = 1 side). Mitered joints share one offset; beveled ones keep the
+        // miter on the inside of the turn but end each segment square on the
+        // outside, and fill the outer corner with a triangle.
+        let mut ends = vec![[Vec2::ZERO; 2]; n];
+        let mut starts = vec![[Vec2::ZERO; 2]; n];
+        let mut corners: Vec<Option<[(Vec2, f32); 3]>> = vec![None; n];
+        for i in 0..n {
+            // Incoming/outgoing directions; at loop seams use the wrap-around neighbor.
+            let prev = if i > 0 {
+                Some(pts[i - 1])
+            } else if looped {
+                Some(pts[n - 2])
+            } else {
+                None
+            };
+            let next = if i + 1 < n {
+                Some(pts[i + 1])
+            } else if looped {
+                Some(pts[1])
+            } else {
+                None
+            };
+            let d_in = prev.map(|p| (pts[i] - p).normalize_or_zero());
+            let d_out = next.map(|q| (q - pts[i]).normalize_or_zero());
+            let miter = match (d_in, d_out) {
+                (Some(a), Some(b)) => {
+                    let normal = (a + b).normalize_or(b).perp();
+                    // Lengthen the offset at corners so edges stay parallel,
+                    // capped so sharp angles don't spike.
+                    normal * half / normal.dot(b.perp()).max(0.25)
                 }
-            })
-            .collect();
+                (Some(d), None) | (None, Some(d)) => d.perp() * half,
+                (None, None) => Vec2::Y * half,
+            };
+            ends[i] = [-miter, miter];
+            starts[i] = [-miter, miter];
+            let (Some(a), Some(b)) = (d_in, d_out) else {
+                continue;
+            };
+            let turn = a.perp_dot(b);
+            if !bevel || turn.abs() < 1e-3 {
+                continue;
+            }
+            // Turning toward the v = 1 side puts the outside on the v = 0 side.
+            let (outer, inner) = if turn > 0.0 { (0, 1) } else { (1, 0) };
+            let sign = if outer == 0 { -1.0 } else { 1.0 };
+            let (out_in, out_out) = (a.perp() * half * sign, b.perp() * half * sign);
+            ends[i][outer] = out_in;
+            starts[i][outer] = out_out;
+            let (v_outer, v_inner) = (outer as f32, inner as f32);
+            corners[i] = Some([
+                (pts[i] + ends[i][inner], v_inner),
+                (pts[i] + out_in, v_outer),
+                (pts[i] + out_out, v_outer),
+            ]);
+        }
 
         // Each segment gets its own four vertices. `u` is distance along the
         // segment's direction, so mitered (trapezoid) ends cut the texture
@@ -335,35 +399,43 @@ impl SceneMesh {
             let seg_len = a.distance(b);
             let dir = (b - a) / seg_len.max(1e-6);
             let square = dir.perp() * half;
+            let vertex = |p: Vec2, v: f32| Vertex {
+                pos: p.into(),
+                uv: [(length + (p - a).dot(dir)) / repeat_len, v],
+                color,
+                ..Default::default()
+            };
             for (d0, d1) in subtract_gaps(length, length + seg_len, gaps) {
                 let (d0, d1) = (d0 - length, d1 - length);
-                // Joints keep their miter; cuts at a gap are square.
-                let start = if d0 <= GAP_EPSILON {
-                    offsets[i]
+                // Joints keep their shape; cuts at a gap are square.
+                let at_start = d0 <= GAP_EPSILON;
+                let start = if at_start {
+                    starts[i]
                 } else {
-                    square
+                    [-square, square]
                 };
                 let end = if d1 >= seg_len - GAP_EPSILON {
-                    offsets[i + 1]
+                    ends[i + 1]
                 } else {
-                    square
+                    [-square, square]
                 };
                 let (p0, p1) = (a + dir * d0, a + dir * d1);
                 let base = self.vertices.len() as u32;
                 for (p, v) in [
-                    (p0 - start, 0.0),
-                    (p0 + start, 1.0),
-                    (p1 - end, 0.0),
-                    (p1 + end, 1.0),
+                    (p0 + start[0], 0.0),
+                    (p0 + start[1], 1.0),
+                    (p1 + end[0], 0.0),
+                    (p1 + end[1], 1.0),
                 ] {
-                    let u = (length + (p - a).dot(dir)) / repeat_len;
-                    self.vertices.push(Vertex {
-                        pos: p.into(),
-                        uv: [u, v],
-                        color,
-                    });
+                    self.vertices.push(vertex(p, v));
                 }
                 self.indices.extend([0, 1, 3, 0, 3, 2].map(|k| base + k));
+                // A bevel's corner continues the texture of the segment leaving it.
+                if let (true, Some(corner)) = (at_start, corners[i]) {
+                    let base = self.vertices.len() as u32;
+                    self.vertices.extend(corner.map(|(p, v)| vertex(p, v)));
+                    self.indices.extend([base, base + 1, base + 2]);
+                }
             }
             length += seg_len;
         }
@@ -371,9 +443,17 @@ impl SceneMesh {
     }
 }
 
-/// One quad per painted cell, grouped by tileset. Simple tilesets repeat
-/// across the world at one texel per unit, so neighboring cells line up.
-fn tiles(mesh: &mut SceneMesh, t: &Tiles, grid: &Grid, size: &impl Fn(&str) -> Vec2) {
+/// Painted cells clipped to the room outlines, grouped by tileset. Simple
+/// tilesets repeat across the world at one texel per unit, so neighboring
+/// cells line up.
+fn tiles(
+    mesh: &mut SceneMesh,
+    t: &Tiles,
+    rooms: &[Room],
+    grid: &Grid,
+    size: &impl Fn(&str) -> Vec2,
+) {
+    let floor = room_triangles(rooms);
     let width = grid.width as usize;
     for (&index, path) in &t.tilesets {
         if Tiles::is_smart(path) {
@@ -382,27 +462,78 @@ fn tiles(mesh: &mut SceneMesh, t: &Tiles, grid: &Grid, size: &impl Fn(&str) -> V
         let tex_size = size(path);
         let mut begun = false;
         for (cell, _) in t.cells.iter().enumerate().filter(|&(_, &c)| c == index) {
-            if !begun {
-                mesh.begin(TextureKind::Color, path, Wrap::Repeat);
-                begun = true;
-            }
-            let origin = Vec2::new((cell % width) as f32, (cell / width) as f32) * grid.cell_size;
+            let min = Vec2::new((cell % width) as f32, (cell / width) as f32) * grid.cell_size;
+            let max = min + Vec2::splat(grid.cell_size);
             let color = premultiplied(t.colors.get(cell).copied().unwrap_or(Color::WHITE));
-            let base = mesh.vertices.len() as u32;
-            for corner in [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y] {
-                let pos = origin + corner * grid.cell_size;
-                mesh.vertices.push(Vertex {
+            for tri in &floor {
+                let piece = clip_to_box(tri, min, max);
+                if piece.len() < 3 {
+                    continue;
+                }
+                if !begun {
+                    mesh.begin(TextureKind::Color, path, Wrap::Repeat);
+                    begun = true;
+                }
+                let base = mesh.vertices.len() as u32;
+                mesh.vertices.extend(piece.iter().map(|&pos| Vertex {
                     pos: pos.into(),
                     uv: (pos / tex_size).into(),
                     color,
-                });
+                    ..Default::default()
+                }));
+                for i in 1..piece.len() as u32 - 1 {
+                    mesh.indices.extend([base, base + i, base + i + 1]);
+                }
             }
-            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
         }
         if begun {
             mesh.end();
         }
     }
+}
+
+/// Room floors as triangles.
+fn room_triangles(rooms: &[Room]) -> Vec<[Vec2; 3]> {
+    let mut out = Vec::new();
+    for room in rooms {
+        let mut tris: Vec<u32> = Vec::new();
+        earcut::Earcut::new().earcut(room.outline.iter().map(|v| [v.x, v.y]), &[], &mut tris);
+        out.extend(
+            tris.chunks_exact(3)
+                .map(|t| [t[0], t[1], t[2]].map(|i| room.outline[i as usize])),
+        );
+    }
+    out
+}
+
+/// The part of a triangle inside an axis-aligned box, as a convex polygon
+/// (Sutherland–Hodgman against each side of the box).
+fn clip_to_box(tri: &[Vec2; 3], min: Vec2, max: Vec2) -> Vec<Vec2> {
+    let mut poly = tri.to_vec();
+    // Each side as (axis, bound, keep the side below the bound).
+    for (axis, bound, below) in [
+        (0, min.x, false),
+        (0, max.x, true),
+        (1, min.y, false),
+        (1, max.y, true),
+    ] {
+        let inside = |p: Vec2| (p[axis] <= bound) == below || p[axis] == bound;
+        let input = std::mem::take(&mut poly);
+        for (i, &a) in input.iter().enumerate() {
+            let b = input[(i + 1) % input.len()];
+            if inside(a) {
+                poly.push(a);
+            }
+            if inside(a) != inside(b) {
+                let t = (bound - a[axis]) / (b[axis] - a[axis]);
+                poly.push(a + (b - a) * t);
+            }
+        }
+        if poly.is_empty() {
+            break;
+        }
+    }
+    poly
 }
 
 fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
@@ -425,6 +556,7 @@ fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
             pos: v.into(),
             uv: uv.into(),
             color,
+            ..Default::default()
         });
     }
     mesh.indices.extend(tris.iter().map(|&i| base + i));
@@ -462,6 +594,7 @@ fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
         repeat_len,
         Color::WHITE,
         &[],
+        false,
     );
 }
 
@@ -500,7 +633,14 @@ fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
     }
     // Walls draw at the texture's native thickness, repeating along their length.
     mesh.strip(
-        &w.texture, &w.points, w.closed, tex_size.y, tex_size.x, w.color, &merged,
+        &w.texture,
+        &w.points,
+        w.closed,
+        tex_size.y,
+        tex_size.x,
+        w.color,
+        &merged,
+        w.joint == WALL_JOINT_BEVEL,
     );
 }
 
@@ -670,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_tiles_draw_per_cell() {
+    fn simple_tiles_draw_clipped_to_rooms() {
         let level = Level {
             tiles: Some(Tiles {
                 cells: vec![-1, 0, 0, 1, -1, 2],
@@ -682,24 +822,57 @@ mod tests {
                 ]
                 .into(),
             }),
+            // Covers columns 0 and 1 and the left half of column 2.
+            rooms: vec![Room {
+                outline: vec![
+                    Vec2::ZERO,
+                    Vec2::new(640.0, 0.0),
+                    Vec2::new(640.0, 512.0),
+                    Vec2::new(0.0, 512.0),
+                ],
+                wall: None,
+            }],
             ..Default::default()
         };
         let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(512, 512)));
+        let area = |b: &Batch| -> f32 {
+            mesh.indices[b.indices.start as usize..b.indices.end as usize]
+                .chunks_exact(3)
+                .map(|t| {
+                    let [a, b, c] = [0, 1, 2].map(|k| Vec2::from(mesh.vertices[t[k] as usize].pos));
+                    (b - a).perp_dot(c - a).abs() / 2.0
+                })
+                .sum()
+        };
         let batches: Vec<_> = mesh
             .batches
             .iter()
-            .map(|b| (b.texture.as_str(), b.indices.len(), b.wrap))
+            .map(|b| (b.texture.as_str(), area(b), b.wrap))
             .collect();
-        // Smart tileset skipped; cells of one tileset share a batch.
+        // Smart tileset skipped; cell 1 whole, cells 2 and 5 cut in half.
+        let cell = 256.0 * 256.0;
         assert_eq!(
             batches,
-            [("simple", 12, Wrap::Repeat), ("other", 6, Wrap::Repeat)]
+            [
+                ("simple", cell * 1.5, Wrap::Repeat),
+                ("other", cell * 0.5, Wrap::Repeat)
+            ]
         );
-        // Cell 1 is (1, 0); uv follows world position.
-        assert_eq!(mesh.vertices[0].pos, [256.0, 0.0]);
-        assert_eq!(mesh.vertices[0].uv, [0.5, 0.0]);
-        // Cell 5 is (2, 1).
-        assert_eq!(mesh.vertices[8].pos, [512.0, 256.0]);
+        // uv follows world position.
+        for v in &mesh.vertices {
+            assert_eq!(Vec2::from(v.uv) * 512.0, Vec2::from(v.pos));
+        }
+
+        // Without rooms, nothing shows.
+        let bare = Level {
+            rooms: Vec::new(),
+            ..level
+        };
+        assert!(
+            build_level(&bare, &GRID, &NO_SHADOW, |_| None)
+                .batches
+                .is_empty()
+        );
     }
 
     #[test]
@@ -789,6 +962,42 @@ mod tests {
         assert_eq!(mesh.vertices[2].uv, [2.0, 0.0]);
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.batches[0].wrap, Wrap::RepeatU);
+    }
+
+    #[test]
+    fn beveled_wall_corner() {
+        let wall = |joint| Wall {
+            id: 1,
+            points: vec![Vec2::ZERO, Vec2::new(200.0, 0.0), Vec2::new(200.0, 200.0)],
+            closed: false,
+            texture: "w".into(),
+            color: Color::WHITE,
+            kind: 0,
+            joint,
+            normalize_uv: false,
+            shadow: false,
+        };
+        let corner_points = |joint| {
+            let level = Level {
+                walls: vec![wall(joint)],
+                ..Default::default()
+            };
+            let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
+            let pos: Vec<Vec2> = mesh.vertices.iter().map(|v| v.pos.into()).collect();
+            (pos, mesh.indices.len())
+        };
+        // Turning right (toward +y): the outside of the corner is up and right.
+        let tip = Vec2::new(210.0, -10.0);
+        let (mitered, n) = corner_points(0);
+        assert!(mitered.contains(&tip));
+        assert_eq!(n, 12);
+        let (beveled, n) = corner_points(WALL_JOINT_BEVEL);
+        assert!(!beveled.contains(&tip));
+        // Each segment ends square on the outside, joined by a corner triangle.
+        assert!(beveled.contains(&Vec2::new(200.0, -10.0)));
+        assert!(beveled.contains(&Vec2::new(210.0, 0.0)));
+        assert!(beveled.contains(&Vec2::new(190.0, 10.0)));
+        assert_eq!(n, 15);
     }
 
     #[test]

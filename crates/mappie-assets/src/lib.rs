@@ -27,6 +27,40 @@ pub struct PackMeta {
     pub author: String,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub custom_color_overrides: Option<RecolorOverrides>,
+}
+
+/// A pack's own rule for which pixels an object's custom color replaces.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct RecolorOverrides {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub rule: RecolorRule,
+}
+
+/// Which pixels an object's custom color applies to: reddish ones, judged in
+/// sRGB. A pixel qualifies when its red exceeds both green and blue by at
+/// least `min_redness`, its saturation is at least `min_saturation`, and its
+/// hue is within `red_tolerance` (in turns) of pure red.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct RecolorRule {
+    pub min_redness: f32,
+    pub min_saturation: f32,
+    pub red_tolerance: f32,
+}
+
+impl Default for RecolorRule {
+    /// What packs without their own rule get (the values Dungeondraft writes
+    /// into new packs' `pack.json`).
+    fn default() -> Self {
+        Self {
+            min_redness: 0.1,
+            min_saturation: 0.0,
+            red_tolerance: 0.04,
+        }
+    }
 }
 
 pub struct Pack {
@@ -97,6 +131,15 @@ impl AssetLibrary {
         self.textures.contains_key(path)
     }
 
+    /// The custom-color rule for the pack providing `path`.
+    pub fn recolor_rule(&self, path: &str) -> RecolorRule {
+        self.textures
+            .get(path)
+            .and_then(|&idx| self.packs[idx].meta.as_ref()?.custom_color_overrides)
+            .filter(|o| o.enabled)
+            .map_or_else(RecolorRule::default, |o| o.rule)
+    }
+
     /// Loads and decodes a texture. Safe to call from many threads at once.
     pub fn load_image(&self, path: &str) -> Result<RgbaImage, Error> {
         let &idx = self
@@ -138,6 +181,14 @@ mod tests {
             let meta = pack.meta.as_ref().expect("asset packs have pack.json");
             assert!(!meta.id.is_empty());
         }
+        let fa = "res://packs/FA35OB01/textures/objects/Overlays_and_Effects/Magic/Magic_Circles/MagicCircle_Arcane_Colorable_A_2x2.png";
+        if lib.contains(fa) {
+            assert_eq!(lib.recolor_rule(fa).min_saturation, 1.0);
+        }
+        assert_eq!(
+            lib.recolor_rule("res://missing.png"),
+            RecolorRule::default()
+        );
         let bb = lib
             .packs()
             .iter()

@@ -154,6 +154,16 @@ pub mod serde_color_list {
     }
 }
 
+pub mod serde_vector2_array_list {
+    use super::*;
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<Vec2>>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|s| parse_vector2_array(s).map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
 pub mod serde_opt_str {
     use super::*;
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {

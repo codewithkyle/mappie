@@ -100,7 +100,8 @@ pub fn decode(bytes: &[u8]) -> Result<(StexHeader, RgbaImage), Error> {
                 return Err(Error::Unsupported(format!("stex payload tag {tag:?}")));
             }
         };
-        let img = image::load_from_memory_with_format(&payload[4..], format)?;
+        let data = crate::texture::with_webp_alpha_flag(&payload[4..]);
+        let img = image::load_from_memory_with_format(&data, format)?;
         return Ok((header, img.into_rgba8()));
     }
 

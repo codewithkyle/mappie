@@ -265,7 +265,9 @@ impl Renderer {
         let vertex_layout = [Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4
+            ],
         })];
         let sprite_pipeline = pipeline(
             device,
@@ -525,7 +527,9 @@ impl Renderer {
             .load_all(device, queue, assets, shadow_kind, casters);
 
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
-        let mesh = GpuMesh::new(device, mesh::build_level(level, &doc.grid, shadow, size));
+        let rule = |p: &str| assets.recolor_rule(p);
+        let mesh = mesh::build_level_with(level, &doc.grid, shadow, size, rule);
+        let mesh = GpuMesh::new(device, mesh);
         let occluders = GpuMesh::new(device, mesh::build_occluders(level, size));
         if let Some(scene) = &mut self.scene {
             scene.mesh = mesh;

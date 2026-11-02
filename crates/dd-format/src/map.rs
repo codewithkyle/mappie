@@ -98,6 +98,9 @@ pub struct Level {
     pub layers: BTreeMap<i32, String>,
     #[serde(default)]
     pub tiles: Option<Tiles>,
+    /// Room floor outlines; tiles only show inside them.
+    #[serde(default)]
+    pub shapes: Option<Shapes>,
     #[serde(default)]
     pub terrain: Option<Terrain>,
     #[serde(default)]
@@ -127,6 +130,19 @@ pub struct Environment {
     pub ambient_light: Color,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// Room floors drawn with the building tool. `walls[i]` is the node id of
+/// the wall around `polygons[i]`.
+#[derive(Debug, Deserialize)]
+pub struct Shapes {
+    #[serde(
+        default,
+        deserialize_with = "variant::serde_vector2_array_list::deserialize"
+    )]
+    pub polygons: Vec<Vec<Vec2>>,
+    #[serde(default)]
+    pub walls: Vec<i64>,
 }
 
 /// Grid of tileset cells, `world.width * world.height`, row-major.
