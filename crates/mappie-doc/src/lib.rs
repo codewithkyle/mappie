@@ -10,8 +10,8 @@
 mod color;
 pub mod edit;
 mod import;
+mod tiles;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use glam::Vec2;
@@ -21,7 +21,8 @@ pub use color::Color;
 pub use import::import_dungeondraft;
 
 pub const FORMAT_NAME: &str = "mappie";
-pub const FORMAT_VERSION: u32 = 1;
+/// 2: floor tiles became elements (were a cell grid clipped to room outlines).
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Unique within a document. Imported elements keep Dungeondraft's node id.
 pub type ElementId = u64;
@@ -153,9 +154,8 @@ pub struct Level {
     pub ambient_light: Color,
     pub layers: Vec<Layer>,
     pub terrain: Option<Terrain>,
-    pub tiles: Option<Tiles>,
-    /// Room floors; tiles only show inside them.
-    pub rooms: Vec<Room>,
+    /// Floor tiles, drawn over the terrain in order.
+    pub tiles: Vec<Tiles>,
     pub cave: Option<Cave>,
     pub patterns: Vec<Pattern>,
     pub walls: Vec<Wall>,
@@ -212,13 +212,24 @@ pub struct Terrain {
     pub weights: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+/// An area of floor tiles: a polygon filled with a tileset. A room's floor
+/// is one, owning the wall built around it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tiles {
-    /// Row-major per grid cell: key into `tilesets`, or -1 for empty.
-    pub cells: Vec<i32>,
-    pub colors: Vec<Color>,
-    pub tilesets: BTreeMap<i32, AssetPath>,
+    pub id: ElementId,
+    /// World-space polygon.
+    pub outline: Vec<Vec2>,
+    /// World-space polygons cut out of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<Vec2>>,
+    pub tileset: AssetPath,
+    pub color: Color,
+    /// Where the tile pattern starts and how it's turned, so the tiles move
+    /// with the area. Tiles keep their size when the area is resized.
+    pub origin: Vec2,
+    pub rotation: f32,
+    /// The wall built around the tiles, which goes where they go.
+    pub wall: Option<ElementId>,
 }
 
 impl Tiles {
@@ -227,28 +238,6 @@ impl Tiles {
     pub fn is_smart(tileset: &str) -> bool {
         tileset.contains("/tilesets/smart")
     }
-
-    /// Tilesets painted on at least one cell, with how many cells use each.
-    pub fn used_tilesets(&self) -> BTreeMap<&str, usize> {
-        let mut out = BTreeMap::new();
-        for cell in &self.cells {
-            if let Some(path) = self.tilesets.get(cell) {
-                *out.entry(path.as_str()).or_default() += 1;
-            }
-        }
-        out
-    }
-}
-
-/// A room's floor outline. Tiles are clipped to rooms, so a room shows
-/// exactly its outline even where it cuts through grid cells, and painted
-/// cells left over outside every room stay hidden (as in Dungeondraft).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Room {
-    /// World-space polygon.
-    pub outline: Vec<Vec2>,
-    /// The wall built around it, if any.
-    pub wall: Option<ElementId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -377,6 +366,11 @@ impl Document {
         }
         match probe.version {
             Some(v) if v > FORMAT_VERSION => Err(Error::TooNew(v)),
+            Some(v) if v < 2 => {
+                let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+                tiles::upgrade_v1(&mut value)?;
+                Ok(serde_json::from_value(value)?)
+            }
             _ => Ok(serde_json::from_slice(bytes)?),
         }
     }

@@ -61,7 +61,8 @@ impl Target<'_> {
     }
 
     /// Selected elements that still exist, with their collection index,
-    /// plus the portals set in selected walls, which go where their wall goes.
+    /// plus what goes where they go: the walls built around selected tiles,
+    /// and the portals set in those and other selected walls.
     fn selected(&self) -> Vec<(usize, Element)> {
         let level = self.level();
         let mut out: Vec<(usize, Element)> = self
@@ -72,12 +73,26 @@ impl Target<'_> {
                 Some((i, level.element_at(r.kind, i)?))
             })
             .collect();
-        let walls: BTreeSet<ElementId> = self
+        let mut walls: BTreeSet<ElementId> = self
             .selection
             .iter()
             .filter(|r| r.kind == Kind::Wall)
             .map(|r| r.id)
             .collect();
+        let room_walls: Vec<ElementId> = out
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Element::Tiles(t) => t.wall,
+                _ => None,
+            })
+            .collect();
+        for id in room_walls {
+            if let Some(i) = level.walls.iter().position(|w| w.id == id)
+                && walls.insert(id)
+            {
+                out.push((i, Element::Wall(level.walls[i].clone())));
+            }
+        }
         for (i, p) in level.portals.iter().enumerate() {
             if p.wall.is_some_and(|at| walls.contains(&at.wall)) {
                 out.push((i, Element::Portal(p.clone())));
@@ -112,8 +127,10 @@ impl Target<'_> {
         originals.sort_by_key(|(i, e)| (e.kind(), *i));
         let mut b = EditBuilder::new(self.doc, self.level, "Duplicate");
         // Walls sort before portals, so their copies' ids are known by the
-        // time the portals set in them are copied.
+        // time the portals set in them are copied. Tiles sort first, so
+        // their copies get their wall's copy afterwards.
         let mut wall_copies = BTreeMap::new();
+        let mut rooms = Vec::new();
         let mut copies = Selection::new();
         for (_, e) in &originals {
             let mut copy = e.transformed(&Similarity::translate(offset));
@@ -126,11 +143,24 @@ impl Target<'_> {
                 }
                 continue;
             }
-            let r = b.add(copy);
+            let r = b.add(copy.clone());
             if r.kind == Kind::Wall {
                 wall_copies.insert(e.id(), r.id);
             }
-            copies.insert(r);
+            if let Element::Tiles(t) = &mut copy {
+                t.id = r.id;
+                rooms.push(copy);
+            }
+            // Walls that came along with their tiles stay with them.
+            if self.selection.contains(&e.reference()) {
+                copies.insert(r);
+            }
+        }
+        for mut room in rooms {
+            if let Element::Tiles(t) = &mut room {
+                t.wall = t.wall.and_then(|w| wall_copies.get(&w).copied());
+            }
+            b.modify(room);
         }
         *self.selection = copies;
         let edit = b.finish();
@@ -178,6 +208,7 @@ impl Target<'_> {
 /// Rotation as the user sees it, for snapping.
 fn rotation(e: &Element) -> f32 {
     match e {
+        Element::Tiles(t) => t.rotation,
         Element::Pattern(p) => p.shape_rotation,
         Element::Path(p) => p.transform.rotation,
         Element::Object(o) => o.transform.rotation,
@@ -253,6 +284,7 @@ impl SelectTool {
             for kind in Kind::ALL {
                 let mut on = self.filter.allows(kind);
                 let label = match kind {
+                    Kind::Tiles => "Tiles",
                     Kind::Pattern => "Floors",
                     Kind::Path => "Paths",
                     Kind::Object => "Objects",
@@ -261,12 +293,14 @@ impl SelectTool {
                     Kind::Light => "Lights",
                 };
                 let r = ui.toggle_value(&mut on, label);
-                let r = if kind == Kind::Portal {
-                    r.on_hover_text(
+                let r = match kind {
+                    Kind::Tiles => r.on_hover_text(
+                        "Floor tiles. A room's tiles take its walls along when moved or deleted.",
+                    ),
+                    Kind::Portal => r.on_hover_text(
                         "Freestanding doors and windows. Ones set in walls move with their wall.",
-                    )
-                } else {
-                    r
+                    ),
+                    _ => r,
                 };
                 if r.changed() {
                     self.filter.set(kind, on);
@@ -576,8 +610,10 @@ impl SelectTool {
                     painter.add(egui::Shape::closed_line(pts.clone(), shadow));
                     painter.add(egui::Shape::closed_line(pts, stroke));
                 }
-                Shape::Polygon(points) => {
-                    painter.add(egui::Shape::closed_line(screen(&points), stroke));
+                Shape::Polygon(rings) => {
+                    for ring in rings {
+                        painter.add(egui::Shape::closed_line(screen(&ring), stroke));
+                    }
                 }
                 Shape::Line { points, closed, .. } => {
                     let pts = screen(&points);
@@ -677,9 +713,16 @@ impl SelectTool {
     }
 }
 
+/// Ground cover that a drag only moves once it's selected; otherwise the
+/// drag box-selects what's on it, as over empty map.
+fn is_ground(kind: Kind) -> bool {
+    matches!(kind, Kind::Tiles | Kind::Pattern)
+}
+
 /// Picks what a drag starting at `press` grabs, updating the selection.
 /// Dragging anything already selected moves the whole selection, even if
-/// it's beneath something else; empty space starts a marquee.
+/// it's beneath something else; empty space or unselected ground starts a
+/// marquee.
 fn grab(
     t: &mut Target,
     hits: &[ElementRef],
@@ -690,7 +733,7 @@ fn grab(
     let grabbed = hits
         .iter()
         .find(|r| t.selection.contains(r))
-        .or(hits.first())
+        .or(hits.first().filter(|r| !is_ground(r.kind)))
         .copied();
     let Some(mut grabbed) = grabbed else {
         if !modifiers.shift {
@@ -779,7 +822,7 @@ fn handle_at(view: &View, b: &Quad, p: Pos2) -> Option<Handle> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mappie_doc::{Color, Grid, Level, Portal, Transform, Wall, WallAttachment};
+    use mappie_doc::{Color, Grid, Level, Portal, Tiles, Transform, Wall, WallAttachment};
 
     const WALL: ElementRef = ElementRef {
         kind: Kind::Wall,
@@ -789,8 +832,12 @@ mod tests {
         kind: Kind::Portal,
         id: 2,
     };
+    const ROOM: ElementRef = ElementRef {
+        kind: Kind::Tiles,
+        id: 3,
+    };
 
-    /// A wall with a door set in its middle.
+    /// A wall with a door set in its middle, along a room's floor.
     fn doc() -> Document {
         let wall = Wall {
             id: 1,
@@ -820,6 +867,17 @@ mod tests {
                 t: 0.5,
             }),
         };
+        // A floor the wall was built around.
+        let room = Tiles {
+            id: 3,
+            outline: vec![Vec2::ZERO, Vec2::new(512.0, 0.0), Vec2::splat(512.0)],
+            holes: Vec::new(),
+            tileset: "stone".into(),
+            color: Color::WHITE,
+            origin: Vec2::ZERO,
+            rotation: 0.0,
+            wall: Some(1),
+        };
         Document {
             format: mappie_doc::FORMAT_NAME.into(),
             version: mappie_doc::FORMAT_VERSION,
@@ -838,6 +896,7 @@ mod tests {
             levels: vec![Level {
                 walls: vec![wall],
                 portals: vec![door],
+                tiles: vec![room],
                 ..Default::default()
             }],
             imported_from: None,
@@ -845,9 +904,13 @@ mod tests {
     }
 
     fn with_wall_selected(f: impl FnOnce(&mut Target)) -> (Document, Selection) {
+        with_selected(WALL, f)
+    }
+
+    fn with_selected(r: ElementRef, f: impl FnOnce(&mut Target)) -> (Document, Selection) {
         let mut doc = doc();
         let mut history = History::default();
-        let mut selection = Selection::from([WALL]);
+        let mut selection = Selection::from([r]);
         f(&mut Target {
             doc: &mut doc,
             level: 0,
@@ -921,5 +984,80 @@ mod tests {
             t.prune(Filter::default());
         });
         assert_eq!(selection, Selection::from([WALL]));
+    }
+
+    #[test]
+    fn rooms_take_their_walls_along() {
+        let (doc, _) = with_selected(ROOM, |t| {
+            t.transform(&Similarity::translate(Vec2::new(256.0, 0.0)), "Move");
+        });
+        let level = &doc.levels[0];
+        assert_eq!(level.tiles[0].outline[0], Vec2::new(256.0, 0.0));
+        assert_eq!(
+            level.tiles[0].origin,
+            Vec2::new(256.0, 0.0),
+            "tiles move too"
+        );
+        assert_eq!(level.walls[0].points[0], Vec2::new(256.0, 0.0));
+        assert_eq!(level.portals[0].transform.position, Vec2::new(512.0, 0.0));
+
+        // Moving the wall alone leaves the floor.
+        let (doc, _) = with_wall_selected(|t| {
+            t.transform(&Similarity::translate(Vec2::new(256.0, 0.0)), "Move");
+        });
+        assert_eq!(doc.levels[0].tiles[0].outline[0], Vec2::ZERO);
+    }
+
+    #[test]
+    fn duplicated_rooms_get_their_own_walls() {
+        let (doc, selection) = with_selected(ROOM, |t| {
+            t.duplicate(Vec2::new(0.0, 1024.0));
+        });
+        let level = &doc.levels[0];
+        let (room, wall) = (&level.tiles[1], &level.walls[1]);
+        assert_eq!(room.wall, Some(wall.id));
+        assert_eq!(level.portals[1].wall.unwrap().wall, wall.id);
+        assert_eq!(wall.points[0], Vec2::new(0.0, 1024.0));
+        assert_eq!(
+            selection,
+            Selection::from([ElementRef {
+                kind: Kind::Tiles,
+                id: room.id
+            }]),
+            "the wall copy goes with the room copy"
+        );
+    }
+
+    #[test]
+    fn deleting_a_room_deletes_its_walls() {
+        let mut doc = doc();
+        let mut history = History::default();
+        let mut selection = Selection::from([ROOM]);
+        let mut t = Target {
+            doc: &mut doc,
+            level: 0,
+            history: &mut history,
+            selection: &mut selection,
+        };
+        t.delete();
+        let level = t.level();
+        assert!(level.tiles.is_empty() && level.walls.is_empty() && level.portals.is_empty());
+        t.history.undo(t.doc);
+        assert_eq!(t.level().tiles.len(), 1);
+        assert_eq!(t.level().walls.len(), 1);
+    }
+
+    #[test]
+    fn dragging_unselected_ground_box_selects() {
+        let (_, selection) = with_selected(WALL, |t| {
+            let (kind, _) = grab(t, &[ROOM], Vec2::ONE, Modifiers::NONE);
+            assert!(matches!(kind, GestureKind::Marquee { additive: false }));
+            assert!(t.selection.is_empty());
+
+            t.selection.insert(ROOM);
+            let (kind, _) = grab(t, &[ROOM], Vec2::ONE, Modifiers::NONE);
+            assert!(matches!(kind, GestureKind::Move { .. }));
+        });
+        assert_eq!(selection, Selection::from([ROOM]));
     }
 }

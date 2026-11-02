@@ -6,12 +6,13 @@
 
 use glam::Vec2;
 
-use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Wall};
+use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Tiles, Wall};
 
 /// The element types that can be selected and edited as a unit. Ordered
 /// bottom to top within a layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
+    Tiles,
     Pattern,
     Path,
     Object,
@@ -21,7 +22,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
+        Kind::Tiles,
         Kind::Pattern,
         Kind::Path,
         Kind::Object,
@@ -32,6 +34,7 @@ impl Kind {
 
     pub fn name(self) -> &'static str {
         match self {
+            Kind::Tiles => "tile area",
             Kind::Pattern => "pattern",
             Kind::Path => "path",
             Kind::Object => "object",
@@ -52,6 +55,7 @@ pub struct ElementRef {
 /// An owned copy of one element.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Element {
+    Tiles(Tiles),
     Pattern(Pattern),
     Path(PathElement),
     Object(Object),
@@ -100,6 +104,7 @@ impl Similarity {
 impl Element {
     pub fn kind(&self) -> Kind {
         match self {
+            Element::Tiles(_) => Kind::Tiles,
             Element::Pattern(_) => Kind::Pattern,
             Element::Path(_) => Kind::Path,
             Element::Object(_) => Kind::Object,
@@ -111,6 +116,7 @@ impl Element {
 
     pub fn id(&self) -> ElementId {
         match self {
+            Element::Tiles(e) => e.id,
             Element::Pattern(e) => e.id,
             Element::Path(e) => e.id,
             Element::Object(e) => e.id,
@@ -129,6 +135,7 @@ impl Element {
 
     fn set_id(&mut self, id: ElementId) {
         match self {
+            Element::Tiles(e) => e.id = id,
             Element::Pattern(e) => e.id = id,
             Element::Path(e) => e.id = id,
             Element::Object(e) => e.id = id,
@@ -140,6 +147,8 @@ impl Element {
 
     pub fn position(&self) -> Vec2 {
         match self {
+            // Room corners usually sit on the grid too.
+            Element::Tiles(e) => e.outline.first().copied().unwrap_or_default(),
             Element::Pattern(e) => e.transform.position,
             Element::Path(e) => e.transform.position,
             Element::Object(e) => e.transform.position,
@@ -151,12 +160,19 @@ impl Element {
     }
 
     /// The element moved as a rigid body by `s`. Scaling multiplies each
-    /// element's own scale; a light's scale is its range. A wall's corners
-    /// spread apart instead, and its portals keep their size, since the
-    /// openings they cut don't scale.
+    /// element's own scale; a light's scale is its range. A wall's or tiled
+    /// area's corners spread apart instead: tiles keep their size, and so
+    /// do portals in walls, since the openings they cut don't scale.
     pub fn transformed(&self, s: &Similarity) -> Element {
         let mut e = self.clone();
         match &mut e {
+            Element::Tiles(t) => {
+                for p in t.outline.iter_mut().chain(t.holes.iter_mut().flatten()) {
+                    *p = s.apply(*p);
+                }
+                t.origin = s.apply(t.origin);
+                t.rotation += s.rotation;
+            }
             Element::Pattern(p) => {
                 p.transform.position = s.apply(p.transform.position);
                 p.transform.rotation += s.rotation;
@@ -203,6 +219,7 @@ impl Level {
     /// Index of `r` in its collection.
     pub fn index_of(&self, r: ElementRef) -> Option<usize> {
         match r.kind {
+            Kind::Tiles => self.tiles.iter().position(|e| e.id == r.id),
             Kind::Pattern => self.patterns.iter().position(|e| e.id == r.id),
             Kind::Path => self.paths.iter().position(|e| e.id == r.id),
             Kind::Object => self.objects.iter().position(|e| e.id == r.id),
@@ -214,6 +231,7 @@ impl Level {
 
     pub fn len_of(&self, kind: Kind) -> usize {
         match kind {
+            Kind::Tiles => self.tiles.len(),
             Kind::Pattern => self.patterns.len(),
             Kind::Path => self.paths.len(),
             Kind::Object => self.objects.len(),
@@ -225,6 +243,7 @@ impl Level {
 
     pub fn element_at(&self, kind: Kind, index: usize) -> Option<Element> {
         Some(match kind {
+            Kind::Tiles => Element::Tiles(self.tiles.get(index)?.clone()),
             Kind::Pattern => Element::Pattern(self.patterns.get(index)?.clone()),
             Kind::Path => Element::Path(self.paths.get(index)?.clone()),
             Kind::Object => Element::Object(self.objects.get(index)?.clone()),
@@ -262,6 +281,7 @@ impl Level {
             };
         }
         match e {
+            Element::Tiles(v) => put!(self.tiles, v),
             Element::Pattern(v) => put!(self.patterns, v),
             Element::Path(v) => put!(self.paths, v),
             Element::Object(v) => put!(self.objects, v),
@@ -273,6 +293,7 @@ impl Level {
 
     fn take(&mut self, kind: Kind, index: usize) {
         match kind {
+            Kind::Tiles => drop(self.tiles.remove(index)),
             Kind::Pattern => drop(self.patterns.remove(index)),
             Kind::Path => drop(self.paths.remove(index)),
             Kind::Object => drop(self.objects.remove(index)),

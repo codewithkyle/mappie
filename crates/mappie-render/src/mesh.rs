@@ -6,8 +6,7 @@ use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
 use mappie_doc::{
-    Color, DropShadow, Grid, Level, Object, PathElement, Pattern, Portal, Room, Tiles, Transform,
-    Wall,
+    Color, DropShadow, Level, Object, PathElement, Pattern, Portal, Tiles, Transform, Wall,
 };
 
 use mappie_assets::RecolorRule;
@@ -106,20 +105,16 @@ pub fn shadow_casters<'a>(
 /// rule; see [`build_level_with`].
 pub fn build_level(
     level: &Level,
-    grid: &Grid,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
 ) -> SceneMesh {
-    build_level_with(level, grid, shadow, texture_size, |_| {
-        RecolorRule::default()
-    })
+    build_level_with(level, shadow, texture_size, |_| RecolorRule::default())
 }
 
 /// [`build_level`], with `recolor_rule` giving the custom-color rule of the
 /// pack each texture comes from.
 pub fn build_level_with(
     level: &Level,
-    grid: &Grid,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
     recolor_rule: impl Fn(&str) -> RecolorRule,
@@ -137,8 +132,8 @@ pub fn build_level_with(
     let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
     let mut mesh = SceneMesh::default();
     // Tiles are painted straight onto the ground, under every layer.
-    if let Some(t) = &level.tiles {
-        tiles(&mut mesh, t, &level.rooms, grid, &size);
+    for t in &level.tiles {
+        tiles(&mut mesh, t, size(&t.tileset));
     }
     for item in items {
         match item {
@@ -527,97 +522,40 @@ fn segment_intersection(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> 
     (inside(t) && inside(u)).then(|| a0 + da * t)
 }
 
-/// Painted cells clipped to the room outlines, grouped by tileset. Simple
-/// tilesets repeat across the world at one texel per unit, so neighboring
-/// cells line up.
-fn tiles(
-    mesh: &mut SceneMesh,
-    t: &Tiles,
-    rooms: &[Room],
-    grid: &Grid,
-    size: &impl Fn(&str) -> Vec2,
-) {
-    let floor = room_triangles(rooms);
-    let width = grid.width as usize;
-    for (&index, path) in &t.tilesets {
-        if Tiles::is_smart(path) {
-            continue;
-        }
-        let tex_size = size(path);
-        let mut begun = false;
-        for (cell, _) in t.cells.iter().enumerate().filter(|&(_, &c)| c == index) {
-            let min = Vec2::new((cell % width) as f32, (cell / width) as f32) * grid.cell_size;
-            let max = min + Vec2::splat(grid.cell_size);
-            let color = premultiplied(t.colors.get(cell).copied().unwrap_or(Color::WHITE));
-            for tri in &floor {
-                let piece = clip_to_box(tri, min, max);
-                if piece.len() < 3 {
-                    continue;
-                }
-                if !begun {
-                    mesh.begin(TextureKind::Color, path, Wrap::Repeat);
-                    begun = true;
-                }
-                let base = mesh.vertices.len() as u32;
-                mesh.vertices.extend(piece.iter().map(|&pos| Vertex {
-                    pos: pos.into(),
-                    uv: (pos / tex_size).into(),
-                    color,
-                    ..Default::default()
-                }));
-                for i in 1..piece.len() as u32 - 1 {
-                    mesh.indices.extend([base, base + i, base + i + 1]);
-                }
-            }
-        }
-        if begun {
-            mesh.end();
-        }
+/// A tiled area. Simple tilesets repeat at one texel per unit from the
+/// area's origin, so areas that share an origin line up.
+fn tiles(mesh: &mut SceneMesh, t: &Tiles, tex_size: Vec2) {
+    if Tiles::is_smart(&t.tileset) || t.outline.len() < 3 {
+        return;
     }
-}
-
-/// Room floors as triangles.
-fn room_triangles(rooms: &[Room]) -> Vec<[Vec2; 3]> {
-    let mut out = Vec::new();
-    for room in rooms {
-        let mut tris: Vec<u32> = Vec::new();
-        earcut::Earcut::new().earcut(room.outline.iter().map(|v| [v.x, v.y]), &[], &mut tris);
-        out.extend(
-            tris.chunks_exact(3)
-                .map(|t| [t[0], t[1], t[2]].map(|i| room.outline[i as usize])),
-        );
+    let points: Vec<Vec2> = t
+        .outline
+        .iter()
+        .chain(t.holes.iter().flatten())
+        .copied()
+        .collect();
+    let mut holes = Vec::new();
+    let mut start = t.outline.len() as u32;
+    for h in &t.holes {
+        holes.push(start);
+        start += h.len() as u32;
     }
-    out
-}
-
-/// The part of a triangle inside an axis-aligned box, as a convex polygon
-/// (Sutherland–Hodgman against each side of the box).
-fn clip_to_box(tri: &[Vec2; 3], min: Vec2, max: Vec2) -> Vec<Vec2> {
-    let mut poly = tri.to_vec();
-    // Each side as (axis, bound, keep the side below the bound).
-    for (axis, bound, below) in [
-        (0, min.x, false),
-        (0, max.x, true),
-        (1, min.y, false),
-        (1, max.y, true),
-    ] {
-        let inside = |p: Vec2| (p[axis] <= bound) == below || p[axis] == bound;
-        let input = std::mem::take(&mut poly);
-        for (i, &a) in input.iter().enumerate() {
-            let b = input[(i + 1) % input.len()];
-            if inside(a) {
-                poly.push(a);
-            }
-            if inside(a) != inside(b) {
-                let t = (bound - a[axis]) / (b[axis] - a[axis]);
-                poly.push(a + (b - a) * t);
-            }
-        }
-        if poly.is_empty() {
-            break;
-        }
+    let mut tris: Vec<u32> = Vec::new();
+    earcut::Earcut::new().earcut(points.iter().map(|v| [v.x, v.y]), &holes, &mut tris);
+    if tris.is_empty() {
+        return;
     }
-    poly
+    mesh.begin(TextureKind::Color, &t.tileset, Wrap::Repeat);
+    let base = mesh.vertices.len() as u32;
+    let color = premultiplied(t.color);
+    mesh.vertices.extend(points.iter().map(|&pos| Vertex {
+        pos: pos.into(),
+        uv: (rotate(pos - t.origin, -t.rotation) / tex_size).into(),
+        color,
+        ..Default::default()
+    }));
+    mesh.indices.extend(tris.iter().map(|&i| base + i));
+    mesh.end();
 }
 
 fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
@@ -796,14 +734,6 @@ fn smooth_curve(points: &[Vec2], closed: bool, smoothness: f32) -> Vec<Vec2> {
 mod tests {
     use super::*;
 
-    const GRID: Grid = Grid {
-        cell_size: 256.0,
-        width: 3,
-        height: 2,
-        color: Color::BLACK,
-        texture: None,
-    };
-
     const NO_SHADOW: DropShadow = DropShadow {
         enabled: false,
         color: Color::BLACK,
@@ -837,7 +767,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
         assert_eq!(mesh.vertices.len(), 12);
         let batches: Vec<_> = mesh
             .batches
@@ -859,7 +789,7 @@ mod tests {
             objects: vec![o],
             ..Default::default()
         };
-        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
         assert_eq!(mesh.vertices[0].uv, [1.0, 0.0]);
         // (-50, -25) rotated 90° clockwise (y down) -> (25, -50).
         let p = Vec2::from(mesh.vertices[0].pos);
@@ -883,7 +813,7 @@ mod tests {
             offset: Vec2::new(5.0, 10.0),
             blur: 20.0,
         };
-        let mesh = build_level(&level, &GRID, &shadow, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, &shadow, |_| Some(UVec2::new(100, 50)));
         let order: Vec<_> = mesh
             .batches
             .iter()
@@ -903,35 +833,37 @@ mod tests {
             enabled: false,
             ..shadow
         };
-        assert_eq!(build_level(&level, &GRID, &off, |_| None).batches.len(), 3);
+        assert_eq!(build_level(&level, &off, |_| None).batches.len(), 3);
     }
 
     #[test]
-    fn simple_tiles_draw_clipped_to_rooms() {
+    fn tiles_fill_their_outline_around_holes() {
+        let square = |min: f32, max: f32| {
+            vec![
+                Vec2::splat(min),
+                Vec2::new(max, min),
+                Vec2::splat(max),
+                Vec2::new(min, max),
+            ]
+        };
+        let area = |tileset: &str, origin: Vec2| Tiles {
+            id: 1,
+            outline: square(0.0, 512.0),
+            holes: vec![square(128.0, 256.0)],
+            tileset: tileset.into(),
+            color: Color::WHITE,
+            origin,
+            rotation: 0.0,
+            wall: None,
+        };
         let level = Level {
-            tiles: Some(Tiles {
-                cells: vec![-1, 0, 0, 1, -1, 2],
-                colors: vec![Color::WHITE; 6],
-                tilesets: [
-                    (0, "simple".into()),
-                    (1, "res://textures/tilesets/smart/wood.png".into()),
-                    (2, "other".into()),
-                ]
-                .into(),
-            }),
-            // Covers columns 0 and 1 and the left half of column 2.
-            rooms: vec![Room {
-                outline: vec![
-                    Vec2::ZERO,
-                    Vec2::new(640.0, 0.0),
-                    Vec2::new(640.0, 512.0),
-                    Vec2::new(0.0, 512.0),
-                ],
-                wall: None,
-            }],
+            tiles: vec![
+                area("res://textures/tilesets/smart/wood.png", Vec2::ZERO),
+                area("simple", Vec2::new(64.0, 0.0)),
+            ],
             ..Default::default()
         };
-        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(512, 512)));
+        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(512, 512)));
         let area = |b: &Batch| -> f32 {
             mesh.indices[b.indices.start as usize..b.indices.end as usize]
                 .chunks_exact(3)
@@ -946,30 +878,18 @@ mod tests {
             .iter()
             .map(|b| (b.texture.as_str(), area(b), b.wrap))
             .collect();
-        // Smart tileset skipped; cell 1 whole, cells 2 and 5 cut in half.
-        let cell = 256.0 * 256.0;
+        // The smart tileset is skipped.
         assert_eq!(
             batches,
-            [
-                ("simple", cell * 1.5, Wrap::Repeat),
-                ("other", cell * 0.5, Wrap::Repeat)
-            ]
+            [("simple", 512.0 * 512.0 - 128.0 * 128.0, Wrap::Repeat)]
         );
-        // uv follows world position.
+        // The pattern starts at the origin.
         for v in &mesh.vertices {
-            assert_eq!(Vec2::from(v.uv) * 512.0, Vec2::from(v.pos));
+            assert_eq!(
+                Vec2::from(v.uv) * 512.0,
+                Vec2::from(v.pos) - Vec2::new(64.0, 0.0)
+            );
         }
-
-        // Without rooms, nothing shows.
-        let bare = Level {
-            rooms: Vec::new(),
-            ..level
-        };
-        assert!(
-            build_level(&bare, &GRID, &NO_SHADOW, |_| None)
-                .batches
-                .is_empty()
-        );
     }
 
     #[test]
@@ -1060,7 +980,7 @@ mod tests {
             objects: vec![object("gone", 0, 0.0)],
             ..Default::default()
         };
-        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| None);
+        let mesh = build_level(&level, &NO_SHADOW, |_| None);
         assert_eq!(mesh.vertices[2].pos, [128.0, 128.0]);
     }
 
@@ -1082,7 +1002,7 @@ mod tests {
             walls: vec![wall],
             ..Default::default()
         };
-        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
+        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
         let pos: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.pos).collect();
         assert_eq!(
             pos,
@@ -1120,7 +1040,7 @@ mod tests {
                 walls: vec![wall(joint)],
                 ..Default::default()
             };
-            let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
+            let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
             let pos: Vec<Vec2> = mesh.vertices.iter().map(|v| v.pos.into()).collect();
             (pos, mesh.indices.len())
         };
@@ -1172,7 +1092,7 @@ mod tests {
             portals: vec![door(7), door(99)],
             ..Default::default()
         };
-        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
+        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
         // Each wall piece is six vertices: (edge, centerline, edge) at each end.
         let wall_verts: Vec<Vec2> = mesh.vertices[..18].iter().map(|v| v.pos.into()).collect();
         // First segment untouched, second split at 150 and 250.
@@ -1244,7 +1164,7 @@ mod tests {
             patterns: vec![p],
             ..Default::default()
         };
-        let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
+        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.vertices[2].uv, [2.0, 2.0]);
     }

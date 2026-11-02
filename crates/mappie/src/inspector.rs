@@ -16,6 +16,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
     let mut n = Notes::default();
 
     let texture = match e {
+        Element::Tiles(t) => &t.tileset,
         Element::Pattern(p) => &p.texture,
         Element::Path(p) => &p.texture,
         Element::Object(o) => &o.texture,
@@ -82,6 +83,16 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 ui.end_row();
                 ui.label("Blocks light");
                 n.note(ui.checkbox(&mut o.block_light, ""), "Edit light blocking");
+                ui.end_row();
+            }
+            Element::Tiles(t) => {
+                ui.label("Tint");
+                let c = t.color;
+                let mut rgb = [c.r, c.g, c.b];
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    t.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                    n.edit = Some(("Edit tint", true));
+                }
                 ui.end_row();
             }
             Element::Wall(w) => {
@@ -155,7 +166,7 @@ impl Toggle {
         match kind {
             Kind::Object => &[Toggle::Flipped, Toggle::Shadow, Toggle::BlocksLight],
             Kind::Path | Kind::Wall => &[Toggle::BlocksLight],
-            Kind::Pattern | Kind::Portal | Kind::Light => &[],
+            Kind::Tiles | Kind::Pattern | Kind::Portal | Kind::Light => &[],
         }
     }
 

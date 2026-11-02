@@ -1,5 +1,5 @@
 //! Drives the real app (wgpu rendering, simulated mouse and keyboard) on
-//! the sample Outpost map. Skipped when the sample data isn't present.
+//! the sample maps. Skipped when the sample data isn't present.
 //!
 //! Set `MAPPIE_SHOT_DIR` to also save screenshots of each step.
 
@@ -19,7 +19,11 @@ fn root() -> PathBuf {
 }
 
 fn harness() -> Option<Harness<'static, App>> {
-    let map = root().join("samples/Dune Reavers Outpost - 328.dungeondraft_map");
+    harness_for("Dune Reavers Outpost - 328.dungeondraft_map")
+}
+
+fn harness_for(map: &str) -> Option<Harness<'static, App>> {
+    let map = root().join("samples").join(map);
     let dd = root().join("dd/Dungeondraft.pck");
     if !map.exists() || !dd.exists() {
         eprintln!("sample data missing; skipping");
@@ -108,9 +112,9 @@ fn position(h: &Harness<App>, r: ElementRef) -> Vec2 {
     level.element(r).unwrap().position()
 }
 
-/// An object whose center shows the object itself on top, so clicking
-/// there should pick it.
-fn clickable_object(h: &Harness<App>) -> (ElementRef, Pos2) {
+/// What a click at world point `p` would pick, topmost first, if no light
+/// icon is near it on screen.
+fn hits(h: &Harness<App>, p: Vec2) -> Vec<ElementRef> {
     let app = h.state();
     let open = app.doc.as_ref().unwrap();
     let level = &open.doc.levels[app.level];
@@ -123,8 +127,25 @@ fn clickable_object(h: &Harness<App>) -> (ElementRef, Pos2) {
             alpha: t.alpha.as_ref(),
         })
     };
+    let at = view.to_screen(p);
+    if level
+        .lights
+        .iter()
+        .any(|l| view.to_screen(l.position).distance(at) <= 20.0)
+    {
+        return Vec::new();
+    }
     let cell = open.doc.grid.cell_size;
     let slop = 4.0 * view.world_per_point();
+    pick::hits(level, app.select.filter, cell, &sprites, p, slop)
+}
+
+/// An object whose center shows the object itself on top, so clicking
+/// there should pick it.
+fn clickable_object(h: &Harness<App>) -> (ElementRef, Pos2) {
+    let app = h.state();
+    let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+    let view = app.viewport.last_view.unwrap();
     let mut objects: Vec<_> = level.objects.iter().collect();
     // Prefer middling sizes so a drag starting at the center grabs it easily.
     objects.sort_by_key(|o| (o.transform.scale.x * 1000.0) as i32);
@@ -137,19 +158,7 @@ fn clickable_object(h: &Harness<App>) -> (ElementRef, Pos2) {
             kind: Kind::Object,
             id: o.id,
         };
-        let hits = pick::hits(
-            level,
-            app.select.filter,
-            cell,
-            &sprites,
-            o.transform.position,
-            slop,
-        );
-        let no_light_nearby = level
-            .lights
-            .iter()
-            .all(|l| view.to_screen(l.position).distance(at) > 20.0);
-        if hits.first() == Some(&me) && no_light_nearby {
+        if hits(h, o.transform.position).first() == Some(&me) {
             return (me, at);
         }
     }
@@ -311,4 +320,73 @@ fn group_toggle_walls() {
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert!(walls(&h).iter().all(|b| *b));
     assert_eq!(selection(&h).len(), count, "undo reselects the walls");
+}
+
+#[test]
+fn room_floor_selects_moves_and_deletes() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let level = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level].clone()
+    };
+    let start = level(&h);
+    let room = &start.tiles[0];
+    let me = ElementRef {
+        kind: Kind::Tiles,
+        id: room.id,
+    };
+    let wall = room.wall.expect("the room has its wall");
+    let doors = |l: &mappie_doc::Level| {
+        l.portals
+            .iter()
+            .filter(|p| p.wall.is_some_and(|at| at.wall == wall))
+            .count()
+    };
+    assert!(doors(&start) > 0);
+
+    // Bare floor inside the room: nothing else is on top there.
+    let (min, max) = room
+        .outline
+        .iter()
+        .fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &p| {
+            (lo.min(p), hi.max(p))
+        });
+    let floor = (0..64)
+        .flat_map(|i| {
+            (0..64).map(move |j| min + (max - min) * Vec2::new(i as f32, j as f32) / 64.0)
+        })
+        .find(|&p| hits(&h, p) == [me])
+        .expect("bare floor in the room");
+    let view = h.state().viewport.last_view.unwrap();
+    let at = view.to_screen(floor);
+
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [me]);
+    shot(&mut h, "7-room-selected");
+
+    // Dragging the selected floor moves the room's wall and doors along.
+    let cell = 256.0 / view.world_per_point();
+    drag(&mut h, at, at + egui::vec2(cell, 0.0));
+    let moved = level(&h);
+    let delta = moved.tiles[0].outline[0] - room.outline[0];
+    assert!(delta.x > 128.0 && delta.y == 0.0, "{delta}");
+    let wall_at = |l: &mappie_doc::Level| l.walls.iter().find(|w| w.id == wall).unwrap().points[0];
+    assert_eq!(wall_at(&moved) - wall_at(&start), delta);
+    shot(&mut h, "8-room-moved");
+
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    let gone = level(&h);
+    assert!(gone.tiles.is_empty());
+    assert!(gone.walls.iter().all(|w| w.id != wall));
+    assert_eq!(doors(&gone), 0);
+    shot(&mut h, "9-room-deleted");
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    let back = level(&h);
+    assert_eq!(back.tiles, start.tiles);
+    assert_eq!(wall_at(&back), wall_at(&start));
+    assert_eq!(doors(&back), doors(&start));
 }

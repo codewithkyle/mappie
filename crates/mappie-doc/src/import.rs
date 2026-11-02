@@ -190,51 +190,49 @@ impl Importer {
             }
         }
 
-        let tiles = l.tiles.as_ref().map(|t| {
+        let rooms: Vec<tiles::Room> = l.shapes.as_ref().map_or_else(Vec::new, |s| {
+            s.polygons
+                .iter()
+                .enumerate()
+                .map(|(i, outline)| tiles::Room {
+                    outline: outline.iter().map(v).collect(),
+                    wall: s.walls.get(i).and_then(|&w| ElementId::try_from(w).ok()),
+                })
+                .collect()
+        });
+        let tiles = l.tiles.as_ref().map_or_else(Vec::new, |t| {
             if t.cells.len() != cells {
                 self.warn(format!(
                     "level {id}: tile grid has {} cells, expected {cells}",
                     t.cells.len()
                 ));
             }
-            let tiles = Tiles {
+            let grid = tiles::CellGrid {
                 cells: t.cells.clone(),
                 colors: t.colors.iter().map(|&c| c.into()).collect(),
                 tilesets: t.lookup.clone(),
             };
-            let smart: usize = tiles
-                .used_tilesets()
-                .into_iter()
-                .filter(|(path, _)| Tiles::is_smart(path))
-                .map(|(_, n)| n)
-                .sum();
+            let (tiles, hidden) = tiles::from_grid(
+                &grid,
+                world.width as usize,
+                DD_CELL_SIZE,
+                &rooms,
+                &mut self.next_id,
+            );
+            if hidden > 0 {
+                self.warn(format!(
+                    "level {id}: dropped {hidden} painted tile cells outside every room \
+                     (hidden in Dungeondraft too, left over from deleted rooms)"
+                ));
+            }
+            let smart = tiles.iter().filter(|t| Tiles::is_smart(&t.tileset)).count();
             if smart > 0 {
                 self.warn(format!(
-                    "level {id}: {smart} cells use smart tilesets, which don't draw yet"
+                    "level {id}: {smart} tile areas use smart tilesets, which don't draw yet"
                 ));
             }
             tiles
         });
-
-        let rooms: Vec<Room> = l.shapes.as_ref().map_or_else(Vec::new, |s| {
-            s.polygons
-                .iter()
-                .enumerate()
-                .map(|(i, outline)| Room {
-                    outline: outline.iter().map(v).collect(),
-                    wall: s.walls.get(i).and_then(|&w| ElementId::try_from(w).ok()),
-                })
-                .collect()
-        });
-        if l.shapes.is_none()
-            && tiles
-                .as_ref()
-                .is_some_and(|t| t.cells.iter().any(|&c| c >= 0))
-        {
-            self.warn(format!(
-                "level {id}: tiles but no room outlines, so no tiles show"
-            ));
-        }
 
         let terrain = l.terrain.as_ref().and_then(|t| self.terrain(id, t, world));
 
@@ -269,7 +267,6 @@ impl Importer {
                 .collect(),
             terrain,
             tiles,
-            rooms,
             cave: l.cave.as_ref().map(|c| Cave {
                 dd_bitmap: c.bitmap.clone(),
                 dd_entrance_bitmap: c.entrance_bitmap.clone(),

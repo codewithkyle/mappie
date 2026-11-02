@@ -32,10 +32,12 @@ const WALL_LAYER: i32 = 600;
 pub struct Filter([bool; Kind::ALL.len()]);
 
 impl Default for Filter {
-    /// Floors are off: they cover most of a map, so clicking "empty" ground
-    /// would grab one.
+    /// Floors (patterns) are off: they cover most of a map, so clicking
+    /// "empty" ground would grab one. Tiles only cover rooms.
     fn default() -> Self {
-        Self([false, true, true, true, true, true])
+        let mut f = Self([true; Kind::ALL.len()]);
+        f.set(Kind::Pattern, false);
+        f
     }
 }
 
@@ -94,17 +96,15 @@ pub enum Shape<'a> {
         mirror: bool,
         alpha: Option<&'a AlphaMask>,
     },
-    Polygon(Vec<Vec2>),
+    /// An outline and the holes in it.
+    Polygon(Vec<Vec<Vec2>>),
     Line {
         points: Vec<Vec2>,
         closed: bool,
         half_width: f32,
     },
     /// A light: picked by its icon, bounded by its reach.
-    Light {
-        center: Vec2,
-        radius: f32,
-    },
+    Light { center: Vec2, radius: f32 },
 }
 
 impl Shape<'_> {
@@ -130,7 +130,13 @@ impl Shape<'_> {
                 }
                 sprite(&p.texture, &t, false)
             }
-            Element::Pattern(p) => Shape::Polygon(pattern_outline(p)),
+            Element::Tiles(t) => Shape::Polygon(
+                std::iter::once(&t.outline)
+                    .chain(&t.holes)
+                    .cloned()
+                    .collect(),
+            ),
+            Element::Pattern(p) => Shape::Polygon(vec![pattern_outline(p)]),
             Element::Path(p) => Shape::Line {
                 points: path_centerline(p),
                 closed: p.closed,
@@ -170,7 +176,10 @@ impl Shape<'_> {
                 }
                 alpha.is_none_or(|a| a.sample(uv) >= ALPHA_THRESHOLD)
             }
-            Shape::Polygon(points) => point_in_polygon(p, points),
+            // Even-odd: inside the outline and no hole.
+            Shape::Polygon(rings) => {
+                rings.iter().filter(|r| point_in_polygon(p, r)).count() % 2 == 1
+            }
             Shape::Line {
                 points,
                 closed,
@@ -190,7 +199,7 @@ impl Shape<'_> {
     pub fn extent(&self) -> Vec<Vec2> {
         match self {
             Shape::Sprite { quad, .. } => quad.corners().to_vec(),
-            Shape::Polygon(points) => points.clone(),
+            Shape::Polygon(rings) => rings.first().cloned().unwrap_or_default(),
             Shape::Line {
                 points, half_width, ..
             } => points
@@ -214,6 +223,8 @@ impl Shape<'_> {
 /// Element draw order, bottom to top: matches the renderer, with light icons on top.
 fn order(level: &Level, kind: Kind, index: usize) -> (i32, u8, usize) {
     let layer = match kind {
+        // Tiles are painted on the ground, under every layer.
+        Kind::Tiles => i32::MIN,
         Kind::Pattern => level.patterns[index].layer,
         Kind::Path => level.paths[index].layer,
         Kind::Object => level.objects[index].layer,
@@ -221,7 +232,7 @@ fn order(level: &Level, kind: Kind, index: usize) -> (i32, u8, usize) {
         Kind::Light => i32::MAX,
     };
     let kind_order = match kind {
-        Kind::Pattern => 0,
+        Kind::Tiles | Kind::Pattern => 0,
         Kind::Path => 1,
         Kind::Object => 3,
         Kind::Wall => 4,

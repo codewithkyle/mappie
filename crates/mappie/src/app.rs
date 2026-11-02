@@ -468,6 +468,7 @@ impl App {
                     ("Portals", level.portals.len()),
                     ("Paths", level.paths.len()),
                     ("Patterns", level.patterns.len()),
+                    ("Tiles", level.tiles.len()),
                     ("Lights", level.lights.len()),
                 ] {
                     ui.label(name);

@@ -528,7 +528,7 @@ impl Renderer {
 
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
         let rule = |p: &str| assets.recolor_rule(p);
-        let mesh = mesh::build_level_with(level, &doc.grid, shadow, size, rule);
+        let mesh = mesh::build_level_with(level, shadow, size, rule);
         let mesh = GpuMesh::new(device, mesh);
         let occluders = GpuMesh::new(device, mesh::build_occluders(level, size));
         if let Some(scene) = &mut self.scene {
@@ -902,14 +902,13 @@ fn sprite_textures(level: &Level) -> BTreeSet<&str> {
     out.extend(level.objects.iter().map(|o| o.texture.as_str()));
     out.extend(level.walls.iter().map(|w| w.texture.as_str()));
     out.extend(level.portals.iter().map(|p| p.texture.as_str()));
-    if let Some(tiles) = &level.tiles {
-        out.extend(
-            tiles
-                .used_tilesets()
-                .into_keys()
-                .filter(|p| !Tiles::is_smart(p)),
-        );
-    }
+    out.extend(
+        level
+            .tiles
+            .iter()
+            .map(|t| t.tileset.as_str())
+            .filter(|p| !Tiles::is_smart(p)),
+    );
     out
 }
 
