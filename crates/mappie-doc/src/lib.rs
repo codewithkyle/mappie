@@ -10,6 +10,7 @@
 mod color;
 pub mod edit;
 mod import;
+pub mod points;
 mod tiles;
 
 use std::path::Path;

@@ -37,6 +37,8 @@ fn harness_for(map: &str) -> Option<Harness<'static, App>> {
     let mut h = Harness::builder()
         .with_size(egui::vec2(1400.0, 900.0))
         .with_max_steps(20)
+        // Close enough together for two clicks to make a double-click.
+        .with_step_dt(1.0 / 30.0)
         // Settings sliders sit beside grid labels rather than owning one.
         .with_accessibility_check(false)
         .wgpu()
@@ -72,6 +74,16 @@ fn click(h: &mut Harness<App>, p: Pos2, modifiers: Modifiers) {
     press(h, p, false, modifiers);
     h.step();
     h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+}
+
+fn double_click(h: &mut Harness<App>, p: Pos2) {
+    h.hover_at(p);
+    h.step();
+    for pressed in [true, false, true, false] {
+        press(h, p, pressed, Modifiers::NONE);
+    }
+    h.step();
     h.step();
 }
 
@@ -322,6 +334,26 @@ fn group_toggle_walls() {
     assert_eq!(selection(&h).len(), count, "undo reselects the walls");
 }
 
+/// A spot inside `room` with nothing else on top.
+fn bare_floor(h: &Harness<App>, room: &mappie_doc::Tiles) -> Vec2 {
+    let me = ElementRef {
+        kind: Kind::Tiles,
+        id: room.id,
+    };
+    let (min, max) = room
+        .outline
+        .iter()
+        .fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &p| {
+            (lo.min(p), hi.max(p))
+        });
+    (0..64)
+        .flat_map(|i| {
+            (0..64).map(move |j| min + (max - min) * Vec2::new(i as f32, j as f32) / 64.0)
+        })
+        .find(|&p| hits(h, p) == [me])
+        .expect("bare floor in the room")
+}
+
 #[test]
 fn room_floor_selects_moves_and_deletes() {
     let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
@@ -346,19 +378,7 @@ fn room_floor_selects_moves_and_deletes() {
     };
     assert!(doors(&start) > 0);
 
-    // Bare floor inside the room: nothing else is on top there.
-    let (min, max) = room
-        .outline
-        .iter()
-        .fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &p| {
-            (lo.min(p), hi.max(p))
-        });
-    let floor = (0..64)
-        .flat_map(|i| {
-            (0..64).map(move |j| min + (max - min) * Vec2::new(i as f32, j as f32) / 64.0)
-        })
-        .find(|&p| hits(&h, p) == [me])
-        .expect("bare floor in the room");
+    let floor = bare_floor(&h, room);
     let view = h.state().viewport.last_view.unwrap();
     let at = view.to_screen(floor);
 
@@ -374,6 +394,9 @@ fn room_floor_selects_moves_and_deletes() {
     assert!(delta.x > 128.0 && delta.y == 0.0, "{delta}");
     let wall_at = |l: &mappie_doc::Level| l.walls.iter().find(|w| w.id == wall).unwrap().points[0];
     assert_eq!(wall_at(&moved) - wall_at(&start), delta);
+    // The room is off the grid, but its tiles snap onto it.
+    let origin = moved.tiles[0].origin;
+    assert_eq!(origin, (origin / 256.0).round() * 256.0, "{origin}");
     shot(&mut h, "8-room-moved");
 
     key(&mut h, Modifiers::NONE, Key::Delete);
@@ -389,4 +412,82 @@ fn room_floor_selects_moves_and_deletes() {
     assert_eq!(back.tiles, start.tiles);
     assert_eq!(wall_at(&back), wall_at(&start));
     assert_eq!(doors(&back), doors(&start));
+}
+
+#[test]
+fn room_points_edit_floor_and_walls_together() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let level = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level].clone()
+    };
+    let start = level(&h);
+    let room = start.tiles[0].clone();
+    let me = ElementRef {
+        kind: Kind::Tiles,
+        id: room.id,
+    };
+    let wall = room.wall.unwrap();
+    let wall_of = |l: &mappie_doc::Level| l.walls.iter().find(|w| w.id == wall).unwrap().clone();
+    let view = h.state().viewport.last_view.unwrap();
+    let screen = |p: Vec2| view.to_screen(p);
+
+    // Double-clicking bare floor selects the room and edits its points.
+    let floor = bare_floor(&h, &room);
+    double_click(&mut h, screen(floor));
+    assert_eq!(selection(&h), [me]);
+    assert_eq!(h.state().select.editing_points(), Some(me));
+    shot(&mut h, "10-room-points");
+
+    // Drag the bottom-left corner onto the grid: the wall's corner follows,
+    // and the doors along the bottom stay in the wall.
+    let corner = room.outline[1];
+    assert_eq!(corner, Vec2::new(2890.0, 4992.0));
+    let target = Vec2::new(2816.0, 5120.0);
+    drag(&mut h, screen(corner), screen(target));
+    let moved = level(&h);
+    assert_eq!(moved.tiles[0].outline[1], target);
+    assert_eq!(wall_of(&moved).points[1], target);
+    assert_eq!(moved.tiles[0].origin, room.origin, "tiles stay on the grid");
+    let w = wall_of(&moved);
+    for p in &moved.portals {
+        let Some(at) = p.wall.filter(|at| at.wall == wall) else {
+            continue;
+        };
+        let i = at.segment as usize;
+        let on = w.points[i].lerp(w.points[(i + 1) % 4], at.t);
+        assert!(on.distance(p.transform.position) < 0.01, "{p:?}");
+    }
+    shot(&mut h, "11-corner-moved");
+
+    // Double-click the top edge to add a point there, then delete it.
+    let edge = (room.outline[2] + room.outline[3]) * 0.5 + Vec2::new(100.0, 0.0);
+    double_click(&mut h, screen(edge));
+    let added = level(&h);
+    assert_eq!(added.tiles[0].outline.len(), 5);
+    assert_eq!(wall_of(&added).points.len(), 5);
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    let removed = level(&h);
+    assert_eq!(removed.tiles[0].outline, moved.tiles[0].outline);
+    assert_eq!(wall_of(&removed).points, wall_of(&moved).points);
+    assert_eq!(
+        selection(&h),
+        [me],
+        "Delete removed the point, not the room"
+    );
+
+    // Esc stops editing points but keeps the room selected.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().select.editing_points(), None);
+    assert_eq!(selection(&h), [me]);
+
+    for _ in 0..3 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    let back = level(&h);
+    assert_eq!(back.tiles, start.tiles);
+    assert_eq!(back.walls, start.walls);
+    assert_eq!(back.portals, start.portals);
 }

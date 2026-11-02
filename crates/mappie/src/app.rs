@@ -386,11 +386,7 @@ impl App {
                 }
                 ui.separator();
                 if item(ui, selected, "Duplicate", "Ctrl+D") {
-                    let offset = self
-                        .doc
-                        .as_ref()
-                        .map_or(0.0, |o| o.doc.grid.cell_size * 0.5);
-                    self.edit(|t| t.duplicate(glam::Vec2::splat(offset)));
+                    self.edit(|t| t.duplicate(t.duplicate_offset()));
                 }
                 if item(ui, selected, "Delete", "Del") {
                     self.edit(|t| t.delete());
@@ -654,8 +650,23 @@ impl App {
                 ui.weak("Nothing selected. Click to select, drag on empty map to box-select.");
                 None
             }
-            [one] => inspector::ui(ui, one, open.doc.grid.cell_size)
-                .map(|(e, label, merge)| (vec![e], label, merge)),
+            [one] => {
+                if mappie_doc::points::editable(one.kind()) {
+                    let r = one.reference();
+                    let mut on = self.select.editing_points() == Some(r);
+                    let toggle = ui.toggle_value(&mut on, "Edit points");
+                    let toggle = toggle.on_hover_text(
+                        "Or double-click it. Drag points to move them, double-click an edge \
+                         to add one, Delete removes the picked one, Esc finishes. A room's \
+                         floor and walls keep their shared corners together.",
+                    );
+                    if toggle.changed() {
+                        self.select.edit_points(on.then_some(r));
+                    }
+                }
+                inspector::ui(ui, one, open.doc.grid.cell_size)
+                    .map(|(e, label, merge)| (vec![e], label, merge))
+            }
             many => {
                 let mut counts = BTreeMap::new();
                 for e in many {
@@ -819,15 +830,17 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Alt+click", "Select the next thing down"),
     ("Drag empty map", "Box-select (Shift adds)"),
     ("Drag", "Move (Ctrl toggles snapping)"),
+    ("Double-click room or wall", "Edit its points"),
+    ("Double-click edge", "Add a point (while editing points)"),
     ("Alt+drag", "Move a copy"),
     ("Corner handles", "Scale (Alt: about the center)"),
     ("Round handle", "Rotate (Shift: 15° steps)"),
-    ("Esc", "Cancel drag / deselect"),
+    ("Esc", "Cancel drag / stop editing points / deselect"),
     ("Arrows", "Nudge ⅛ cell (Shift: 1 cell)"),
     ("R / Shift+R", "Rotate 90° / −90°"),
     ("F", "Flip objects"),
     ("Ctrl+D", "Duplicate"),
-    ("Del", "Delete"),
+    ("Del", "Delete (the picked point, while editing points)"),
     ("Ctrl+A", "Select all"),
     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
     ("Middle-drag, Space+drag", "Pan"),

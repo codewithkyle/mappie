@@ -3,13 +3,18 @@
 //! Selection is explicit and easy to drop: clicking empty map, Esc, or
 //! switching level or document clears it, and kinds turned off in the
 //! filter can't stay selected.
+//!
+//! Double-clicking a tiled area or wall edits its points instead of its
+//! transform: drag a point to move it, double-click an edge to add one,
+//! and Delete removes the picked one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
 use glam::Vec2;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
-use mappie_doc::{Document, ElementId};
+use mappie_doc::points::{self, Vertex};
+use mappie_doc::{Document, ElementId, Level};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
 use crate::viewport::View;
@@ -56,7 +61,7 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
-    fn level(&self) -> &mappie_doc::Level {
+    fn level(&self) -> &Level {
         &self.doc.levels[self.level]
     }
 
@@ -167,6 +172,14 @@ impl Target<'_> {
         self.commit(edit)
     }
 
+    /// How far copies go from their originals: a whole cell when floor
+    /// tiles are copied, so the copies' tiles stay on the grid too.
+    pub fn duplicate_offset(&self) -> Vec2 {
+        let cell = self.doc.grid.cell_size;
+        let floors = self.selected().iter().any(|(_, e)| e.kind() == Kind::Tiles);
+        Vec2::splat(if floors { cell } else { cell * 0.5 })
+    }
+
     pub fn transform(&mut self, s: &Similarity, label: &str) -> Changed {
         let selected = self.selected();
         let mut b = EditBuilder::new(self.doc, self.level, label);
@@ -226,10 +239,26 @@ enum Handle {
 }
 
 enum GestureKind {
-    Move { anchor: Vec2 },
-    Rotate { pivot: Vec2 },
-    Scale { pivot: Vec2, handle: Vec2 },
-    Marquee { additive: bool },
+    /// Moves `anchor` to multiples of `step` when snapping.
+    Move {
+        anchor: Vec2,
+        step: f32,
+    },
+    /// Drags one point, which started at `from`.
+    Point {
+        vertex: Vertex,
+        from: Vec2,
+    },
+    Rotate {
+        pivot: Vec2,
+    },
+    Scale {
+        pivot: Vec2,
+        handle: Vec2,
+    },
+    Marquee {
+        additive: bool,
+    },
 }
 
 struct Gesture {
@@ -243,9 +272,12 @@ struct Gesture {
 
 pub struct SelectTool {
     pub filter: Filter,
-    /// Snap moved elements to half grid cells. Ctrl inverts it while dragging.
+    /// Snap moved elements to the grid. Ctrl inverts it while dragging.
     pub snap: bool,
     gesture: Option<Gesture>,
+    /// The element whose points are being edited, and the point picked.
+    points: Option<ElementRef>,
+    point: Option<Vertex>,
 }
 
 impl Default for SelectTool {
@@ -254,6 +286,8 @@ impl Default for SelectTool {
             filter: Filter::default(),
             snap: true,
             gesture: None,
+            points: None,
+            point: None,
         }
     }
 }
@@ -261,6 +295,30 @@ impl Default for SelectTool {
 impl SelectTool {
     pub fn is_busy(&self) -> bool {
         self.gesture.is_some()
+    }
+
+    /// The element whose points are being edited.
+    pub fn editing_points(&self) -> Option<ElementRef> {
+        self.points
+    }
+
+    /// Starts or stops editing `r`'s points.
+    pub fn edit_points(&mut self, r: Option<ElementRef>) {
+        self.points = r.filter(|r| points::editable(r.kind));
+        self.point = None;
+    }
+
+    /// Stops editing points unless the element is still all that's selected.
+    fn check_points(&mut self, t: &Target) {
+        let alone = |r: &ElementRef| {
+            t.selection.len() == 1 && t.selection.contains(r) && t.level().element(*r).is_some()
+        };
+        if !self.points.as_ref().is_some_and(alone) {
+            self.edit_points(None);
+        }
+        if self.point.is_some_and(|v| point_of(t.level(), v).is_none()) {
+            self.point = None;
+        }
     }
 
     /// Abandons a drag in progress, putting everything back.
@@ -308,7 +366,8 @@ impl SelectTool {
             }
             ui.separator();
             ui.checkbox(&mut self.snap, "Snap").on_hover_text(
-                "Snap moves to half grid cells. Hold Ctrl while dragging to invert.",
+                "Snap moves to half grid cells, and floor tiles to whole cells so they stay \
+                 on the grid. Hold Ctrl while dragging to invert.",
             );
         });
     }
@@ -330,6 +389,7 @@ impl SelectTool {
         let light_slop = LIGHT_ICON_RADIUS * wpp;
         let modifiers = ui.input(|i| i.modifiers);
         t.prune(self.filter);
+        self.check_points(t);
 
         let sel_box = |t: &Target| {
             let shapes: Vec<Shape> = t
@@ -370,8 +430,12 @@ impl SelectTool {
         // Pointer.
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let world = |p: Pos2| view.to_world(p);
-        let box_now = sel_box(t);
+        // Points replace the transform box while they're being edited.
+        let box_now = sel_box(t).filter(|_| self.points.is_none());
         let handle_at = |p: Pos2| box_now.and_then(|b| handle_at(view, &b, p));
+        let editing = self.points;
+        let vertex_at =
+            |t: &Target, p: Pos2| editing.and_then(|r| vertex_at(t.level(), r, view, p));
 
         if self.gesture.is_some() {
             if let Some(p) = pointer {
@@ -384,8 +448,13 @@ impl SelectTool {
             let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(origin) = origin {
                 let start = world(origin);
-                let kind = match handle_at(origin).zip(box_now) {
-                    Some((handle, b)) => {
+                let kind = match (vertex_at(t, origin), handle_at(origin).zip(box_now)) {
+                    (Some(vertex), _) => {
+                        self.point = Some(vertex);
+                        let from = point_of(t.level(), vertex).unwrap_or(start);
+                        GestureKind::Point { vertex, from }
+                    }
+                    (None, Some((handle, b))) => {
                         let corners = b.corners();
                         match handle {
                             Handle::Rotate => GestureKind::Rotate { pivot: b.center },
@@ -399,17 +468,27 @@ impl SelectTool {
                             },
                         }
                     }
-                    None => {
+                    (None, None) => {
                         let (kind, c) = grab(t, &hits_at(t, start), start, modifiers);
                         changed.merge(c);
                         kind
                     }
                 };
+                let affected = match kind {
+                    GestureKind::Point { vertex, .. } => {
+                        let level = t.level();
+                        points::affected(level, vertex.element)
+                            .into_iter()
+                            .filter_map(|e| Some((level.index_of(e.reference())?, e)))
+                            .collect()
+                    }
+                    _ => t.selected(),
+                };
                 self.gesture = Some(Gesture {
                     kind,
                     press: start,
                     current: start,
-                    start: t.selected(),
+                    start: affected,
                 });
                 if let Some(p) = pointer {
                     changed.merge(self.update(t, world(p), modifiers, cell));
@@ -419,18 +498,55 @@ impl SelectTool {
             && response.clicked_by(PointerButton::Primary)
             && let Some(p) = response.interact_pointer_pos()
         {
-            click(t, &hits_at(t, world(p)), modifiers);
+            let hits = hits_at(t, world(p));
+            let edge = editing.and_then(|r| edge_at(t.level(), r, world(p), HANDLE_GRAB * wpp));
+            if let Some(r) = editing.filter(|r| edge.is_some() || hits.contains(r)) {
+                // Clicks on the element being edited pick points, or add one.
+                self.point = vertex_at(t, p);
+                if self.point.is_none()
+                    && response.double_clicked()
+                    && let Some((ring, i, at)) = edge
+                {
+                    let mut b = EditBuilder::new(t.doc, t.level, "Add point");
+                    for e in points::insert_point(b.level(), r, ring, i, at) {
+                        b.modify(e);
+                    }
+                    let edit = b.finish();
+                    changed.merge(t.commit(edit));
+                    self.point = Some(Vertex {
+                        element: r,
+                        ring,
+                        index: i + 1,
+                    });
+                }
+            } else {
+                click(t, &hits, modifiers);
+                let one = t
+                    .selection
+                    .first()
+                    .copied()
+                    .filter(|_| t.selection.len() == 1);
+                if response.double_clicked() && one.is_some_and(|r| hits.contains(&r)) {
+                    self.edit_points(one);
+                }
+            }
         }
 
         // Cursor.
         if let Some(g) = &self.gesture {
             let icon = match g.kind {
-                GestureKind::Move { .. } => CursorIcon::Grabbing,
+                GestureKind::Move { .. } | GestureKind::Point { .. } => CursorIcon::Grabbing,
                 GestureKind::Rotate { .. } => CursorIcon::Grabbing,
                 GestureKind::Scale { .. } => CursorIcon::Crosshair,
                 GestureKind::Marquee { .. } => CursorIcon::Default,
             };
             ui.ctx().set_cursor_icon(icon);
+        } else if response
+            .hover_pos()
+            .filter(|_| !panning)
+            .is_some_and(|p| vertex_at(t, p).is_some())
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
         } else if let Some(h) = response
             .hover_pos()
             .filter(|_| !panning)
@@ -461,7 +577,11 @@ impl SelectTool {
         let key = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
 
         if key(Modifiers::NONE, Key::Escape) {
-            t.selection.clear();
+            if self.points.is_some() {
+                self.edit_points(None);
+            } else {
+                t.selection.clear();
+            }
         }
         if key(Modifiers::COMMAND, Key::A) {
             t.select_all(self.filter);
@@ -470,10 +590,20 @@ impl SelectTool {
             return changed;
         }
         if key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace) {
-            changed.merge(t.delete());
+            if let Some(v) = self.point {
+                let mut b = EditBuilder::new(t.doc, t.level, "Delete point");
+                for e in points::remove_point(b.level(), v) {
+                    b.modify(e);
+                }
+                let edit = b.finish();
+                changed.merge(t.commit(edit));
+                self.point = None;
+            } else if self.points.is_none() {
+                changed.merge(t.delete());
+            }
         }
         if key(Modifiers::COMMAND, Key::D) {
-            changed.merge(t.duplicate(Vec2::splat(cell * 0.5)));
+            changed.merge(t.duplicate(t.duplicate_offset()));
         }
         if key(Modifiers::NONE, Key::F) {
             changed.merge(t.flip());
@@ -512,12 +642,32 @@ impl SelectTool {
             return Changed::default();
         };
         g.current = p;
+        let snap = self.snap != modifiers.command;
         let s = match g.kind {
             GestureKind::Marquee { .. } => return Changed::default(),
-            GestureKind::Move { anchor } => {
-                let mut delta = p - g.press;
-                if self.snap != modifiers.command {
+            GestureKind::Point { vertex, from } => {
+                let mut to = from + p - g.press;
+                if snap {
                     let step = cell * 0.5;
+                    to = (to / step).round() * step;
+                }
+                let level = &mut t.doc.levels[t.level];
+                for (i, e) in &g.start {
+                    level.replace(*i, e.clone());
+                }
+                for e in points::move_point(level, vertex, to) {
+                    if let Some(i) = level.index_of(e.reference()) {
+                        level.replace(i, e);
+                    }
+                }
+                return Changed {
+                    geometry: true,
+                    lighting: false,
+                };
+            }
+            GestureKind::Move { anchor, step } => {
+                let mut delta = p - g.press;
+                if snap {
                     delta = ((anchor + delta) / step).round() * step - anchor;
                 }
                 Similarity::translate(delta)
@@ -575,6 +725,7 @@ impl SelectTool {
                 return Changed::default();
             }
             GestureKind::Move { .. } => "Move",
+            GestureKind::Point { .. } => "Move point",
             GestureKind::Rotate { .. } => "Rotate",
             GestureKind::Scale { .. } => "Scale",
         };
@@ -671,14 +822,15 @@ impl SelectTool {
             .iter()
             .map(|(_, e)| Shape::of(e, cell, sprites))
             .collect();
-        let dragging_box = matches!(
-            self.gesture,
-            Some(Gesture {
-                kind: GestureKind::Move { .. } | GestureKind::Marquee { .. },
-                ..
-            })
-        );
-        if let Some(b) = pick::selection_box(&shapes).filter(|_| !dragging_box) {
+        let hide_box = self.points.is_some()
+            || matches!(
+                self.gesture,
+                Some(Gesture {
+                    kind: GestureKind::Move { .. } | GestureKind::Marquee { .. },
+                    ..
+                })
+            );
+        if let Some(b) = pick::selection_box(&shapes).filter(|_| !hide_box) {
             let corners = b.corners().map(|c| view.to_screen(c));
             if selected.len() > 1 {
                 painter.add(egui::Shape::dashed_line(
@@ -694,6 +846,45 @@ impl SelectTool {
             for c in corners {
                 let r = egui::Rect::from_center_size(c, egui::Vec2::splat(HANDLE_RADIUS * 2.0));
                 painter.rect(r, 1.0, Color32::WHITE, thin, egui::StrokeKind::Middle);
+            }
+        }
+
+        // Points being edited, and where double-clicking would add one.
+        if let Some(e) = self.points.and_then(|r| level.element(r)) {
+            let hovered = pointer
+                .filter(|_| self.gesture.is_none())
+                .and_then(|p| vertex_at(level, e.reference(), view, p));
+            if hovered.is_none()
+                && self.gesture.is_none()
+                && let Some(p) = pointer
+                && let Some((_, _, at)) = edge_at(
+                    level,
+                    e.reference(),
+                    view.to_world(p),
+                    HANDLE_GRAB * view.world_per_point(),
+                )
+            {
+                painter.circle(
+                    view.to_screen(at),
+                    HANDLE_RADIUS - 1.5,
+                    Color32::TRANSPARENT,
+                    thin,
+                );
+            }
+            for (ring, (pts, _)) in points::rings(&e).into_iter().enumerate() {
+                for (index, &p) in pts.iter().enumerate() {
+                    let v = Vertex {
+                        element: e.reference(),
+                        ring,
+                        index,
+                    };
+                    let fill = if self.point == Some(v) || hovered == Some(v) {
+                        ACCENT
+                    } else {
+                        Color32::WHITE
+                    };
+                    painter.circle(view.to_screen(p), HANDLE_RADIUS, fill, thin);
+                }
             }
         }
 
@@ -767,8 +958,71 @@ fn grab(
             grabbed = *copy;
         }
     }
-    let anchor = t.level().element(grabbed).map_or(press, |e| e.position());
-    (GestureKind::Move { anchor }, changed)
+    // Floor tiles snap to whole cells, keeping them on the grid; anything
+    // else snaps to half cells by the grabbed element's position.
+    let cell = t.doc.grid.cell_size;
+    let floor = t.selected().into_iter().find_map(|(_, e)| match e {
+        Element::Tiles(f) => Some(f.origin),
+        _ => None,
+    });
+    let (anchor, step) = match floor {
+        Some(origin) => (origin, cell),
+        None => (
+            t.level().element(grabbed).map_or(press, |e| e.position()),
+            cell * 0.5,
+        ),
+    };
+    (GestureKind::Move { anchor, step }, changed)
+}
+
+/// Where `v` is, if it still exists.
+fn point_of(level: &Level, v: Vertex) -> Option<Vec2> {
+    let e = level.element(v.element)?;
+    points::rings(&e).get(v.ring)?.0.get(v.index).copied()
+}
+
+/// The point of `r` under screen position `p`, nearest first.
+fn vertex_at(level: &Level, r: ElementRef, view: &View, p: Pos2) -> Option<Vertex> {
+    let e = level.element(r)?;
+    let mut best: Option<(f32, Vertex)> = None;
+    for (ring, (pts, _)) in points::rings(&e).into_iter().enumerate() {
+        for (index, &q) in pts.iter().enumerate() {
+            let d = view.to_screen(q).distance(p);
+            if d <= HANDLE_GRAB && best.is_none_or(|(b, _)| d < b) {
+                best = Some((
+                    d,
+                    Vertex {
+                        element: r,
+                        ring,
+                        index,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// The edge of `r` within `slop` of world point `p`: its ring, the index
+/// of the point it starts at, and the nearest spot on it.
+fn edge_at(level: &Level, r: ElementRef, p: Vec2, slop: f32) -> Option<(usize, usize, Vec2)> {
+    let e = level.element(r)?;
+    let mut best: Option<(f32, (usize, usize, Vec2))> = None;
+    for (ring, (pts, closed)) in points::rings(&e).into_iter().enumerate() {
+        let n = pts.len();
+        let edges = if closed { n } else { n.saturating_sub(1) };
+        for i in 0..edges {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            let at = a + ab * t;
+            let d = at.distance(p);
+            if d <= slop && best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, (ring, i, at)));
+            }
+        }
+    }
+    best.map(|(_, hit)| hit)
 }
 
 /// A click without dragging: select the top element under the pointer.
