@@ -90,6 +90,15 @@ impl App {
         open.report = r.load_level(&rs.device, &rs.queue, &open.doc, index, &self.assets);
     }
 
+    /// Recomputes lighting after lights or lighting settings change.
+    fn relight(&mut self) {
+        let Some(open) = &self.doc else { return };
+        let rs = &self.render_state;
+        let mut renderer = rs.renderer.write();
+        let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        r.relight(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+    }
+
     fn save_as(&mut self) {
         let Some(open) = &mut self.doc else { return };
         let stem = open
@@ -238,11 +247,57 @@ impl App {
         if let Some(i) = switch_to {
             self.load_level(i);
         }
+        self.lighting_section(ui);
         self.shadow_section(ui);
         self.packs_section(ui);
     }
 
     /// Map-wide object shadow settings; edits re-render live.
+    fn lighting_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        let Some(level) = open.doc.levels.get_mut(self.level) else {
+            return;
+        };
+        let lighting = &mut open.doc.lighting;
+        let before = (*lighting, level.ambient_light);
+        ui.separator();
+        ui.strong("Lighting");
+        ui.checkbox(&mut lighting.enabled, "Enabled");
+        ui.add_enabled_ui(lighting.enabled, |ui| {
+            egui::Grid::new("lighting").num_columns(2).show(ui, |ui| {
+                ui.label("Ambient");
+                let c = level.ambient_light;
+                let mut rgb = [c.r, c.g, c.b];
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    level.ambient_light = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                }
+                ui.end_row();
+
+                ui.label("Brightness");
+                ui.add(egui::Slider::new(&mut lighting.brightness, 0.0..=3.0));
+                ui.end_row();
+
+                ui.label("Shadow softness")
+                    .on_hover_text("Size of each light's glowing core");
+                ui.add(egui::Slider::new(&mut lighting.light_size, 0.0..=256.0).integer());
+                ui.end_row();
+
+                ui.label("Bounce")
+                    .on_hover_text("How much light lit surfaces reflect onto their surroundings");
+                ui.add(egui::Slider::new(&mut lighting.bounce, 0.0..=6.0));
+                ui.end_row();
+
+                ui.label("Bounce reach")
+                    .on_hover_text("How far reflected light carries, in world units");
+                ui.add(egui::Slider::new(&mut lighting.bounce_reach, 32.0..=2048.0).integer());
+                ui.end_row();
+            });
+        });
+        if (*lighting, level.ambient_light) != before {
+            self.relight();
+        }
+    }
+
     fn shadow_section(&mut self, ui: &mut egui::Ui) {
         let Some(open) = &mut self.doc else { return };
         let shadow = &mut open.doc.object_shadows;

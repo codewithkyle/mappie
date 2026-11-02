@@ -4,11 +4,20 @@
 struct Params {
     /// 1 if the output target expects already-encoded sRGB values.
     encode_srgb: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    /// 1 to multiply the map by `light`.
+    lit: u32,
+    /// The camera, to find the world position of each pixel.
+    zoom: f32,
+    _pad: f32,
+    center: vec2<f32>,
+    viewport: vec2<f32>,
+    map_size: vec2<f32>,
+    /// World size `light` covers, from (0, 0).
+    light_size: vec2<f32>,
 }
 @group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var light: texture_2d<f32>;
+@group(0) @binding(4) var light_sampler: sampler;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -28,10 +37,26 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3(0.0031308));
 }
 
+/// Leaves colors up to `KNEE` alone and eases brighter ones toward white
+/// instead of clipping, so bright light doesn't flatten detail.
+const KNEE: f32 = 0.8;
+fn shoulder(c: vec3<f32>) -> vec3<f32> {
+    let over = max(c - KNEE, vec3(0.0)) / (1.0 - KNEE);
+    let eased = KNEE + (1.0 - KNEE) * (1.0 - exp(-over));
+    return select(c, eased, c > vec3(KNEE));
+}
+
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(src, samp, v.uv);
-    let rgb = clamp(c.rgb, vec3(0.0), vec3(1.0));
+    var rgb = textureSample(src, samp, v.uv).rgb;
+    if params.lit == 1u {
+        let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
+        if all(world >= vec2(0.0)) && all(world < params.map_size) {
+            let l = textureSampleLevel(light, light_sampler, world / params.light_size, 0.0).rgb;
+            rgb = shoulder(rgb * l);
+        }
+    }
+    rgb = clamp(rgb, vec3(0.0), vec3(1.0));
     if params.encode_srgb == 1u {
         return vec4(linear_to_srgb(rgb), 1.0);
     }

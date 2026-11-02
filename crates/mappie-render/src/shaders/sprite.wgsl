@@ -23,3 +23,12 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     // Texture and tint are both premultiplied.
     return textureSample(tex, samp, v.uv) * v.color;
 }
+
+/// Light-blocking coverage, for the lighting's occluder mask.
+@fragment
+fn fs_mask(v: VsOut) -> @location(0) vec4<f32> {
+    if textureSample(tex, samp, v.uv).a * v.color.a < 0.5 {
+        discard;
+    }
+    return vec4(1.0);
+}

@@ -1,0 +1,706 @@
+//! Map lighting: every light's direct contribution with soft shadows, plus
+//! light bounced off lit surfaces (radiance cascades). It's computed on a
+//! grid over the map, only when the level or lighting settings change, and
+//! multiplied into the map when it's displayed.
+
+use std::collections::HashMap;
+
+use glam::{UVec2, Vec2};
+use image::RgbaImage;
+use mappie_assets::AssetLibrary;
+use mappie_doc::{Level, Lighting};
+use wgpu::util::DeviceExt;
+
+/// Smallest lighting texel, in world units (a grid cell is 256).
+const MIN_TEXEL: f32 = 8.0;
+/// Largest lighting grid side; big maps get coarser texels instead.
+const MAX_GRID_DIM: f32 = 1536.0;
+/// Light textures are resampled to this size.
+const COOKIE_SIZE: u32 = 256;
+const MAX_CASCADES: u32 = 7;
+/// Must match `BASE_INTERVAL` in light_cascade.wgsl.
+const BASE_INTERVAL: f32 = 2.0;
+/// Bounced light is traced this many `bounce_reach`es before it's ignored.
+const REACH_MULTIPLE: f32 = 6.0;
+
+const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Format of the map-space images the bake reads: the map's colors
+/// ([`LightGrid`]-sized, `LIGHT_FORMAT`) and its occluder mask.
+pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const ALBEDO_FORMAT: wgpu::TextureFormat = LIGHT_FORMAT;
+
+/// Placement of the lighting grid: texel (0, 0) starts at world (0, 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightGrid {
+    pub size: UVec2,
+    /// World units per texel.
+    pub texel: f32,
+    pub cascades: u32,
+}
+
+impl LightGrid {
+    pub fn new(map_size: Vec2, settings: &Lighting) -> Self {
+        let texel = (map_size.max_element() / MAX_GRID_DIM).max(MIN_TEXEL);
+        let texels = (map_size / texel).ceil().max(Vec2::ONE);
+        // Enough cascades to cover the map, or as far as bounced light gets.
+        let reach = (settings.bounce_reach / texel * REACH_MULTIPLE).min(texels.length());
+        let cascades = (2..MAX_CASCADES)
+            .find(|&n| interval_start(n) >= reach)
+            .unwrap_or(MAX_CASCADES);
+        // The top cascade's probes are 2^cascades texels apart and must tile the grid.
+        let align = 1 << cascades;
+        let size = texels.as_uvec2().map(|v| v.next_multiple_of(align));
+        Self {
+            size,
+            texel,
+            cascades,
+        }
+    }
+
+    /// World size covered by the grid (at least the map).
+    pub fn world_size(&self) -> Vec2 {
+        self.size.as_vec2() * self.texel
+    }
+}
+
+fn interval_start(i: u32) -> f32 {
+    BASE_INTERVAL * (4f32.powi(i as i32) - 1.0) / 3.0
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GridUniform {
+    size: [u32; 2],
+    texel: f32,
+    light_count: u32,
+    ambient: [f32; 3],
+    light_radius: f32,
+    extinction: f32,
+    bounce: f32,
+    pass_arg: u32,
+    cascade_count: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuLight {
+    pos: [f32; 2],
+    radius: f32,
+    rotation: f32,
+    color: [f32; 3],
+    layer: u32,
+    shadows: u32,
+    _pad: [u32; 3],
+}
+
+/// Shader resource kinds, for building bind group layouts.
+#[derive(Clone, Copy)]
+enum Res {
+    Uniform,
+    Storage { read_only: bool },
+    Texture,
+    TextureArray,
+    Sampler,
+    StorageTexture,
+}
+
+struct Pass {
+    layout: wgpu::BindGroupLayout,
+    pipelines: Vec<wgpu::ComputePipeline>,
+}
+
+impl Pass {
+    fn new(
+        device: &wgpu::Device,
+        label: &str,
+        src: &str,
+        resources: &[Res],
+        entry_points: &[&str],
+    ) -> Self {
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = resources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| wgpu::BindGroupLayoutEntry {
+                binding: i as u32,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: match *r {
+                    Res::Uniform => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    Res::Storage { read_only } => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    Res::Texture | Res::TextureArray => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: if matches!(r, Res::TextureArray) {
+                            wgpu::TextureViewDimension::D2Array
+                        } else {
+                            wgpu::TextureViewDimension::D2
+                        },
+                        multisampled: false,
+                    },
+                    Res::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    Res::StorageTexture => wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: LIGHT_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                },
+                count: None,
+            })
+            .collect();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let pipelines = entry_points
+            .iter()
+            .map(|entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .collect();
+        Self { layout, pipelines }
+    }
+
+    fn bind(&self, device: &wgpu::Device, resources: &[wgpu::BindingResource]) -> wgpu::BindGroup {
+        let entries: Vec<wgpu::BindGroupEntry> = resources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: r.clone(),
+            })
+            .collect();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// Every lighting shader, with the sources they're assembled from.
+pub(crate) fn shader_sources() -> [(&'static str, String); 7] {
+    let common = include_str!("shaders/light_common.wgsl");
+    let trace = include_str!("shaders/light_trace.wgsl");
+    [
+        (
+            "light_sdf",
+            format!("{common}\n{}", include_str!("shaders/light_sdf.wgsl")),
+        ),
+        (
+            "light_direct",
+            format!(
+                "{common}\n{trace}\n{}",
+                include_str!("shaders/light_direct.wgsl")
+            ),
+        ),
+        (
+            "light_emit",
+            format!(
+                "{common}\n{trace}\n{}",
+                include_str!("shaders/light_emit.wgsl")
+            ),
+        ),
+        (
+            "light_mip",
+            include_str!("shaders/light_mip.wgsl").to_owned(),
+        ),
+        (
+            "light_cascade",
+            format!(
+                "{common}\n{trace}\n{}",
+                include_str!("shaders/light_cascade.wgsl")
+            ),
+        ),
+        (
+            "light_resolve",
+            format!("{common}\n{}", include_str!("shaders/light_resolve.wgsl")),
+        ),
+        (
+            "light_combine",
+            format!("{common}\n{}", include_str!("shaders/light_combine.wgsl")),
+        ),
+    ]
+}
+
+pub struct LightBaker {
+    sdf: Pass,
+    direct: Pass,
+    emit: Pass,
+    mip: Pass,
+    cascade: Pass,
+    resolve: Pass,
+    combine: Pass,
+    sampler: wgpu::Sampler,
+    /// Light textures resampled to `COOKIE_SIZE`, by asset path.
+    cookies: HashMap<String, RgbaImage>,
+}
+
+impl LightBaker {
+    pub fn new(device: &wgpu::Device) -> Self {
+        use Res::*;
+        let [sdf, direct, emit, mip, cascade, resolve, combine] = shader_sources();
+        let rw = Storage { read_only: false };
+        let ro = Storage { read_only: true };
+        Self {
+            sdf: Pass::new(
+                device,
+                sdf.0,
+                &sdf.1,
+                &[Uniform, Texture, ro, rw, rw],
+                &["init", "flood", "finish"],
+            ),
+            direct: Pass::new(
+                device,
+                direct.0,
+                &direct.1,
+                &[
+                    Uniform,
+                    ro,
+                    ro,
+                    TextureArray,
+                    Sampler,
+                    StorageTexture,
+                    StorageTexture,
+                ],
+                &["main"],
+            ),
+            emit: Pass::new(
+                device,
+                emit.0,
+                &emit.1,
+                &[Uniform, ro, Texture, Texture, StorageTexture],
+                &["main"],
+            ),
+            mip: Pass::new(device, mip.0, &mip.1, &[Texture, StorageTexture], &["main"]),
+            cascade: Pass::new(
+                device,
+                cascade.0,
+                &cascade.1,
+                &[
+                    Uniform,
+                    ro,
+                    Texture,
+                    Sampler,
+                    Texture,
+                    Texture,
+                    Texture,
+                    StorageTexture,
+                ],
+                &["main"],
+            ),
+            resolve: Pass::new(
+                device,
+                resolve.0,
+                &resolve.1,
+                &[Uniform, Texture, StorageTexture],
+                &["main"],
+            ),
+            combine: Pass::new(
+                device,
+                combine.0,
+                &combine.1,
+                &[Uniform, Texture, Texture, Sampler, StorageTexture],
+                &["main"],
+            ),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("lighting"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
+            cookies: HashMap::new(),
+        }
+    }
+
+    /// Light textures for `level`'s lights as array layers, and each light's layer.
+    fn cookies(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetLibrary,
+        level: &Level,
+    ) -> (wgpu::TextureView, Vec<u32>) {
+        let mut paths: Vec<&str> = level.lights.iter().map(|l| l.texture.as_str()).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        for &path in &paths {
+            if !self.cookies.contains_key(path) {
+                let img = match assets.load_image(path) {
+                    Ok(img) => image::imageops::resize(
+                        &img,
+                        COOKIE_SIZE,
+                        COOKIE_SIZE,
+                        image::imageops::FilterType::Triangle,
+                    ),
+                    Err(_) => radial_falloff(),
+                };
+                self.cookies.insert(path.to_owned(), img);
+            }
+        }
+        let layers = level
+            .lights
+            .iter()
+            .map(|l| paths.binary_search(&l.texture.as_str()).unwrap() as u32)
+            .collect();
+        let mut data = Vec::new();
+        for path in &paths {
+            data.extend_from_slice(self.cookies[*path].as_raw());
+        }
+        if paths.is_empty() {
+            data.extend_from_slice(radial_falloff().as_raw());
+        }
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("light cookies"),
+                size: wgpu::Extent3d {
+                    width: COOKIE_SIZE,
+                    height: COOKIE_SIZE,
+                    depth_or_array_layers: paths.len().max(1) as u32,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // Falloff is added up in sRGB terms, like light colors.
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &data,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        (view, layers)
+    }
+
+    /// Encodes the passes that light `level`. `albedo` is the map's colors
+    /// and `mask` its occluders (red > 0.5), both rendered over `grid`.
+    /// Returns the light texture to multiply the map by.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        assets: &AssetLibrary,
+        grid: &LightGrid,
+        cell_size: f32,
+        level: &Level,
+        settings: &Lighting,
+        albedo: &wgpu::TextureView,
+        mask: &wgpu::TextureView,
+    ) -> wgpu::TextureView {
+        let (cookies, layers) = self.cookies(device, queue, assets, level);
+        let mut lights: Vec<GpuLight> = level
+            .lights
+            .iter()
+            .zip(layers)
+            .map(|(l, layer)| {
+                let [r, g, b, _] = l.color.to_f32();
+                let strength = l.intensity * settings.brightness;
+                GpuLight {
+                    pos: (l.position / grid.texel).into(),
+                    radius: l.range * cell_size / grid.texel,
+                    rotation: l.rotation,
+                    color: [r, g, b].map(|c| c * strength),
+                    layer,
+                    shadows: u32::from(l.shadows),
+                    _pad: [0; 3],
+                }
+            })
+            .collect();
+        let light_count = lights.len() as u32;
+        if lights.is_empty() {
+            lights.push(bytemuck::Zeroable::zeroed());
+        }
+        let [ar, ag, ab, _] = level.ambient_light.to_f32();
+        let base = GridUniform {
+            size: grid.size.into(),
+            texel: grid.texel,
+            light_count,
+            ambient: [ar, ag, ab],
+            light_radius: settings.light_size / grid.texel,
+            extinction: grid.texel / settings.bounce_reach.max(1.0),
+            bounce: settings.bounce,
+            pass_arg: 0,
+            cascade_count: grid.cascades,
+        };
+        let uniform = |pass_arg: u32| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("light grid"),
+                contents: bytemuck::bytes_of(&GridUniform { pass_arg, ..base }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let size = grid.size;
+        let texels = u64::from(size.x * size.y);
+        let storage = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: texels * 4,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let texture = |label, size: UVec2, mips: u32, sampled_after: bool| {
+            let mut usage = wgpu::TextureUsages::STORAGE_BINDING;
+            if sampled_after {
+                usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+            }
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size.x,
+                    height: size.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: LIGHT_FORMAT,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let mip_view = |t: &wgpu::Texture, level: u32| {
+            t.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("lighting"),
+            timestamp_writes: None,
+        });
+        let groups = |s: UVec2| (s.x.div_ceil(8), s.y.div_ceil(8), 1);
+        let (gx, gy, gz) = groups(size);
+
+        // Occluder distance field.
+        let seeds = [storage("seeds a"), storage("seeds b")];
+        let sdf = storage("sdf");
+        let sdf_group = |u: &wgpu::Buffer, from: usize| {
+            self.sdf.bind(
+                device,
+                &[
+                    u.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(mask),
+                    seeds[from].as_entire_binding(),
+                    seeds[1 - from].as_entire_binding(),
+                    sdf.as_entire_binding(),
+                ],
+            )
+        };
+        let u = uniform(0);
+        pass.set_pipeline(&self.sdf.pipelines[0]);
+        pass.set_bind_group(0, &sdf_group(&u, 1), &[]);
+        pass.dispatch_workgroups(gx, gy, gz);
+        // Jumps halve from half the grid down to 1, plus a final 1 to fix stragglers.
+        let mut jumps = Vec::new();
+        let mut jump = size.max_element().next_power_of_two() / 2;
+        while jump >= 1 {
+            jumps.push(jump);
+            jump /= 2;
+        }
+        jumps.push(1);
+        let mut current = 0; // seeds[current] holds the latest result
+        pass.set_pipeline(&self.sdf.pipelines[1]);
+        for &jump in &jumps {
+            pass.set_bind_group(0, &sdf_group(&uniform(jump), current), &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+            current = 1 - current;
+        }
+        pass.set_pipeline(&self.sdf.pipelines[2]);
+        pass.set_bind_group(0, &sdf_group(&u, current), &[]);
+        pass.dispatch_workgroups(gx, gy, gz);
+
+        // Direct light.
+        let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lights"),
+            contents: bytemuck::cast_slice(&lights),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let direct = texture("direct light", size, 1, true);
+        let surface = texture("surface light", size, 1, true);
+        pass.set_pipeline(&self.direct.pipelines[0]);
+        pass.set_bind_group(
+            0,
+            &self.direct.bind(
+                device,
+                &[
+                    u.as_entire_binding(),
+                    sdf.as_entire_binding(),
+                    light_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&cookies),
+                    wgpu::BindingResource::Sampler(&self.sampler),
+                    wgpu::BindingResource::TextureView(&view(&direct)),
+                    wgpu::BindingResource::TextureView(&view(&surface)),
+                ],
+            ),
+            &[],
+        );
+        pass.dispatch_workgroups(gx, gy, gz);
+
+        // What the lit floor reflects, with mips for tracing far away.
+        let mips = (size.min_element().ilog2() + 1).min(8);
+        let emission = texture("bounce emission", size, mips, true);
+        let surface_view = view(&surface);
+        pass.set_pipeline(&self.emit.pipelines[0]);
+        pass.set_bind_group(
+            0,
+            &self.emit.bind(
+                device,
+                &[
+                    u.as_entire_binding(),
+                    sdf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(albedo),
+                    wgpu::BindingResource::TextureView(&surface_view),
+                    wgpu::BindingResource::TextureView(&mip_view(&emission, 0)),
+                ],
+            ),
+            &[],
+        );
+        pass.dispatch_workgroups(gx, gy, gz);
+        pass.set_pipeline(&self.mip.pipelines[0]);
+        for level in 1..mips {
+            pass.set_bind_group(
+                0,
+                &self.mip.bind(
+                    device,
+                    &[
+                        wgpu::BindingResource::TextureView(&mip_view(&emission, level - 1)),
+                        wgpu::BindingResource::TextureView(&mip_view(&emission, level)),
+                    ],
+                ),
+                &[],
+            );
+            let (x, y, z) = groups(size >> level);
+            pass.dispatch_workgroups(x, y, z);
+        }
+
+        // Cascades, top down, each merging the one above.
+        let cascades = [
+            texture("cascade a", size, 1, true),
+            texture("cascade b", size, 1, true),
+        ];
+        let cascade_views = cascades.each_ref().map(view);
+        let emission_view = view(&emission);
+        pass.set_pipeline(&self.cascade.pipelines[0]);
+        for i in (0..grid.cascades).rev() {
+            let out = i as usize % 2;
+            pass.set_bind_group(
+                0,
+                &self.cascade.bind(
+                    device,
+                    &[
+                        uniform(i).as_entire_binding(),
+                        sdf.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&emission_view),
+                        wgpu::BindingResource::Sampler(&self.sampler),
+                        wgpu::BindingResource::TextureView(albedo),
+                        wgpu::BindingResource::TextureView(&surface_view),
+                        wgpu::BindingResource::TextureView(&cascade_views[1 - out]),
+                        wgpu::BindingResource::TextureView(&cascade_views[out]),
+                    ],
+                ),
+                &[],
+            );
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+
+        // Cascade 0 -> bounced light per probe -> total light.
+        let indirect = texture("bounced light", size / 2, 1, true);
+        pass.set_pipeline(&self.resolve.pipelines[0]);
+        pass.set_bind_group(
+            0,
+            &self.resolve.bind(
+                device,
+                &[
+                    u.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&cascade_views[0]),
+                    wgpu::BindingResource::TextureView(&view(&indirect)),
+                ],
+            ),
+            &[],
+        );
+        let (x, y, z) = groups(size / 2);
+        pass.dispatch_workgroups(x, y, z);
+
+        let light = texture("light", size, 1, true);
+        let light_view = view(&light);
+        pass.set_pipeline(&self.combine.pipelines[0]);
+        pass.set_bind_group(
+            0,
+            &self.combine.bind(
+                device,
+                &[
+                    u.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&view(&direct)),
+                    wgpu::BindingResource::TextureView(&view(&indirect)),
+                    wgpu::BindingResource::Sampler(&self.sampler),
+                    wgpu::BindingResource::TextureView(&light_view),
+                ],
+            ),
+            &[],
+        );
+        pass.dispatch_workgroups(gx, gy, gz);
+        light_view
+    }
+}
+
+/// Stand-in for a light texture that couldn't be loaded.
+fn radial_falloff() -> RgbaImage {
+    let half = COOKIE_SIZE as f32 / 2.0;
+    RgbaImage::from_fn(COOKIE_SIZE, COOKIE_SIZE, |x, y| {
+        let d = Vec2::new(x as f32 + 0.5 - half, y as f32 + 0.5 - half).length() / half;
+        let v = ((1.0 - d).max(0.0).powi(2) * 255.0) as u8;
+        image::Rgba([v, v, v, 255])
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_covers_map_in_whole_top_cascade_blocks() {
+        let settings = Lighting::default();
+        let g = LightGrid::new(Vec2::new(10240.0, 5120.0), &settings);
+        assert_eq!(g.texel, 8.0);
+        // Reach 384 * 6 / 8 = 288 texels; cascade 5 starts at 682.
+        assert_eq!(g.cascades, 5);
+        assert_eq!(g.size, UVec2::new(1280, 640));
+
+        let big = LightGrid::new(Vec2::new(30000.0, 1000.0), &settings);
+        assert!(big.size.x <= MAX_GRID_DIM as u32 + (1 << big.cascades));
+        assert_eq!(big.size % (1 << big.cascades), UVec2::ZERO);
+        assert!(big.world_size().cmpge(Vec2::new(30000.0, 1000.0)).all());
+    }
+}

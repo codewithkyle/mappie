@@ -92,6 +92,7 @@ pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<S
             enabled: map.world.object_shadow,
             ..Default::default()
         },
+        lighting: Lighting::default(),
         levels,
         imported_from: Some(ImportSource {
             file_name: file_name.into(),

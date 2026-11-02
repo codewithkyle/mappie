@@ -62,6 +62,8 @@ enum Command {
         packs: PathBuf,
         #[arg(long)]
         no_grid: bool,
+        #[command(flatten)]
+        lighting: LightingArgs,
     },
     /// Convert a .dungeondraft_map to a .mappie file.
     Import {
@@ -123,7 +125,17 @@ fn main() -> Result<()> {
             dd,
             packs,
             no_grid,
-        } => render(&map, &out, width, cells.as_deref(), &dd, &packs, !no_grid)?,
+            lighting,
+        } => render(
+            &map,
+            &out,
+            width,
+            cells.as_deref(),
+            &dd,
+            &packs,
+            !no_grid,
+            &lighting,
+        )?,
         Command::Import { map, out } => {
             let dd = DdMap::open(&map).with_context(|| format!("parsing {}", map.display()))?;
             let name = map
@@ -269,6 +281,37 @@ fn load_doc(path: &PathBuf) -> Result<mappie_doc::Document> {
     }
 }
 
+/// Overrides for the document's lighting settings.
+#[derive(clap::Args)]
+struct LightingArgs {
+    /// Render without lighting.
+    #[arg(long)]
+    no_light: bool,
+    /// Light core radius in world units (bigger = softer shadows).
+    #[arg(long)]
+    light_size: Option<f32>,
+    /// Strength of bounced light (0 = none).
+    #[arg(long)]
+    bounce: Option<f32>,
+    /// How far bounced light carries, in world units.
+    #[arg(long)]
+    bounce_reach: Option<f32>,
+    /// Multiplier on every light's intensity.
+    #[arg(long)]
+    brightness: Option<f32>,
+}
+
+impl LightingArgs {
+    fn apply(&self, l: &mut mappie_doc::Lighting) {
+        l.enabled &= !self.no_light;
+        l.light_size = self.light_size.unwrap_or(l.light_size);
+        l.bounce = self.bounce.unwrap_or(l.bounce);
+        l.bounce_reach = self.bounce_reach.unwrap_or(l.bounce_reach);
+        l.brightness = self.brightness.unwrap_or(l.brightness);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render(
     map: &PathBuf,
     out: &PathBuf,
@@ -277,9 +320,11 @@ fn render(
     dd: &PathBuf,
     packs: &PathBuf,
     grid: bool,
+    lighting: &LightingArgs,
 ) -> Result<()> {
     use glam::Vec2;
-    let doc = load_doc(map)?;
+    let mut doc = load_doc(map)?;
+    lighting.apply(&mut doc.lighting);
     let mut assets = mappie_assets::AssetLibrary::new();
     assets.add_pack(dd)?;
     for (path, e) in assets.add_pack_dir(packs)? {

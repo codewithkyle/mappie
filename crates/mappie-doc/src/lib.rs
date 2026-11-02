@@ -52,6 +52,8 @@ pub struct Document {
     /// Drop shadow under objects that have `shadow` set.
     #[serde(default)]
     pub object_shadows: DropShadow,
+    #[serde(default)]
+    pub lighting: Lighting,
     pub levels: Vec<Level>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<ImportSource>,
@@ -77,6 +79,35 @@ impl Default for DropShadow {
             color: Color::rgba(0, 0, 0, 140),
             offset: Vec2::new(12.0, 18.0),
             blur: 48.0,
+        }
+    }
+}
+
+/// How lights are rendered: soft shadows plus light bouncing off lit
+/// surfaces. Each level's ambient light and lights are kept on the level.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lighting {
+    pub enabled: bool,
+    /// Radius of each light's glowing core in world units. Bigger lights
+    /// cast softer shadows.
+    pub light_size: f32,
+    /// How much light lit surfaces reflect onto their surroundings.
+    pub bounce: f32,
+    /// How far reflected light carries, in world units.
+    pub bounce_reach: f32,
+    /// Multiplies every light's intensity.
+    pub brightness: f32,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            light_size: 32.0,
+            bounce: 2.0,
+            bounce_reach: 384.0,
+            brightness: 1.0,
         }
     }
 }

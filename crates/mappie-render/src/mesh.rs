@@ -154,6 +154,33 @@ pub fn build_level(
     mesh
 }
 
+/// Everything that blocks light: walls (open where their open portals
+/// are), closed freestanding portals, and paths and objects with
+/// `block_light`. Only the textures' alpha matters.
+pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) -> SceneMesh {
+    let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
+    let mut mesh = SceneMesh::default();
+    let (closed, open): (Vec<Portal>, Vec<Portal>) =
+        level.portals.iter().cloned().partition(|p| p.closed);
+    for w in &level.walls {
+        wall(&mut mesh, w, &open, size(&w.texture));
+    }
+    for p in closed.iter().filter(|p| p.wall.is_none()) {
+        let half = size(&p.texture) * 0.5;
+        let kind = TextureKind::Color;
+        mesh.quad(kind, &p.texture, &p.transform, half, false, Color::WHITE);
+    }
+    for p in level.paths.iter().filter(|p| p.block_light) {
+        path(&mut mesh, p, size(&p.texture));
+    }
+    for o in level.objects.iter().filter(|o| o.block_light) {
+        let half = size(&o.texture) * 0.5;
+        let kind = TextureKind::Color;
+        mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
+    }
+    mesh
+}
+
 fn premultiplied(c: Color) -> [f32; 4] {
     let [r, g, b, a] = c.to_f32();
     // Tints are authored in sRGB; shaders work in linear.
@@ -663,6 +690,57 @@ mod tests {
         assert_eq!(mesh.vertices[0].uv, [0.5, 0.0]);
         // Cell 5 is (2, 1).
         assert_eq!(mesh.vertices[8].pos, [512.0, 256.0]);
+    }
+
+    #[test]
+    fn occluders_are_walls_and_light_blockers() {
+        let mut blocker = object("pillar", 0, 0.0);
+        blocker.block_light = true;
+        let level = Level {
+            objects: vec![object("crate", 0, 0.0), blocker],
+            walls: vec![Wall {
+                id: 1,
+                points: vec![Vec2::ZERO, Vec2::new(200.0, 0.0)],
+                closed: false,
+                texture: "wall".into(),
+                color: Color::WHITE,
+                kind: 0,
+                joint: 0,
+                normalize_uv: false,
+                shadow: false,
+            }],
+            ..Default::default()
+        };
+        let portal = |texture: &str, closed, wall: bool| Portal {
+            id: 9,
+            transform: Transform::default(),
+            direction: None,
+            texture: texture.into(),
+            radius: 20.0,
+            closed,
+            wall: wall.then_some(WallAttachment {
+                wall: 1,
+                segment: 0,
+                t: 0.5,
+            }),
+        };
+        let mut level = Level {
+            portals: vec![portal("door", true, true), portal("gate", true, false)],
+            ..level
+        };
+        let batches = |level: &Level| -> Vec<(String, usize)> {
+            build_occluders(level, |_| Some(UVec2::new(64, 20)))
+                .batches
+                .iter()
+                .map(|b| (b.texture.clone(), b.indices.len()))
+                .collect()
+        };
+        // A closed door leaves its wall whole; a closed freestanding portal blocks too.
+        let expected = [("wall", 6), ("gate", 6), ("pillar", 6)];
+        assert_eq!(batches(&level), expected.map(|(t, n)| (t.to_owned(), n)));
+        // An open door lets light through.
+        level.portals[0].closed = false;
+        assert_eq!(batches(&level)[0], ("wall".to_owned(), 12));
     }
 
     #[test]

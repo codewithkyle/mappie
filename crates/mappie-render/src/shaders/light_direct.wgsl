@@ -1,0 +1,116 @@
+// Light arriving straight from each light, with soft shadows: every light
+// is a disk, and a texel sees the fraction of it not hidden by occluders.
+
+struct Light {
+    pos: vec2<f32>,
+    radius: f32,
+    rotation: f32,
+    /// sRGB-encoded, intensity included.
+    color: vec3<f32>,
+    /// Layer of `cookies` holding the light's falloff.
+    layer: u32,
+    shadows: u32,
+}
+
+@group(0) @binding(2) var<storage, read> lights: array<Light>;
+@group(0) @binding(3) var cookies: texture_2d_array<f32>;
+@group(0) @binding(4) var cookie_sampler: sampler;
+/// Linear light that reaches the texel from lights, as shown.
+@group(0) @binding(5) var direct_out: texture_storage_2d<rgba16float, write>;
+/// Light that reaches the texel's own surface, for bouncing. Differs from
+/// `direct_out` only inside occluders; see `main`.
+@group(0) @binding(6) var surface_out: texture_storage_2d<rgba16float, write>;
+
+/// How deep into an occluder a texel can be and still count as lit from
+/// above: walls and pillars are lit on top, so rays start where they leave
+/// the occluder they're in.
+const MAX_SKIP: f32 = 64.0;
+const MAX_STEPS: i32 = 256;
+
+/// The light's texture, which spans its whole range.
+fn falloff(l: Light, p: vec2<f32>) -> f32 {
+    let rel = p - l.pos;
+    if dot(rel, rel) >= l.radius * l.radius {
+        return 0.0;
+    }
+    let c = cos(l.rotation);
+    let s = sin(l.rotation);
+    let local = vec2(c * rel.x + s * rel.y, -s * rel.x + c * rel.y);
+    let uv = local / (2.0 * l.radius) + 0.5;
+    return textureSampleLevel(cookies, cookie_sampler, uv, l.layer, 0.0).r;
+}
+
+/// Fraction of a light's disk at `light` visible from `p`. Occluders `p` or
+/// the light sit in are ignored for up to `max_skip` texels.
+fn visibility(p: vec2<f32>, light: vec2<f32>, max_skip: f32) -> f32 {
+    let to_light = light - p;
+    let dist = length(to_light);
+    if dist < 1.0 {
+        return 1.0;
+    }
+    let dir = to_light / dist;
+    var t = 0.0;
+    while blocked(p + dir * t) {
+        t += 1.0;
+        if t > max_skip {
+            return 0.0;
+        }
+    }
+    // A light inside an occluder (a torch on a wall) shines out of it.
+    var end = dist;
+    while end > t && dist - end < MAX_SKIP && blocked(p + dir * end) {
+        end -= 1.0;
+    }
+
+    // Soft shadows from the distance field: at distance t the cone from p
+    // to the light's disk is `w` wide, and an occluder `d` from the ray
+    // covers more of it the closer it gets.
+    let r = max(grid.light_radius, 0.5);
+    var vis = 1.0;
+    for (var i = 0; i < MAX_STEPS && t < end; i++) {
+        let d = sdf_at(p + dir * t) - 0.5;
+        if d <= 0.0 {
+            return 0.0;
+        }
+        let w = max(r * t / dist, 0.5);
+        vis = min(vis, smoothstep(0.0, 1.0, d / w));
+        if vis < 0.005 {
+            return 0.0;
+        }
+        t += clamp(d, 0.75, 32.0);
+    }
+    return vis;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= grid.size) {
+        return;
+    }
+    let p = vec2<f32>(id.xy) + 0.5;
+    let inside = blocked(p);
+    var shown = vec3(0.0);
+    var surface = vec3(0.0);
+    for (var i = 0u; i < grid.light_count; i++) {
+        let l = lights[i];
+        let f = falloff(l, p);
+        if f <= 0.0 {
+            continue;
+        }
+        var vis = 1.0;
+        var vis_surface = 1.0;
+        if l.shadows != 0u {
+            vis = visibility(p, l.pos, MAX_SKIP);
+            // Only an occluder's face toward the light reflects it; deeper
+            // texels would leak light to the far side.
+            vis_surface = select(vis, visibility(p, l.pos, 1.5), inside);
+        }
+        shown += l.color * (f * vis);
+        surface += l.color * (f * vis_surface);
+    }
+    let ambient = light_to_linear(grid.ambient);
+    shown = light_to_linear(grid.ambient + shown) - ambient;
+    surface = light_to_linear(grid.ambient + surface) - ambient;
+    textureStore(direct_out, id.xy, vec4(shown, 1.0));
+    textureStore(surface_out, id.xy, vec4(surface, 1.0));
+}
