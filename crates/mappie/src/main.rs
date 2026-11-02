@@ -1,8 +1,10 @@
 mod app;
 mod inspector;
+mod objects;
 mod pick;
 mod room;
 mod select;
+mod thumbs;
 #[cfg(test)]
 mod ui_tests;
 mod viewport;

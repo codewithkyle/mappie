@@ -29,6 +29,7 @@ pub struct Asset {
 pub fn room_assets(lib: &AssetLibrary) -> (Vec<Asset>, Vec<Asset>) {
     let (mut tilesets, mut walls) = (Vec::new(), Vec::new());
     for (path, pack) in lib.textures() {
+        let pack = &lib.packs()[pack];
         let file = path.rsplit('/').next().unwrap_or(path);
         let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
         let asset = || Asset {

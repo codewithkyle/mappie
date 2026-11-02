@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use glam::Vec2;
 use mappie_doc::edit::{Element, ElementRef, Kind};
 use mappie_render::Renderer;
@@ -598,4 +599,128 @@ fn room_tool_joins_and_cuts_rooms() {
     assert_eq!(back.tiles, start.tiles);
     assert_eq!(back.walls, start.walls);
     assert_eq!(back.portals, start.portals);
+}
+
+#[test]
+fn object_tool_finds_places_and_picks_up() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let objects = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level]
+            .objects
+            .clone()
+    };
+    let start = objects(&h);
+    let (original, on_original) = clickable_object(&h);
+    let view = h.state().viewport.last_view.unwrap();
+
+    // O picks the object tool; a search narrows the browser to one asset.
+    key(&mut h, Modifiers::NONE, Key::O);
+    assert_eq!(h.state().tool, crate::app::Tool::Object);
+    // The catalog of every pack's objects is gathered in the background.
+    for _ in 0..500 {
+        if h.state().catalog.is_some() {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.state_mut()
+        .objects
+        .set_query("barrel wood light water clear a1");
+    h.run_steps(2);
+    let app = h.state_mut();
+    let catalog = app.catalog.as_ref().unwrap();
+    assert!(catalog.assets.len() > 100_000, "{}", catalog.assets.len());
+    let matches = app.objects.matches(catalog).to_vec();
+    let [barrel] = matches.as_slice() else {
+        panic!("{matches:?}")
+    };
+    let (barrel, name) = {
+        let a = &catalog.assets[*barrel as usize];
+        (a.path.clone(), a.name.clone())
+    };
+    h.get_by_label(&name).click();
+    h.run_steps(2);
+    assert_eq!(h.state().objects.chosen.as_ref(), Some(&barrel));
+
+    // Thumbnails and the preview load in the background.
+    let spot = Pos2::new(900.0, 450.0);
+    h.hover_at(spot);
+    for _ in 0..200 {
+        h.step();
+        let app = h.state_mut();
+        if app.thumbs.preview(&barrel).is_some() && app.thumbs.thumbnail(&barrel).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.step();
+    assert!(h.state_mut().thumbs.preview(&barrel).is_some());
+    shot(&mut h, "14-object-browser");
+
+    // Clicking places it where the cursor is, on DD's usual layer, and
+    // selects it.
+    click(&mut h, spot, Modifiers::NONE);
+    let placed = objects(&h);
+    assert_eq!(placed.len(), start.len() + 1);
+    let o = placed.last().unwrap();
+    assert_eq!(o.texture, barrel);
+    assert!(o.transform.position.distance(view.to_world(spot)) < 0.01);
+    assert_eq!((o.layer, o.shadow, o.mirror), (100, true, false));
+    assert_eq!(o.transform.scale, Vec2::ONE);
+    assert_eq!(
+        selection(&h),
+        [ElementRef {
+            kind: Kind::Object,
+            id: o.id
+        }]
+    );
+
+    // R turns and F flips the next one.
+    key(&mut h, Modifiers::NONE, Key::R);
+    key(&mut h, Modifiers::NONE, Key::F);
+    let spot2 = spot + egui::vec2(120.0, 0.0);
+    click(&mut h, spot2, Modifiers::NONE);
+    let o = objects(&h).last().unwrap().clone();
+    assert!((o.transform.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+    assert!(o.mirror);
+
+    // Alt+click picks up an object already on the map, as it is.
+    click(&mut h, on_original, Modifiers::ALT);
+    let o = start.iter().find(|o| o.id == original.id).unwrap();
+    let tool = &h.state().objects;
+    assert_eq!(tool.chosen.as_ref(), Some(&o.texture));
+    assert_eq!(
+        (tool.scale, tool.layer, tool.mirror),
+        (o.transform.scale.x, o.layer, o.mirror)
+    );
+    assert_eq!(objects(&h).len(), start.len() + 2);
+    // The browser shows it, even though the search hid it.
+    h.run_steps(2);
+    assert!(h.query_by_label(&name).is_none());
+    let picked = h
+        .state()
+        .catalog
+        .as_ref()
+        .unwrap()
+        .assets
+        .iter()
+        .find(|a| a.path == o.texture)
+        .unwrap()
+        .name
+        .clone();
+    assert!(h.query_by_label(&picked).is_some());
+    h.hover_at(spot2 + egui::vec2(0.0, 150.0));
+    h.run_steps(3);
+    shot(&mut h, "15-object-placed");
+
+    // Esc goes back to selecting; undo takes both away.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().tool, crate::app::Tool::Select);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(objects(&h), start);
 }

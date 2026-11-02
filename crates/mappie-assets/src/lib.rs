@@ -1,7 +1,7 @@
 //! The set of asset packs available to the editor: Dungeondraft's built-in
 //! assets plus any `.dungeondraft_pack` files, indexed by `res://` path.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use dd_format::{Pck, texture};
@@ -131,11 +131,12 @@ impl AssetLibrary {
         self.textures.contains_key(path)
     }
 
-    /// Every texture path with the pack providing it, in no particular order.
-    pub fn textures(&self) -> impl Iterator<Item = (&str, &Pack)> {
+    /// Every texture path with the index (in [`Self::packs`]) of the pack
+    /// providing it, in no particular order.
+    pub fn textures(&self) -> impl Iterator<Item = (&str, usize)> {
         self.textures
             .iter()
-            .map(|(path, &idx)| (path.as_str(), &self.packs[idx]))
+            .map(|(path, &idx)| (path.as_str(), idx))
     }
 
     /// The custom-color rule for the pack providing `path`.
@@ -155,6 +156,158 @@ impl AssetLibrary {
             .ok_or_else(|| Error::NotFound(path.to_owned()))?;
         Ok(texture::load(&self.packs[idx].pck, path)?)
     }
+
+    /// A small picture of a texture for browsing, at most `max` pixels on a
+    /// side: the pack's own thumbnail if it ships one, else the texture
+    /// scaled down. Safe to call from many threads at once.
+    pub fn thumbnail(&self, path: &str, max: u32) -> Result<RgbaImage, Error> {
+        let &idx = self
+            .textures
+            .get(path)
+            .ok_or_else(|| Error::NotFound(path.to_owned()))?;
+        let pck = &self.packs[idx].pck;
+        let own = pack_root(path)
+            .map(|root| format!("{root}thumbnails/{}.png", md5_hex(path)))
+            .and_then(|thumb| pck.read(&thumb).ok())
+            .and_then(|bytes| texture::decode(&bytes).ok());
+        let img = match own {
+            Some(img) => img,
+            None => texture::load(pck, path)?,
+        };
+        Ok(shrink(img, max))
+    }
+
+    /// The tags packs give their assets, merged across packs by tag name,
+    /// with their assets in pack order. Tags list assets of every kind.
+    pub fn tags(&self) -> Vec<(String, Vec<String>)> {
+        let mut tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (idx, pack) in self.packs.iter().enumerate() {
+            let Some(entry) = pack
+                .pck
+                .entries()
+                .iter()
+                .find(|e| e.path.ends_with("/data/default.dungeondraft_tags"))
+            else {
+                continue;
+            };
+            let root = entry.path.strip_suffix("data/default.dungeondraft_tags");
+            let Some(file) = pack
+                .pck
+                .read_entry(entry)
+                .ok()
+                .and_then(|bytes| parse_tags(&bytes))
+            else {
+                continue;
+            };
+            for (tag, paths) in file.tags {
+                let list = tags.entry(tag).or_default();
+                for p in paths {
+                    // Packs list their own assets relative to the pack.
+                    let p = match (p.starts_with("res://"), root) {
+                        (false, Some(root)) => format!("{root}{p}"),
+                        _ => p,
+                    };
+                    if self.textures.get(&p) == Some(&idx) {
+                        list.push(p);
+                    }
+                }
+            }
+        }
+        tags.retain(|_, paths| !paths.is_empty());
+        tags.into_iter().collect()
+    }
+}
+
+/// `res://packs/<id>/` for a pack asset.
+fn pack_root(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("res://packs/")?;
+    let id = rest.split_once('/')?.0;
+    Some(&path[.."res://packs/".len() + id.len() + 1])
+}
+
+/// Packs name each asset's thumbnail after the MD5 of its `res://` path.
+fn md5_hex(s: &str) -> String {
+    use md5::Digest;
+    md5::Md5::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Scales `img` down to fit in `max` pixels, averaging premultiplied colours so
+/// transparent pixels don't darken the edges.
+pub fn shrink(mut img: RgbaImage, max: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    if w <= max && h <= max {
+        return img;
+    }
+    let scale = max as f32 / w.max(h) as f32;
+    let (tw, th) = (
+        ((w as f32 * scale).round() as u32).max(1),
+        ((h as f32 * scale).round() as u32).max(1),
+    );
+    for px in img.pixels_mut() {
+        let a = px[3] as u32;
+        for c in &mut px.0[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let mut small = image::imageops::thumbnail(&img, tw, th);
+    for px in small.pixels_mut() {
+        let a = px[3] as u32;
+        for c in &mut px.0[..3] {
+            if let Some(v) = (*c as u32 * 255 + a / 2).checked_div(a) {
+                *c = v.min(255) as u8;
+            }
+        }
+    }
+    small
+}
+
+#[derive(Deserialize)]
+struct TagFile {
+    #[serde(default)]
+    tags: BTreeMap<String, Vec<String>>,
+}
+
+/// Tag files are hand-edited JSON; some have trailing commas.
+fn parse_tags(bytes: &[u8]) -> Option<TagFile> {
+    serde_json::from_slice(bytes)
+        .ok()
+        .or_else(|| serde_json::from_slice(&strip_trailing_commas(bytes)).ok())
+}
+
+/// Drops commas that directly precede `]` or `}` (outside strings).
+fn strip_trailing_commas(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let (mut in_string, mut escaped) = (false, false);
+    let mut comma = None;
+    for &b in bytes {
+        if in_string {
+            in_string = b != b'"' || escaped;
+            escaped = b == b'\\' && !escaped;
+            out.push(b);
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                comma = None;
+            }
+            b']' | b'}' => {
+                if let Some(at) = comma.take() {
+                    out[at] = b' ';
+                }
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => comma = None,
+        }
+        if b == b',' {
+            comma = Some(out.len());
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// Asset packs keep their metadata at `res://packs/<id>/pack.json`.
@@ -176,6 +329,37 @@ mod tests {
     fn samples() -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
         dir.is_dir().then_some(dir)
+    }
+
+    #[test]
+    fn tag_files_may_have_trailing_commas() {
+        let file = br#"{"tags": {"A, B": ["x,", "y",
+            ], "C": [],}, }"#;
+        let tags = parse_tags(file).unwrap().tags;
+        assert_eq!(tags["A, B"], ["x,", "y"]);
+        assert!(tags["C"].is_empty());
+    }
+
+    #[test]
+    fn thumbnails_name_and_size() {
+        assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(
+            pack_root("res://packs/ab/textures/x.png"),
+            Some("res://packs/ab/")
+        );
+        assert_eq!(pack_root("res://textures/x.png"), None);
+        // A clear pixel next to an opaque one shouldn't darken it.
+        let img = RgbaImage::from_fn(4, 2, |x, _| {
+            if x % 2 == 0 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let small = shrink(img, 2);
+        assert_eq!(small.dimensions(), (2, 1));
+        let px = small.get_pixel(0, 0);
+        assert!(px[0] > 250 && (100..156).contains(&px[3]), "{px:?}");
     }
 
     #[test]
@@ -210,5 +394,14 @@ mod tests {
             lib.load_image("res://nope.png"),
             Err(Error::NotFound(_))
         ));
+        let coffin = "res://packs/FA35OB01/textures/objects/Burial_and_Graves/Coffins/Coffin_Black_A_Cloth_Colorable_1x2.png";
+        if lib.contains(coffin) {
+            // FA ships its own thumbnails, 64 pixels at most.
+            let thumb = lib.thumbnail(coffin, 128).unwrap();
+            assert_eq!(thumb.dimensions(), (26, 64));
+            let tags = lib.tags();
+            let colorable = tags.iter().find(|(t, _)| t == "Colorable").unwrap();
+            assert!(colorable.1.iter().any(|p| p == coffin));
+        }
     }
 }

@@ -1,0 +1,260 @@
+//! Pictures of assets for the browsers, decoded on worker threads so
+//! scrolling through thousands of them never stalls the UI.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use glam::Vec2;
+use mappie_assets::AssetLibrary;
+
+/// Thumbnails are at most this many pixels on a side.
+const THUMB: u32 = 128;
+/// Previews (what's about to be placed) are at most this big.
+const PREVIEW: u32 = 512;
+/// Thumbnails kept once they scroll out of view, at most.
+const KEEP: usize = 3000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    path: String,
+    max: u32,
+}
+
+struct Picture {
+    image: ColorImage,
+    /// The texture's own size, when the whole texture was decoded.
+    size: Option<Vec2>,
+}
+
+enum Slot {
+    Ready {
+        texture: TextureHandle,
+        size: Option<Vec2>,
+        /// Frame it was last shown.
+        used: u64,
+    },
+    Failed,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// Wanted now, most wanted last.
+    wanted: Vec<Key>,
+    /// Being decoded.
+    busy: HashSet<Key>,
+    stop: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+}
+
+type Loaded = (Key, Result<Picture, String>);
+
+pub struct Thumbnails {
+    assets: Arc<AssetLibrary>,
+    ctx: egui::Context,
+    shared: Arc<Shared>,
+    send: mpsc::Sender<Loaded>,
+    receive: mpsc::Receiver<Loaded>,
+    slots: HashMap<Key, Slot>,
+    /// Asked for this frame and not loaded yet, in the order asked.
+    wanted: Vec<Key>,
+    frame: u64,
+    started: bool,
+}
+
+impl Thumbnails {
+    pub fn new(assets: Arc<AssetLibrary>, ctx: egui::Context) -> Self {
+        let (send, receive) = mpsc::channel();
+        Self {
+            assets,
+            ctx,
+            shared: Arc::default(),
+            send,
+            receive,
+            slots: HashMap::new(),
+            wanted: Vec::new(),
+            frame: 0,
+            started: false,
+        }
+    }
+
+    /// A thumbnail of `path`, or `None` while it loads (or if it can't).
+    pub fn thumbnail(&mut self, path: &str) -> Option<&TextureHandle> {
+        self.get(path, THUMB).map(|(t, _)| t)
+    }
+
+    /// A bigger picture of `path` with the texture's own size, or `None`
+    /// while it loads.
+    pub fn preview(&mut self, path: &str) -> Option<(&TextureHandle, Vec2)> {
+        match self.get(path, PREVIEW) {
+            Some((t, Some(size))) => Some((t, size)),
+            _ => None,
+        }
+    }
+
+    /// Whether `path`'s thumbnail failed to load.
+    pub fn failed(&self, path: &str) -> bool {
+        let key = Key {
+            path: path.to_owned(),
+            max: THUMB,
+        };
+        matches!(self.slots.get(&key), Some(Slot::Failed))
+    }
+
+    fn get(&mut self, path: &str, max: u32) -> Option<(&TextureHandle, Option<Vec2>)> {
+        let key = Key {
+            path: path.to_owned(),
+            max,
+        };
+        let frame = self.frame;
+        match self.slots.get_mut(&key) {
+            Some(Slot::Ready {
+                texture,
+                size,
+                used,
+            }) => {
+                *used = frame;
+                Some((texture, *size))
+            }
+            Some(Slot::Failed) => None,
+            None => {
+                self.wanted.push(key);
+                None
+            }
+        }
+    }
+
+    /// Takes in what the workers finished. Call before drawing.
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
+        self.collect();
+    }
+
+    /// Hands what was asked for this frame to the workers, dropping
+    /// requests for things no longer in view. Call after drawing.
+    pub fn end_frame(&mut self) {
+        self.collect();
+        let mut wanted = std::mem::take(&mut self.wanted);
+        if !wanted.is_empty() && !self.started {
+            self.start();
+        }
+        let mut queue = self.shared.queue.lock().unwrap();
+        wanted.retain(|k| !queue.busy.contains(k) && !self.slots.contains_key(k));
+        // Previews first, then thumbnails top to bottom.
+        wanted.sort_by_key(|k| k.max == PREVIEW);
+        wanted.dedup();
+        wanted.reverse();
+        let changed = wanted != queue.wanted;
+        queue.wanted = wanted;
+        drop(queue);
+        if changed {
+            self.shared.wake.notify_all();
+        }
+        self.evict();
+    }
+
+    fn collect(&mut self) {
+        while let Ok((key, result)) = self.receive.try_recv() {
+            let slot = match result {
+                Ok(p) => Slot::Ready {
+                    texture: self
+                        .ctx
+                        .load_texture(&key.path, p.image, TextureOptions::LINEAR),
+                    size: p.size,
+                    used: self.frame,
+                },
+                Err(_) => Slot::Failed,
+            };
+            self.slots.insert(key, slot);
+        }
+    }
+
+    /// Forgets the longest-unseen thumbnails once there are too many.
+    fn evict(&mut self) {
+        let ready = |s: &Slot| matches!(s, Slot::Ready { .. });
+        let count = self.slots.values().filter(|s| ready(s)).count();
+        if count <= KEEP {
+            return;
+        }
+        let mut ages: Vec<u64> = self
+            .slots
+            .values()
+            .filter_map(|s| match s {
+                Slot::Ready { used, .. } => Some(*used),
+                Slot::Failed => None,
+            })
+            .collect();
+        ages.sort_unstable();
+        let cutoff = ages[count - KEEP * 4 / 5].min(self.frame);
+        self.slots
+            .retain(|_, s| !matches!(s, Slot::Ready { used, .. } if *used < cutoff));
+    }
+
+    fn start(&mut self) {
+        self.started = true;
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
+        for _ in 0..threads {
+            let (shared, assets, send, ctx) = (
+                self.shared.clone(),
+                self.assets.clone(),
+                self.send.clone(),
+                self.ctx.clone(),
+            );
+            std::thread::spawn(move || work(&shared, &assets, &send, &ctx));
+        }
+    }
+}
+
+impl Drop for Thumbnails {
+    fn drop(&mut self) {
+        self.shared.queue.lock().unwrap().stop = true;
+        self.shared.wake.notify_all();
+    }
+}
+
+fn work(shared: &Shared, assets: &AssetLibrary, send: &mpsc::Sender<Loaded>, ctx: &egui::Context) {
+    loop {
+        let key = {
+            let mut queue = shared.queue.lock().unwrap();
+            loop {
+                if queue.stop {
+                    return;
+                }
+                if let Some(key) = queue.wanted.pop() {
+                    queue.busy.insert(key.clone());
+                    break key;
+                }
+                queue = shared.wake.wait(queue).unwrap();
+            }
+        };
+        let result = load(assets, &key);
+        if send.send((key.clone(), result)).is_err() {
+            return;
+        }
+        shared.queue.lock().unwrap().busy.remove(&key);
+        ctx.request_repaint();
+    }
+}
+
+fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
+    let (image, size) = if key.max == PREVIEW {
+        let full = assets.load_image(&key.path).map_err(|e| e.to_string())?;
+        let size = Vec2::new(full.width() as f32, full.height() as f32);
+        (mappie_assets::shrink(full, key.max), Some(size))
+    } else {
+        let thumb = assets
+            .thumbnail(&key.path, key.max)
+            .map_err(|e| e.to_string())?;
+        (thumb, None)
+    };
+    let image = ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    Ok(Picture { image, size })
+}
