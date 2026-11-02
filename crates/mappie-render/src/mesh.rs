@@ -217,23 +217,11 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
     mesh
 }
 
+/// Tints are authored in sRGB and the scene is blended in sRGB terms, so
+/// they're used as-is.
 fn premultiplied(c: Color) -> [f32; 4] {
     let [r, g, b, a] = c.to_f32();
-    // Tints are authored in sRGB; shaders work in linear.
-    [
-        srgb_to_linear(r) * a,
-        srgb_to_linear(g) * a,
-        srgb_to_linear(b) * a,
-        a,
-    ]
-}
-
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    [r * a, g * a, b * a, a]
 }
 
 fn rotate(v: Vec2, angle: f32) -> Vec2 {

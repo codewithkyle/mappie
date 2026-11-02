@@ -43,7 +43,7 @@ fn trace(origin: vec2<f32>, dir: vec2<f32>, start: f32, end: f32) -> vec4<f32> {
         let d = sdf_at(p) - 0.5;
         if d <= 0.0 {
             let q = vec2<u32>(p);
-            let e = textureLoad(albedo, q, 0).rgb * textureLoad(surface, q, 0).rgb * grid.bounce;
+            let e = albedo_to_linear(textureLoad(albedo, q, 0).rgb) * textureLoad(surface, q, 0).rgb * grid.bounce;
             return vec4(light + through * e, 0.0);
         }
         // Never step past the nearest occluder, so thin walls aren't skipped.

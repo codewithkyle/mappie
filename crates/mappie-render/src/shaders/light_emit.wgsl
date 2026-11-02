@@ -15,6 +15,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(emission_out, id.xy, vec4(0.0));
         return;
     }
-    let e = textureLoad(albedo, id.xy, 0).rgb * textureLoad(surface, id.xy, 0).rgb * grid.bounce;
+    let e = albedo_to_linear(textureLoad(albedo, id.xy, 0).rgb) * textureLoad(surface, id.xy, 0).rgb * grid.bounce;
     textureStore(emission_out, id.xy, vec4(e, 1.0));
 }

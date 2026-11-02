@@ -24,11 +24,11 @@ use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// Linear-space color behind and around the map.
+/// Color behind and around the map, sRGB-encoded like the rest of the scene.
 const BACKGROUND: wgpu::Color = wgpu::Color {
-    r: 0.012,
-    g: 0.012,
-    b: 0.014,
+    r: 0.112,
+    g: 0.112,
+    b: 0.123,
     a: 1.0,
 };
 
@@ -462,7 +462,7 @@ impl Renderer {
             terrain,
             map_size: grid.world_size(),
             cell_size: grid.cell_size,
-            grid_color: [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a],
+            grid_color: [r, g, b, a],
         });
         let (sprites, sprite_failures) = self.build_geometry(device, queue, doc, level, assets);
         failed.extend(sprite_failures);
@@ -911,14 +911,6 @@ fn sprite_textures(level: &Level) -> BTreeSet<&str> {
         );
     }
     out
-}
-
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -23,22 +23,15 @@ fn vs_main(v: VsIn) -> VsOut {
     return VsOut(clip, v.uv, v.color, v.recolor, v.rule);
 }
 
-fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
-    return select(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3(0.0031308));
-}
-
-fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
-}
-
 /// Replaces the red part of reddish pixels with the custom color, keeping
 /// their shading: a pixel is gray `lo` plus red `r - lo`, and the red part
-/// becomes `(r - lo) * custom`. Judged in sRGB, as the pack rules are.
+/// becomes `(r - lo) * custom`. Colors are sRGB-encoded, as the pack rules
+/// expect.
 fn recolor(s: vec4<f32>, custom: vec4<f32>, rule: vec4<f32>) -> vec4<f32> {
     if custom.a <= 0.0 || s.a <= 0.0 {
         return s;
     }
-    let c = srgb_encode(s.rgb / s.a);
+    let c = s.rgb / s.a;
     let hi = max(c.g, c.b);
     let lo = min(c.g, c.b);
     let redness = c.r - hi;
@@ -49,8 +42,7 @@ fn recolor(s: vec4<f32>, custom: vec4<f32>, rule: vec4<f32>) -> vec4<f32> {
         return s;
     }
     let tinted = vec3(lo) + (c.r - lo) * custom.rgb;
-    let rgb = srgb_decode(mix(c, tinted, custom.a));
-    return vec4(rgb * s.a, s.a);
+    return vec4(mix(c, tinted, custom.a) * s.a, s.a);
 }
 
 @fragment

@@ -33,6 +33,12 @@ fn light_to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
+/// The map's colors are sRGB-encoded (the scene is blended that way); this
+/// gives the linear reflectance that bounced light needs.
+fn albedo_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
+}
+
 fn in_grid(p: vec2<f32>) -> bool {
     return all(p >= vec2(0.0)) && all(p < vec2<f32>(grid.size));
 }

@@ -2,6 +2,8 @@
 //!
 //! Textures are stored premultiplied with a full CPU-generated mip chain, so
 //! zoomed-out maps don't shimmer and transparent edges don't get dark halos.
+//! They stay sRGB-encoded on the GPU (sampled as plain `Unorm` values): the
+//! scene is blended in encoded terms, as Dungeondraft does.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -264,7 +266,7 @@ fn upload(
             mip_level_count: tex.mip_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         },

@@ -31,6 +31,10 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     return VsOut(vec4(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0), uv);
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
+}
+
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let lo = c * 12.92;
     let hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
@@ -48,7 +52,8 @@ fn shoulder(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
-    var rgb = textureSample(src, samp, v.uv).rgb;
+    // The scene is blended in sRGB terms, like DD; light works in linear.
+    var rgb = srgb_to_linear(clamp(textureSample(src, samp, v.uv).rgb, vec3(0.0), vec3(1.0)));
     if params.lit == 1u {
         let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
         if all(world >= vec2(0.0)) && all(world < params.map_size) {
