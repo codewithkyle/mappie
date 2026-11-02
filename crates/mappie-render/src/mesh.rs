@@ -338,7 +338,7 @@ impl SceneMesh {
         // outside, and fill the outer corner with a triangle.
         let mut ends = vec![[Vec2::ZERO; 2]; n];
         let mut starts = vec![[Vec2::ZERO; 2]; n];
-        let mut corners: Vec<Option<[(Vec2, f32); 3]>> = vec![None; n];
+        let mut bevels: Vec<Option<(usize, usize)>> = vec![None; n];
         for i in 0..n {
             // Incoming/outgoing directions; at loop seams use the wrap-around neighbor.
             let prev = if i > 0 {
@@ -379,20 +379,32 @@ impl SceneMesh {
             // Turning toward the v = 1 side puts the outside on the v = 0 side.
             let (outer, inner) = if turn > 0.0 { (0, 1) } else { (1, 0) };
             let sign = if outer == 0 { -1.0 } else { 1.0 };
-            let (out_in, out_out) = (a.perp() * half * sign, b.perp() * half * sign);
-            ends[i][outer] = out_in;
-            starts[i][outer] = out_out;
-            let (v_outer, v_inner) = (outer as f32, inner as f32);
-            corners[i] = Some([
-                (pts[i] + ends[i][inner], v_inner),
-                (pts[i] + out_in, v_outer),
-                (pts[i] + out_out, v_outer),
-            ]);
+            ends[i][outer] = a.perp() * half * sign;
+            starts[i][outer] = b.perp() * half * sign;
+            bevels[i] = Some((outer, inner));
         }
+        // Where a bend is tighter than the strip is wide, the inside edge
+        // doubles back on itself; trim each such loop to the point where the
+        // edge crosses itself, so the inside of the bend doesn't pile up.
+        for side in 0..2 {
+            trim_edge_loops(&pts, &mut starts, &mut ends, side);
+        }
+        let corners: Vec<Option<[(Vec2, f32); 3]>> = (0..n)
+            .map(|i| {
+                let (outer, inner) = bevels[i]?;
+                Some([
+                    (pts[i] + ends[i][inner], inner as f32),
+                    (pts[i] + ends[i][outer], outer as f32),
+                    (pts[i] + starts[i][outer], outer as f32),
+                ])
+            })
+            .collect();
 
-        // Each segment gets its own four vertices. `u` is distance along the
-        // segment's direction, so mitered (trapezoid) ends cut the texture
-        // cleanly instead of shearing it across the quad's diagonal.
+        // Each segment gets its own vertices: both edges plus the centerline,
+        // so the two halves of the strip stay independent when one side is
+        // trimmed. `u` is distance along the segment's direction, so mitered
+        // (trapezoid) ends cut the texture cleanly instead of shearing it
+        // across the quad's diagonal.
         let mut length = 0.0;
         for i in 0..n - 1 {
             let (a, b) = (pts[i], pts[i + 1]);
@@ -423,13 +435,16 @@ impl SceneMesh {
                 let base = self.vertices.len() as u32;
                 for (p, v) in [
                     (p0 + start[0], 0.0),
+                    (p0, 0.5),
                     (p0 + start[1], 1.0),
                     (p1 + end[0], 0.0),
+                    (p1, 0.5),
                     (p1 + end[1], 1.0),
                 ] {
                     self.vertices.push(vertex(p, v));
                 }
-                self.indices.extend([0, 1, 3, 0, 3, 2].map(|k| base + k));
+                self.indices
+                    .extend([0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4].map(|k| base + k));
                 // A bevel's corner continues the texture of the segment leaving it.
                 if let (true, Some(corner)) = (at_start, corners[i]) {
                     let base = self.vertices.len() as u32;
@@ -441,6 +456,87 @@ impl SceneMesh {
         }
         self.end();
     }
+}
+
+/// How many segments ahead to look for an edge crossing back over itself.
+/// Covers the tightest smoothed bends (several subdivided path segments).
+const EDGE_LOOP_WINDOW: usize = 4 * PATH_SUBDIVISIONS;
+
+/// Collapses loops in one edge (`side`) of a strip. Segment `i`'s edge runs
+/// from `pts[i] + starts[i][side]` to `pts[i + 1] + ends[i + 1][side]`. When
+/// two edges cross, everything between them folded back on itself, so it
+/// all moves to the crossing point.
+fn trim_edge_loops(pts: &[Vec2], starts: &mut [[Vec2; 2]], ends: &mut [[Vec2; 2]], side: usize) {
+    let segments = pts.len() - 1;
+    let edge = |starts: &[[Vec2; 2]], ends: &[[Vec2; 2]], i: usize| {
+        (pts[i] + starts[i][side], pts[i + 1] + ends[i + 1][side])
+    };
+    let mut i = 0;
+    while i < segments {
+        let (a0, a1) = edge(starts, ends, i);
+        // The farthest crossing wins, so nested folds collapse in one go.
+        let crossing = (i + 2..segments.min(i + 2 + EDGE_LOOP_WINDOW))
+            .rev()
+            .find_map(|j| {
+                let (b0, b1) = edge(starts, ends, j);
+                segment_intersection(a0, a1, b0, b1).map(|x| (j, x))
+            });
+        let Some((j, x)) = crossing else {
+            i += 1;
+            continue;
+        };
+        ends[i + 1][side] = x - pts[i + 1];
+        for k in i + 1..j {
+            starts[k][side] = x - pts[k];
+            ends[k + 1][side] = x - pts[k + 1];
+        }
+        starts[j][side] = x - pts[j];
+        i = j;
+    }
+    // A bend so tight that nothing straight surrounds it flips its edge over
+    // without crossing it; collapse each backwards run to a point instead.
+    let backwards = |starts: &[[Vec2; 2]], ends: &[[Vec2; 2]], i: usize| {
+        let (e0, e1) = edge(starts, ends, i);
+        (e1 - e0).dot(pts[i + 1] - pts[i]) < 0.0
+    };
+    let mut i = 0;
+    while i < segments {
+        if !backwards(starts, ends, i) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j + 1 < segments && backwards(starts, ends, j + 1) {
+            j += 1;
+        }
+        let x = (edge(starts, ends, i).0 + edge(starts, ends, j).1) * 0.5;
+        for k in i..=j {
+            starts[k][side] = x - pts[k];
+            ends[k + 1][side] = x - pts[k + 1];
+        }
+        if i > 0 {
+            ends[i][side] = x - pts[i];
+        }
+        if j + 1 < segments {
+            starts[j + 1][side] = x - pts[j + 1];
+        }
+        i = j + 1;
+    }
+}
+
+/// Where segments `a0..a1` and `b0..b1` cross strictly inside both, if they
+/// do. Touching at an end (e.g. a closed strip's seam) doesn't count.
+fn segment_intersection(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> {
+    const EPS: f32 = 1e-4;
+    let (da, db) = (a1 - a0, b1 - b0);
+    let denom = da.perp_dot(db);
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let t = (b0 - a0).perp_dot(db) / denom;
+    let u = (b0 - a0).perp_dot(da) / denom;
+    let inside = |x: f32| (EPS..=1.0 - EPS).contains(&x);
+    (inside(t) && inside(u)).then(|| a0 + da * t)
 }
 
 /// Painted cells clipped to the room outlines, grouped by tileset. Simple
@@ -567,7 +663,7 @@ fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
 pub fn path_centerline(p: &PathElement) -> Vec<Vec2> {
     let world: Vec<Vec2> = p.points.iter().map(|&pt| apply(&p.transform, pt)).collect();
     if p.smoothness > 0.0 {
-        catmull_rom(&world, p.closed)
+        smooth_curve(&world, p.closed, p.smoothness)
     } else {
         world
     }
@@ -663,11 +759,18 @@ fn subtract_gaps(start: f32, end: f32, gaps: &[(f32, f32)]) -> Vec<(f32, f32)> {
     out
 }
 
-/// Uniform Catmull-Rom through every point.
-fn catmull_rom(points: &[Vec2], closed: bool) -> Vec<Vec2> {
+/// A smooth curve through every point: cubic Béziers whose handles follow
+/// the line between each point's neighbors, with each handle's length a share
+/// of its own segment's length. A short segment between long ones (e.g. a
+/// building outline's chamfered corner) gets short handles, so the corner
+/// rounds off inside the turn instead of overshooting into a loop, as in DD.
+/// `smoothness` (0..1) scales the handles; 0 is the bare polyline.
+fn smooth_curve(points: &[Vec2], closed: bool, smoothness: f32) -> Vec<Vec2> {
+    let mut points = points.to_vec();
+    points.dedup_by(|a, b| a.distance_squared(*b) < 1e-6);
     let n = points.len();
     if n < 3 {
-        return points.to_vec();
+        return points;
     }
     let at = |i: isize| -> Vec2 {
         if closed {
@@ -676,18 +779,24 @@ fn catmull_rom(points: &[Vec2], closed: bool) -> Vec<Vec2> {
             points[i.clamp(0, n as isize - 1) as usize]
         }
     };
+    // Matches uniform Catmull-Rom when points are evenly spaced.
+    let k = smoothness.clamp(0.0, 1.0) / 3.0;
+    let tangent = |i: isize| (at(i + 1) - at(i - 1)).normalize_or_zero();
     let segments = if closed { n } else { n - 1 };
     let mut out = Vec::with_capacity(segments * PATH_SUBDIVISIONS + 1);
     for s in 0..segments as isize {
-        let (p0, p1, p2, p3) = (at(s - 1), at(s), at(s + 1), at(s + 2));
-        for k in 0..PATH_SUBDIVISIONS {
-            let t = k as f32 / PATH_SUBDIVISIONS as f32;
-            let (t2, t3) = (t * t, t * t * t);
+        let (p1, p2) = (at(s), at(s + 1));
+        let handle = p1.distance(p2) * k;
+        let c1 = p1 + tangent(s) * handle;
+        let c2 = p2 - tangent(s + 1) * handle;
+        for j in 0..PATH_SUBDIVISIONS {
+            let t = j as f32 / PATH_SUBDIVISIONS as f32;
+            let mt = 1.0 - t;
             out.push(
-                0.5 * ((2.0 * p1)
-                    + (p2 - p0) * t
-                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-                    + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3),
+                p1 * (mt * mt * mt)
+                    + c1 * (3.0 * mt * mt * t)
+                    + c2 * (3.0 * mt * t * t)
+                    + p2 * (t * t * t),
             );
         }
     }
@@ -919,11 +1028,11 @@ mod tests {
                 .collect()
         };
         // A closed door leaves its wall whole; a closed freestanding portal blocks too.
-        let expected = [("wall", 6), ("gate", 6), ("pillar", 6)];
+        let expected = [("wall", 12), ("gate", 6), ("pillar", 6)];
         assert_eq!(batches(&level), expected.map(|(t, n)| (t.to_owned(), n)));
         // An open door lets light through.
         level.portals[0].closed = false;
-        assert_eq!(batches(&level)[0], ("wall".to_owned(), 12));
+        assert_eq!(batches(&level)[0], ("wall".to_owned(), 24));
     }
 
     #[test]
@@ -957,10 +1066,18 @@ mod tests {
         let pos: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.pos).collect();
         assert_eq!(
             pos,
-            [[0.0, -10.0], [0.0, 10.0], [200.0, -10.0], [200.0, 10.0]]
+            [
+                [0.0, -10.0],
+                [0.0, 0.0],
+                [0.0, 10.0],
+                [200.0, -10.0],
+                [200.0, 0.0],
+                [200.0, 10.0]
+            ]
         );
-        assert_eq!(mesh.vertices[2].uv, [2.0, 0.0]);
-        assert_eq!(mesh.indices.len(), 6);
+        assert_eq!(mesh.vertices[3].uv, [2.0, 0.0]);
+        assert_eq!(mesh.vertices[4].uv, [2.0, 0.5]);
+        assert_eq!(mesh.indices.len(), 12);
         assert_eq!(mesh.batches[0].wrap, Wrap::RepeatU);
     }
 
@@ -990,14 +1107,14 @@ mod tests {
         let tip = Vec2::new(210.0, -10.0);
         let (mitered, n) = corner_points(0);
         assert!(mitered.contains(&tip));
-        assert_eq!(n, 12);
+        assert_eq!(n, 24);
         let (beveled, n) = corner_points(WALL_JOINT_BEVEL);
         assert!(!beveled.contains(&tip));
         // Each segment ends square on the outside, joined by a corner triangle.
         assert!(beveled.contains(&Vec2::new(200.0, -10.0)));
         assert!(beveled.contains(&Vec2::new(210.0, 0.0)));
         assert!(beveled.contains(&Vec2::new(190.0, 10.0)));
-        assert_eq!(n, 15);
+        assert_eq!(n, 27);
     }
 
     #[test]
@@ -1034,17 +1151,44 @@ mod tests {
             ..Default::default()
         };
         let mesh = build_level(&level, &GRID, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
-        let wall_verts: Vec<Vec2> = mesh.vertices[..12].iter().map(|v| v.pos.into()).collect();
+        // Each wall piece is six vertices: (edge, centerline, edge) at each end.
+        let wall_verts: Vec<Vec2> = mesh.vertices[..18].iter().map(|v| v.pos.into()).collect();
         // First segment untouched, second split at 150 and 250.
-        assert_eq!(wall_verts[2], Vec2::new(210.0, -10.0)); // mitered corner
-        assert_eq!(wall_verts[3], Vec2::new(190.0, 10.0));
-        assert_eq!(wall_verts[6], Vec2::new(210.0, 150.0));
-        assert_eq!(wall_verts[7], Vec2::new(190.0, 150.0));
-        assert_eq!(wall_verts[8], Vec2::new(210.0, 250.0));
+        assert_eq!(wall_verts[3], Vec2::new(210.0, -10.0)); // mitered corner
+        assert_eq!(wall_verts[5], Vec2::new(190.0, 10.0));
+        assert_eq!(wall_verts[9], Vec2::new(210.0, 150.0));
+        assert_eq!(wall_verts[11], Vec2::new(190.0, 150.0));
+        assert_eq!(wall_verts[12], Vec2::new(210.0, 250.0));
         // `u` keeps running across the gap: 200 + 150 = 350 world units.
-        assert!((mesh.vertices[8].uv[0] - 4.5).abs() < 1e-4);
+        assert!((mesh.vertices[12].uv[0] - 4.5).abs() < 1e-4);
         // Two portal quads follow the three wall pieces.
-        assert_eq!(mesh.vertices.len(), 12 + 8);
+        assert_eq!(mesh.vertices.len(), 18 + 8);
+    }
+
+    /// A strip wider than its bend: the inside edge must not double back.
+    #[test]
+    fn tight_bend_inner_edge_is_trimmed() {
+        // A U-turn of radius 20 drawn 100 wide.
+        let pts: Vec<Vec2> = (0..=8)
+            .map(|k| {
+                let a = std::f32::consts::PI * k as f32 / 8.0;
+                Vec2::new(20.0 * a.sin(), -20.0 * a.cos())
+            })
+            .collect();
+        let mut mesh = SceneMesh::default();
+        mesh.strip("p", &pts, false, 100.0, 100.0, Color::WHITE, &[], false);
+        // The inside (v = 1, toward the bend's center) collapses to one point.
+        let inner: Vec<Vec2> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.uv[1] == 1.0)
+            .map(|v| v.pos.into())
+            .collect();
+        let middle = &inner[2..inner.len() - 2];
+        assert!(
+            middle.iter().all(|p| p.distance(middle[0]) < 1e-3),
+            "{inner:?}"
+        );
     }
 
     #[test]
@@ -1084,12 +1228,34 @@ mod tests {
     }
 
     #[test]
-    fn catmull_rom_passes_through_points() {
+    fn smooth_curve_passes_through_points() {
         let pts = [Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 100.0)];
-        let out = catmull_rom(&pts, false);
+        let out = smooth_curve(&pts, false, 1.0);
         assert_eq!(out.len(), 2 * PATH_SUBDIVISIONS + 1);
         assert_eq!(out[0], pts[0]);
         assert!(out[PATH_SUBDIVISIONS].distance(pts[1]) < 1e-4);
         assert_eq!(*out.last().unwrap(), pts[2]);
+    }
+
+    /// A rectangle with small chamfered corners, like a building outline:
+    /// the curve must stay inside its bounding box instead of looping out.
+    #[test]
+    fn smooth_curve_does_not_loop_at_chamfers() {
+        let pts = [
+            Vec2::new(0.0, 50.0),
+            Vec2::new(50.0, 0.0),
+            Vec2::new(1000.0, 0.0),
+            Vec2::new(1050.0, 50.0),
+            Vec2::new(1050.0, 1000.0),
+            Vec2::new(1000.0, 1050.0),
+            Vec2::new(50.0, 1050.0),
+            Vec2::new(0.0, 1000.0),
+        ];
+        for p in smooth_curve(&pts, true, 1.0) {
+            assert!(
+                (-15.0..=1065.0).contains(&p.x) && (-15.0..=1065.0).contains(&p.y),
+                "{p}"
+            );
+        }
     }
 }
