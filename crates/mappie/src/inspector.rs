@@ -5,6 +5,8 @@ use eframe::egui;
 use mappie_doc::edit::{Element, Kind};
 use mappie_doc::{Color, Transform};
 
+use crate::theme;
+
 /// An edited copy of the element, the undo label, and whether it continues
 /// the previous frame's edit (a value being dragged), so it can be merged
 /// into one undo step.
@@ -25,10 +27,14 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
         Element::Light(l) => &l.texture,
     };
     let file = texture.rsplit('/').next().unwrap_or(texture);
-    let kind = e.kind().name();
-    ui.label(format!("1 {kind}: {file}")).on_hover_text(texture);
+    let name = file
+        .rsplit_once('.')
+        .map_or(file, |(s, _)| s)
+        .replace('_', " ");
+    ui.add(egui::Label::new(name).truncate())
+        .on_hover_text(texture);
 
-    egui::Grid::new("inspector").num_columns(2).show(ui, |ui| {
+    theme::form(ui, "inspector", |ui| {
         match &mut out {
             Element::Light(l) => {
                 position(ui, &mut l.position, cell, &mut n);
@@ -215,33 +221,31 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
         return None;
     }
     let mut edited = None;
-    egui::Grid::new("group inspector")
-        .num_columns(2)
-        .show(ui, |ui| {
-            for &toggle in Toggle::of(kind) {
-                let mut copies = group.to_vec();
-                let on = copies
-                    .iter_mut()
-                    .filter_map(|e| toggle.field(e))
-                    .filter(|v| **v)
-                    .count();
-                let mut all = on == copies.len();
-                let label = ui.label(toggle.label());
-                let mixed = on > 0 && !all;
-                let r = ui
-                    .add(egui::Checkbox::without_text(&mut all).indeterminate(mixed))
-                    .labelled_by(label.id);
-                if r.changed() {
-                    for e in &mut copies {
-                        if let Some(v) = toggle.field(e) {
-                            *v = all;
-                        }
+    theme::form(ui, "group inspector", |ui| {
+        for &toggle in Toggle::of(kind) {
+            let mut copies = group.to_vec();
+            let on = copies
+                .iter_mut()
+                .filter_map(|e| toggle.field(e))
+                .filter(|v| **v)
+                .count();
+            let mut all = on == copies.len();
+            let label = ui.label(toggle.label());
+            let mixed = on > 0 && !all;
+            let r = ui
+                .add(egui::Checkbox::without_text(&mut all).indeterminate(mixed))
+                .labelled_by(label.id);
+            if r.changed() {
+                for e in &mut copies {
+                    if let Some(v) = toggle.field(e) {
+                        *v = all;
                     }
-                    edited = Some((copies, toggle.undo_label()));
                 }
-                ui.end_row();
+                edited = Some((copies, toggle.undo_label()));
             }
-        });
+            ui.end_row();
+        }
+    });
     edited
 }
 
@@ -262,9 +266,14 @@ impl Notes {
 fn position(ui: &mut egui::Ui, p: &mut glam::Vec2, cell: f32, note: &mut Notes) {
     ui.label("Position");
     ui.horizontal(|ui| {
-        for v in [&mut p.x, &mut p.y] {
+        for (axis, v) in [("X ", &mut p.x), ("Y ", &mut p.y)] {
             let mut cells = *v / cell;
-            let r = ui.add(egui::DragValue::new(&mut cells).speed(0.01).max_decimals(3));
+            let r = ui.add(
+                egui::DragValue::new(&mut cells)
+                    .speed(0.01)
+                    .max_decimals(2)
+                    .prefix(axis),
+            );
             if r.changed() {
                 *v = cells * cell;
             }

@@ -8,6 +8,7 @@ use mappie_doc::{Grid, Terrain};
 use crate::browser;
 use crate::objects::{AssetBrowser, Catalog};
 use crate::select::{ACCENT, Changed, Target};
+use crate::theme;
 use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
@@ -63,36 +64,20 @@ impl TerrainTool {
         self.stroke = None;
     }
 
-    /// The panel. Returns new terrain, and what to call the change, if the
-    /// settings or textures were edited.
-    pub fn options_ui(
+    /// The textures being painted with and the ones to swap them for.
+    /// Returns new terrain, and what to call the change, if one was swapped.
+    pub fn assets_ui(
         &mut self,
         ui: &mut egui::Ui,
         catalog: &Catalog,
         thumbs: &mut Thumbnails,
         terrain: Option<&Terrain>,
-        grid: &Grid,
     ) -> Option<(Terrain, &'static str)> {
-        ui.weak(
-            "Drag on the map to paint the chosen texture. [ and ] change the brush size, \
-             Alt+click picks the texture under the cursor.",
-        );
-        let mut on = terrain.is_some_and(|t| t.enabled);
-        if ui.checkbox(&mut on, "Terrain on").changed() {
-            let mut t = terrain.cloned().unwrap_or_else(|| {
-                let slots = STARTING_TEXTURES.map(|p| Some(p.to_owned()));
-                Terrain::new(grid, slots.to_vec())
-            });
-            t.enabled = on;
-            let label = if on {
-                "Turn terrain on"
-            } else {
-                "Turn terrain off"
-            };
-            return Some((t, label));
-        }
-        let terrain = terrain.filter(|t| t.enabled)?;
-
+        let Some(terrain) = terrain.filter(|t| t.enabled) else {
+            ui.weak("This level has no terrain. Turn it on in Properties to paint.");
+            return None;
+        };
+        ui.strong("Painting with");
         for (i, path) in terrain.slots.iter().take(DRAWN_SLOTS).enumerate() {
             let path = path.as_deref();
             let name = path.map_or("Empty".to_owned(), |p| name_of(catalog, p));
@@ -117,6 +102,53 @@ impl TerrainTool {
             ));
         }
 
+        ui.add_space(6.0);
+        ui.strong(format!("Swap texture {} for", self.slot + 1))
+            .on_hover_text("Changes it everywhere it's already painted");
+        let current = terrain.slots.get(self.slot).cloned().flatten();
+        let mut chosen = current.clone();
+        self.browser.ui(ui, catalog, thumbs, &mut chosen);
+        if chosen != current
+            && let Some(path) = chosen
+        {
+            let drawn = &terrain.slots[..terrain.slots.len().min(DRAWN_SLOTS)];
+            if let Some(i) = drawn.iter().position(|s| s.as_ref() == Some(&path)) {
+                // Already on the map, so paint with that one.
+                self.slot = i;
+            } else if self.slot < terrain.slots.len() {
+                let mut t = terrain.clone();
+                t.slots[self.slot] = Some(path);
+                return Some((t, "Change terrain texture"));
+            }
+        }
+        None
+    }
+
+    /// The brush and terrain settings. Returns new terrain, and what to
+    /// call the change, if the settings were edited.
+    pub fn options_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        terrain: Option<&Terrain>,
+        grid: &Grid,
+    ) -> Option<(Terrain, &'static str)> {
+        theme::section(ui, "Terrain");
+        let mut on = terrain.is_some_and(|t| t.enabled);
+        if ui.checkbox(&mut on, "Terrain on").changed() {
+            let mut t = terrain.cloned().unwrap_or_else(|| {
+                let slots = STARTING_TEXTURES.map(|p| Some(p.to_owned()));
+                Terrain::new(grid, slots.to_vec())
+            });
+            t.enabled = on;
+            let label = if on {
+                "Turn terrain on"
+            } else {
+                "Turn terrain off"
+            };
+            return Some((t, label));
+        }
+        let terrain = terrain.filter(|t| t.enabled)?;
+
         let mut edited = None;
         let mut smooth = terrain.smooth_blending;
         let blending = ui
@@ -127,7 +159,8 @@ impl TerrainTool {
             t.smooth_blending = smooth;
             edited = Some((t, "Change terrain blending"));
         }
-        egui::Grid::new("brush").num_columns(2).show(ui, |ui| {
+        theme::section(ui, "Brush");
+        theme::form(ui, "brush", |ui| {
             ui.label("Radius");
             ui.add(
                 egui::Slider::new(&mut self.radius, MIN_RADIUS..=MAX_RADIUS)
@@ -144,28 +177,6 @@ impl TerrainTool {
             ui.add(egui::Slider::new(&mut self.softness, 0.0..=1.0).max_decimals(2));
             ui.end_row();
         });
-
-        ui.separator();
-        ui.label(format!(
-            "Replace texture {} everywhere it's painted:",
-            self.slot + 1
-        ));
-        let current = terrain.slots.get(self.slot).cloned().flatten();
-        let mut chosen = current.clone();
-        self.browser.ui(ui, catalog, thumbs, &mut chosen);
-        if chosen != current
-            && let Some(path) = chosen
-        {
-            let drawn = &terrain.slots[..terrain.slots.len().min(DRAWN_SLOTS)];
-            if let Some(i) = drawn.iter().position(|s| s.as_ref() == Some(&path)) {
-                // Already on the map, so paint with that one.
-                self.slot = i;
-            } else if self.slot < terrain.slots.len() {
-                let mut t = terrain.clone();
-                t.slots[self.slot] = Some(path);
-                edited = Some((t, "Change terrain texture"));
-            }
-        }
         edited
     }
 

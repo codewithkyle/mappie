@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -32,11 +33,14 @@ fn harness_for(map: &str) -> Option<Harness<'static, App>> {
         eprintln!("sample data missing; skipping");
         return None;
     }
-    let args = crate::Args {
+    Some(build(crate::Args {
         map: Some(map),
         dd,
         packs: vec![root().join("samples")],
-    };
+    }))
+}
+
+fn build(args: crate::Args) -> Harness<'static, App> {
     let mut h = Harness::builder()
         .with_size(egui::vec2(1400.0, 900.0))
         .with_max_steps(20)
@@ -47,7 +51,7 @@ fn harness_for(map: &str) -> Option<Harness<'static, App>> {
         .wgpu()
         .build_eframe(|cc| App::new(cc, args));
     h.run_steps(3);
-    Some(h)
+    h
 }
 
 fn shot(h: &mut Harness<App>, name: &str) {
@@ -612,6 +616,7 @@ fn door_tool_sets_doors_in_walls() {
     // In the select tool, dragging it slides it along the wall, even when
     // the pointer wanders off the wall.
     key(&mut h, Modifiers::NONE, Key::V);
+    let view = h.state().viewport.last_view.unwrap();
     let shift = along * 128.0 + along.perp() * 40.0;
     drag(
         &mut h,
@@ -741,11 +746,11 @@ fn room_tool_joins_and_cuts_rooms() {
     let room = start.tiles[0].clone();
     let wall = room.wall.unwrap();
     let wall_of = |l: &mappie_doc::Level| l.walls.iter().find(|w| w.id == wall).unwrap().clone();
-    let view = h.state().viewport.last_view.unwrap();
-    let screen = |p: Vec2| view.to_screen(p);
 
     // B picks the room tool, offering more of the room that's there.
     key(&mut h, Modifiers::NONE, Key::B);
+    let view = h.state().viewport.last_view.unwrap();
+    let screen = |p: Vec2| view.to_screen(p);
     assert_eq!(h.state().tool, crate::app::Tool::Room);
     assert_eq!(h.state().room.tileset, room.tileset);
     assert_eq!(h.state().room.wall, wall_of(&start).texture);
@@ -840,11 +845,11 @@ fn object_tool_finds_places_and_picks_up() {
             .clone()
     };
     let start = objects(&h);
-    let (original, on_original) = clickable_object(&h);
-    let view = h.state().viewport.last_view.unwrap();
 
     // O picks the object tool; a search narrows the browser to one asset.
     key(&mut h, Modifiers::NONE, Key::O);
+    let (original, on_original) = clickable_object(&h);
+    let view = h.state().viewport.last_view.unwrap();
     assert_eq!(h.state().tool, crate::app::Tool::Object);
     // The catalog of every pack's objects is gathered in the background.
     for _ in 0..500 {
@@ -930,7 +935,7 @@ fn object_tool_finds_places_and_picks_up() {
     assert_eq!(objects(&h).len(), start.len() + 2);
     // The browser shows it, even though the search hid it.
     h.run_steps(2);
-    assert!(h.query_by_label(&name).is_none());
+    assert!(h.query_by_role_and_label(Role::Button, &name).is_none());
     let picked = h
         .state()
         .catalog
@@ -942,7 +947,7 @@ fn object_tool_finds_places_and_picks_up() {
         .unwrap()
         .name
         .clone();
-    assert!(h.query_by_label(&picked).is_some());
+    assert!(h.query_by_role_and_label(Role::Button, &picked).is_some());
     h.hover_at(spot2 + egui::vec2(0.0, 150.0));
     h.run_steps(3);
     shot(&mut h, "15-object-placed");
@@ -1146,13 +1151,13 @@ fn object_tool_scatters_along_a_drag() {
         size: 40.0,
         flip: true,
     };
-    let (from, to) = (Pos2::new(450.0, 620.0), Pos2::new(1250.0, 650.0));
+    let (from, to) = (Pos2::new(450.0, 620.0), Pos2::new(1100.0, 650.0));
     let view = h.state().viewport.last_view.unwrap();
     drag(&mut h, from, to);
 
     let after = objects(&h);
     let added = &after[start.len()..];
-    assert!(added.len() >= 15, "{}", added.len());
+    assert!(added.len() >= 10, "{}", added.len());
     assert!(added.iter().all(|o| o.texture == barrel));
     let first = added[0].transform.position;
     assert!(first.distance(view.to_world(from)) <= 0.5 * 256.0 + 0.01);
@@ -1305,4 +1310,135 @@ fn export_writes_the_whole_map_to_a_file() {
     let open = h.state().doc.as_ref().unwrap();
     assert!(open.doc.lighting.enabled, "exporting changed the map");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn map_rect(h: &Harness<App>) -> egui::Rect {
+    h.state().viewport.last_view.unwrap().rect
+}
+
+#[test]
+fn panels_follow_the_tool() {
+    let Some(mut h) = harness() else { return };
+    use crate::app::Tool;
+
+    // Selecting needs no assets, so the map gets the room.
+    let wide = map_rect(&h).width();
+    assert!(h.query_by_label("Clicks can select").is_some());
+
+    // The rail picks tools, and placing tools get the asset column.
+    h.get_by_label("Object").click();
+    h.run_steps(2);
+    assert_eq!(h.state().tool, Tool::Object);
+    assert!(map_rect(&h).width() < wide - 200.0);
+    for _ in 0..500 {
+        if h.state().catalog.is_some() {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label("Placing").is_some());
+    shot(&mut h, "panels-object");
+
+    // Map-wide settings live on their own page, not under every tool.
+    assert!(h.query_by_label("Lighting on").is_none());
+    h.get_by_label("Map").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Lighting on").is_some());
+    assert!(h.query_by_label("Placing").is_none());
+    shot(&mut h, "panels-map");
+
+    // Picking a tool comes back to its settings.
+    key(&mut h, Modifiers::NONE, Key::V);
+    assert!(h.query_by_label("Lighting on").is_none());
+    assert_eq!(map_rect(&h).width(), wide);
+}
+
+#[test]
+fn a_fitted_map_stays_whole_as_panels_open() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::NONE, Key::O);
+    let view = h.state().viewport.last_view.unwrap();
+    let size = h.state().doc.as_ref().unwrap().doc.grid.world_size();
+    for corner in [Vec2::ZERO, size] {
+        assert!(view.rect.expand(1.0).contains(view.to_screen(corner)));
+    }
+}
+
+#[test]
+fn a_framed_map_stays_still_as_panels_open() {
+    let Some(mut h) = harness() else { return };
+    h.get_by_label("Zoom in").click();
+    h.run_steps(2);
+    let spot = Vec2::new(5000.0, 2500.0);
+    let (before, zoom) = {
+        let v = &h.state().viewport;
+        (v.last_view.unwrap().to_screen(spot), v.camera.zoom)
+    };
+    key(&mut h, Modifiers::NONE, Key::O);
+    let v = &h.state().viewport;
+    assert_eq!(v.camera.zoom, zoom);
+    assert!(v.last_view.unwrap().to_screen(spot).distance(before) < 0.5);
+}
+
+#[test]
+fn selection_stays_editable_in_other_tools() {
+    let Some(mut h) = harness() else { return };
+    let (object, at) = clickable_object(&h);
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [object]);
+    key(&mut h, Modifiers::NONE, Key::O);
+    assert_eq!(h.state().tool, crate::app::Tool::Object);
+    assert!(h.query_by_label("Selected object").is_some());
+
+    // The top bar's undo works like the shortcut.
+    let count = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level]
+            .objects
+            .len()
+    };
+    key(&mut h, Modifiers::NONE, Key::V);
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    let gone = count(&h);
+    h.get_by_label("Undo").click();
+    h.run_steps(2);
+    assert_eq!(count(&h), gone + 1);
+}
+
+#[test]
+fn shortcuts_window_keeps_keys_from_the_map() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    let selected = selection(&h).len();
+    assert!(selected > 0);
+
+    key(&mut h, Modifiers::NONE, Key::F1);
+    assert!(h.query_by_label("Keyboard Shortcuts").is_some());
+    shot(&mut h, "shortcuts");
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    key(&mut h, Modifiers::NONE, Key::O);
+    assert_eq!(selection(&h).len(), selected, "Delete reached the map");
+    assert_eq!(h.state().tool, crate::app::Tool::Select);
+
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.query_by_label("Keyboard Shortcuts").is_none());
+    assert_eq!(selection(&h).len(), selected, "Esc reached the map");
+}
+
+#[test]
+fn with_no_map_it_offers_to_open_one() {
+    let dd = root().join("dd/Dungeondraft.pck");
+    if !dd.exists() {
+        return;
+    }
+    let mut h = build(crate::Args {
+        map: None,
+        dd,
+        packs: vec![root().join("samples")],
+    });
+    assert!(h.query_by_label("Open Map…").is_some());
+    assert!(h.query_by_label("Select").is_none());
+    shot(&mut h, "welcome");
 }

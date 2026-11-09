@@ -14,6 +14,7 @@ use crate::browser::{self, CELL, GAP};
 use crate::pick::{self, Filter, Sprites};
 use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
+use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
@@ -112,6 +113,38 @@ impl Catalog {
         &self.pack_names[asset.pack]
     }
 
+    /// Shows what's about to be placed, heading its settings.
+    pub fn chosen_ui(
+        &self,
+        ui: &mut egui::Ui,
+        chosen: Option<&AssetPath>,
+        form: Form,
+        thumbs: &mut Thumbnails,
+    ) {
+        theme::section(ui, "Placing");
+        match chosen.and_then(|p| self.assets.iter().find(|a| a.path == *p)) {
+            Some(a) => {
+                browser::row(
+                    ui,
+                    &a.path,
+                    &a.name,
+                    form,
+                    thumbs,
+                    false,
+                    egui::Sense::hover(),
+                );
+                ui.small(if a.folder.is_empty() {
+                    self.pack_name(a).to_owned()
+                } else {
+                    format!("{} · {}", self.pack_name(a), a.folder)
+                });
+            }
+            None => {
+                ui.weak("Nothing yet. Choose one from the list.");
+            }
+        }
+    }
+
     /// Assets with every word of `query`, in tag `tag` if given.
     fn search(&self, query: &str, tag: Option<usize>) -> Vec<u32> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -194,7 +227,10 @@ impl AssetBrowser {
     ) {
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search names, folders, packs, tags")
+                .hint_text(format!(
+                    "{} Search names, folders, packs, tags",
+                    icon::MAGNIFYING_GLASS
+                ))
                 .desired_width(f32::INFINITY),
         );
         let tag_name = |t: Option<usize>| {
@@ -245,8 +281,7 @@ impl AssetBrowser {
         let columns = browser::columns(ui);
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(self.id)
-            .max_height(6.0 * (CELL + GAP))
-            .auto_shrink([false, true]);
+            .auto_shrink([false, false]);
         if std::mem::take(&mut self.reveal)
             && let Some(at) = chosen.as_ref().and_then(|p| {
                 matches
@@ -343,6 +378,12 @@ impl ObjectTool {
         self.stroke = None;
     }
 
+    /// The objects to choose from.
+    pub fn assets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
+        self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
+    }
+
+    /// How the next object will be placed.
     pub fn options_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -350,50 +391,28 @@ impl ObjectTool {
         thumbs: &mut Thumbnails,
         level: &Level,
     ) {
-        ui.weak(
-            "Pick an object, then click the map to place it or drag to scatter it. \
-             R / Shift+R turn it, F flips it, Alt+click an object on the map to pick \
-             it up.",
-        );
-        self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
-
-        ui.separator();
-        match self
-            .chosen
-            .as_ref()
-            .and_then(|p| catalog.assets.iter().find(|a| a.path == *p))
-        {
-            Some(a) => {
-                ui.strong(&a.name);
-                ui.weak(format!("{} · {}", catalog.pack_name(a), a.folder));
+        catalog.chosen_ui(ui, self.chosen.as_ref(), Form::Thumb, thumbs);
+        theme::form(ui, "object options", |ui| {
+            ui.label("Scale");
+            ui.add(
+                egui::Slider::new(&mut self.scale, 0.1..=8.0)
+                    .logarithmic(true)
+                    .max_decimals(2),
+            );
+            ui.end_row();
+            ui.label("Rotation");
+            let mut degrees = self.rotation.to_degrees();
+            if ui
+                .add(egui::DragValue::new(&mut degrees).suffix("°").speed(1.0))
+                .changed()
+            {
+                self.rotation = degrees.rem_euclid(360.0).to_radians();
             }
-            None => {
-                ui.weak("Nothing chosen.");
-            }
-        }
-        egui::Grid::new("object options")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Scale");
-                ui.add(
-                    egui::Slider::new(&mut self.scale, 0.1..=8.0)
-                        .logarithmic(true)
-                        .max_decimals(2),
-                );
-                ui.end_row();
-                ui.label("Rotation");
-                let mut degrees = self.rotation.to_degrees();
-                if ui
-                    .add(egui::DragValue::new(&mut degrees).suffix("°").speed(1.0))
-                    .changed()
-                {
-                    self.rotation = degrees.rem_euclid(360.0).to_radians();
-                }
-                ui.end_row();
-                ui.label("Layer");
-                layer_ui(ui, &mut self.layer, level);
-                ui.end_row();
-            });
+            ui.end_row();
+            ui.label("Layer");
+            layer_ui(ui, &mut self.layer, level);
+            ui.end_row();
+        });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.shadow, "Shadow");
             ui.checkbox(&mut self.mirror, "Flipped");
@@ -404,54 +423,49 @@ impl ObjectTool {
     }
 
     fn scatter_ui(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.strong("Variation");
+        theme::section(ui, "Variation");
         let v = &mut self.variation;
-        egui::Grid::new("object variation")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Turn");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut v.turn, Turn::Off, "Off");
-                    ui.selectable_value(&mut v.turn, Turn::Steps, "90° steps");
-                    ui.selectable_value(&mut v.turn, Turn::Any, "Any");
-                });
-                ui.end_row();
-                ui.label("Size")
-                    .on_hover_text("How much bigger or smaller than Scale each object can be");
-                ui.add(
-                    egui::Slider::new(&mut v.size, 0.0..=90.0)
-                        .integer()
-                        .prefix("±")
-                        .suffix("%"),
-                );
-                ui.end_row();
-                ui.label("Flip");
-                ui.checkbox(&mut v.flip, "Random");
-                ui.end_row();
+        theme::form(ui, "object variation", |ui| {
+            ui.label("Turn");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut v.turn, Turn::Off, "Off");
+                ui.selectable_value(&mut v.turn, Turn::Steps, "90°");
+                ui.selectable_value(&mut v.turn, Turn::Any, "Any");
             });
-        ui.strong("Scatter");
-        egui::Grid::new("object scatter")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Spacing")
-                    .on_hover_text("How far apart a drag drops objects, in cells");
-                ui.add(
-                    egui::Slider::new(&mut self.spacing, 0.1..=20.0)
-                        .logarithmic(true)
-                        .max_decimals(2),
-                );
-                ui.end_row();
-                ui.label("Spread")
-                    .on_hover_text("How far from the drag objects can land, in cells");
-                ui.add(
-                    egui::Slider::new(&mut self.spread, 0.0..=20.0)
-                        .logarithmic(true)
-                        .smallest_positive(0.1)
-                        .max_decimals(2),
-                );
-                ui.end_row();
-            });
+            ui.end_row();
+            ui.label("Size")
+                .on_hover_text("How much bigger or smaller than Scale each object can be");
+            ui.add(
+                egui::Slider::new(&mut v.size, 0.0..=90.0)
+                    .integer()
+                    .prefix("±")
+                    .suffix("%"),
+            );
+            ui.end_row();
+            ui.label("Flip");
+            ui.checkbox(&mut v.flip, "Random");
+            ui.end_row();
+        });
+        theme::section(ui, "When dragging");
+        theme::form(ui, "object scatter", |ui| {
+            ui.label("Spacing")
+                .on_hover_text("How far apart a drag drops objects, in cells");
+            ui.add(
+                egui::Slider::new(&mut self.spacing, 0.1..=20.0)
+                    .logarithmic(true)
+                    .max_decimals(2),
+            );
+            ui.end_row();
+            ui.label("Spread")
+                .on_hover_text("How far from the drag objects can land, in cells");
+            ui.add(
+                egui::Slider::new(&mut self.spread, 0.0..=20.0)
+                    .logarithmic(true)
+                    .smallest_positive(0.1)
+                    .max_decimals(2),
+            );
+            ui.end_row();
+        });
     }
 
     /// Handles input over the map and shows what's about to be placed.

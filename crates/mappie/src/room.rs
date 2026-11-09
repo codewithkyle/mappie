@@ -12,8 +12,9 @@ use mappie_doc::edit::EditBuilder;
 use mappie_doc::rooms::{self, RoomStyle, WallStyle};
 use mappie_doc::{Color, Level};
 
-use crate::browser::{self, CELL, GAP, ROW};
+use crate::browser::{self, ROW};
 use crate::select::{ACCENT, Changed, HANDLE_GRAB, HANDLE_RADIUS, Target};
+use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
@@ -130,21 +131,16 @@ impl RoomTool {
         }
     }
 
-    pub fn options_ui(
+    /// The floors and walls to build with, sharing the column.
+    pub fn assets_ui(
         &mut self,
         ui: &mut egui::Ui,
         tilesets: &[Asset],
         walls: &[Asset],
         thumbs: &mut Thumbnails,
     ) {
-        ui.weak(
-            "Drag for a rectangle, or click corners and finish on the first one \
-             (or double-click, or Enter). Hold Alt when finishing to cut out. \
-             Rooms drawn over rooms join them.",
-        );
-        ui.checkbox(&mut self.snap, "Snap")
-            .on_hover_text("Snap corners to half grid cells. Hold Ctrl to invert.");
-        ui.label("Floor");
+        let height = ui.available_height();
+        ui.strong("Floor");
         picker(
             ui,
             "tilesets",
@@ -153,11 +149,12 @@ impl RoomTool {
             &mut self.tileset,
             Form::Thumb,
             thumbs,
-        );
-        ui.checkbox(&mut self.walls, "Walls").on_hover_text(
-            "Build a wall around the room. Off lays floor only and leaves walls alone.",
+            if self.walls { height * 0.55 } else { height },
         );
         if self.walls {
+            ui.add_space(6.0);
+            ui.strong("Walls");
+            let rest = ui.available_height();
             picker(
                 ui,
                 "walls",
@@ -166,8 +163,19 @@ impl RoomTool {
                 &mut self.wall,
                 Form::Strip,
                 thumbs,
+                rest,
             );
         }
+    }
+
+    /// How rooms will be drawn.
+    pub fn options_ui(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Drawing");
+        ui.checkbox(&mut self.walls, "Build walls").on_hover_text(
+            "Build a wall around the room. Off lays floor only and leaves walls alone.",
+        );
+        ui.checkbox(&mut self.snap, "Snap to grid")
+            .on_hover_text("Snap corners to half grid cells. Hold Ctrl to invert.");
     }
 
     /// Handles input over the map and draws the room being drawn.
@@ -329,7 +337,9 @@ fn picker(
     selected: &mut AssetPath,
     form: Form,
     thumbs: &mut Thumbnails,
+    height: f32,
 ) {
+    let top = ui.cursor().top();
     if !selected.is_empty() {
         let current = assets.iter().find(|a| a.path == *selected);
         let name = current.map_or_else(|| file_name(selected), |a| a.name.clone());
@@ -338,7 +348,7 @@ fn picker(
     }
     ui.add(
         egui::TextEdit::singleline(query)
-            .hint_text("Search")
+            .hint_text(format!("{} Search", icon::MAGNIFYING_GLASS))
             .desired_width(f32::INFINITY),
     );
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -351,7 +361,8 @@ fn picker(
         .collect();
     let scroll = egui::ScrollArea::vertical()
         .id_salt(id)
-        .auto_shrink([false, true]);
+        .auto_shrink([false, true])
+        .max_height((top + height - ui.cursor().top()).max(ROW));
     let columns = browser::columns(ui);
     let mut chosen = None;
     let add = |ui: &mut egui::Ui, a: &&Asset| {
@@ -371,14 +382,8 @@ fn picker(
         }
     };
     match form {
-        Form::Strip => browser::list(ui, scroll.max_height(6.0 * ROW), &matches, add),
-        _ => browser::grid(
-            ui,
-            scroll.max_height(3.0 * (CELL + GAP)),
-            &matches,
-            columns,
-            add,
-        ),
+        Form::Strip => browser::list(ui, scroll, &matches, add),
+        _ => browser::grid(ui, scroll, &matches, columns, add),
     }
     if let Some(chosen) = chosen {
         *selected = chosen;

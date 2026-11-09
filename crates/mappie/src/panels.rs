@@ -1,0 +1,773 @@
+//! Everything around the map: the top bar, tool rail, asset column, side
+//! panel and status bar.
+
+use std::collections::BTreeMap;
+
+use eframe::egui::{self, Align, Layout, RichText};
+use mappie_doc::edit::{Element, History};
+use mappie_doc::{Color, Document};
+
+use crate::app::{App, Pending, TOOLS, Tool};
+use crate::inspector;
+use crate::select::Changed;
+use crate::theme::{self, icon};
+
+/// The tool rail's width and each tile in it, in points.
+pub const RAIL_WIDTH: f32 = 62.0;
+const RAIL_TILE: egui::Vec2 = egui::vec2(50.0, 50.0);
+
+/// Which page the side panel is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SideTab {
+    #[default]
+    Properties,
+    Map,
+}
+
+impl App {
+    pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            self.menus(ui);
+            if self.doc.is_some() {
+                ui.separator();
+                self.history_buttons(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.zoom_controls(ui);
+                    ui.separator();
+                    self.view_toggles(ui);
+                    self.level_picker(ui);
+                });
+            }
+        });
+    }
+
+    fn menus(&mut self, ui: &mut egui::Ui) {
+        let has_doc = self.doc.is_some();
+        let item = |ui: &mut egui::Ui, enabled: bool, text: &str, keys: &str| {
+            ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(keys))
+                .clicked()
+        };
+        ui.menu_button("File", |ui| {
+            if item(ui, true, "Open…", "Ctrl+O") {
+                self.request(ui.ctx(), Pending::Open);
+            }
+            if item(ui, has_doc, "Save", "Ctrl+S") {
+                self.save();
+            }
+            if item(ui, has_doc, "Save As…", "Ctrl+Shift+S") {
+                self.save_as();
+            }
+            ui.separator();
+            if item(
+                ui,
+                has_doc && self.export_job.is_none(),
+                "Export Image…",
+                "Ctrl+E",
+            ) {
+                self.open_export();
+            }
+            ui.separator();
+            if ui.button("Quit").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ui.menu_button("Edit", |ui| {
+            let history = self.doc.as_ref().map(|o| &o.history);
+            let undo = history
+                .and_then(History::undo_label)
+                .map(|l| format!("Undo {l}"));
+            let redo = history
+                .and_then(History::redo_label)
+                .map(|l| format!("Redo {l}"));
+            let selected = self.doc.as_ref().is_some_and(|o| !o.selection.is_empty());
+            if item(
+                ui,
+                undo.is_some(),
+                undo.as_deref().unwrap_or("Undo"),
+                "Ctrl+Z",
+            ) {
+                self.undo(false);
+            }
+            if item(
+                ui,
+                redo.is_some(),
+                redo.as_deref().unwrap_or("Redo"),
+                "Ctrl+Shift+Z",
+            ) {
+                self.undo(true);
+            }
+            ui.separator();
+            if item(ui, selected, "Duplicate", "Ctrl+D") {
+                self.edit(|t| t.duplicate(t.duplicate_offset()));
+            }
+            if item(ui, selected, "Delete", "Del") {
+                self.edit(|t| t.delete());
+            }
+            ui.separator();
+            if item(ui, has_doc, "Select All", "Ctrl+A") {
+                let filter = self.select.filter;
+                self.edit(|t| {
+                    t.select_all(filter);
+                    Changed::default()
+                });
+            }
+            if item(ui, selected, "Deselect", "Esc") {
+                self.edit(|t| {
+                    t.selection.clear();
+                    Changed::default()
+                });
+            }
+        });
+        ui.menu_button("View", |ui| {
+            if item(ui, has_doc, "Fit Map", "Home") {
+                self.viewport.fit_pending = true;
+            }
+            if ui
+                .add_enabled(
+                    has_doc,
+                    egui::Button::selectable(self.view.show_grid, "Grid").shortcut_text("G"),
+                )
+                .clicked()
+            {
+                self.view.show_grid ^= true;
+            }
+        });
+        ui.menu_button("Help", |ui| {
+            if item(ui, true, "Keyboard Shortcuts", "F1") {
+                self.shortcuts_open = true;
+            }
+        });
+    }
+
+    fn history_buttons(&mut self, ui: &mut egui::Ui) {
+        let Some(history) = self.doc.as_ref().map(|o| &o.history) else {
+            return;
+        };
+        let undo = history.undo_label().map(str::to_owned);
+        let redo = history.redo_label().map(str::to_owned);
+        let tip = |verb: &str, what: Option<&str>, keys: &str| match what {
+            Some(what) => format!("{verb} {what}  ({keys})"),
+            None => format!("Nothing to {}", verb.to_lowercase()),
+        };
+        let undo_tip = tip("Undo", undo.as_deref(), "Ctrl+Z");
+        let redo_tip = tip("Redo", redo.as_deref(), "Ctrl+Shift+Z");
+        if theme::icon_button(ui, icon::ARROW_U_UP_LEFT, false, undo.is_some(), "Undo")
+            .on_hover_text(undo_tip)
+            .on_disabled_hover_text(tip("Undo", None, ""))
+            .clicked()
+        {
+            self.undo(false);
+        }
+        if theme::icon_button(ui, icon::ARROW_U_UP_RIGHT, false, redo.is_some(), "Redo")
+            .on_hover_text(redo_tip)
+            .on_disabled_hover_text(tip("Redo", None, ""))
+            .clicked()
+        {
+            self.undo(true);
+        }
+    }
+
+    /// Zoom buttons, laid out right to left.
+    fn zoom_controls(&mut self, ui: &mut egui::Ui) {
+        if theme::icon_button(ui, icon::CORNERS_OUT, false, true, "Fit map")
+            .on_hover_text("Fit the map  (Home)")
+            .clicked()
+        {
+            self.viewport.fit_pending = true;
+        }
+        if theme::icon_button(ui, icon::PLUS, false, true, "Zoom in")
+            .on_hover_text("Zoom in  (wheel)")
+            .clicked()
+        {
+            self.viewport.zoom_by(ZOOM_STEP);
+        }
+        ui.add_sized(
+            [42.0, 22.0],
+            egui::Label::new(format!("{:.0}%", self.viewport.camera.zoom * 100.0)),
+        );
+        if theme::icon_button(ui, icon::MINUS, false, true, "Zoom out")
+            .on_hover_text("Zoom out  (wheel)")
+            .clicked()
+        {
+            self.viewport.zoom_by(1.0 / ZOOM_STEP);
+        }
+    }
+
+    /// Grid and lighting switches, laid out right to left.
+    fn view_toggles(&mut self, ui: &mut egui::Ui) {
+        let lit = self.doc.as_ref().is_some_and(|o| o.doc.lighting.enabled);
+        if theme::icon_button(ui, icon::SUN, lit, true, "Lighting")
+            .on_hover_text("Lighting on this map")
+            .clicked()
+            && let Some(open) = &mut self.doc
+        {
+            open.doc.lighting.enabled = !lit;
+            open.settings_changed = true;
+            self.relight();
+        }
+        let grid = self.view.show_grid;
+        if theme::icon_button(ui, icon::GRID_FOUR, grid, true, "Grid")
+            .on_hover_text("Show the grid  (G)")
+            .clicked()
+        {
+            self.view.show_grid = !grid;
+        }
+    }
+
+    fn level_picker(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &self.doc else { return };
+        let levels = &open.doc.levels;
+        if levels.len() < 2 {
+            return;
+        }
+        ui.separator();
+        let mut switch_to = None;
+        egui::ComboBox::from_id_salt("level")
+            .selected_text(format!("{} {}", icon::STACK, levels[self.level].name))
+            .show_ui(ui, |ui| {
+                for (i, level) in levels.iter().enumerate() {
+                    if ui.selectable_label(i == self.level, &level.name).clicked()
+                        && i != self.level
+                    {
+                        switch_to = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = switch_to {
+            self.load_level(i);
+        }
+    }
+
+    pub(crate) fn tool_rail(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add_space(2.0);
+            for tool in TOOLS {
+                let tip = format!("{}  ({})\n{}", tool.name, tool.key, tool.about);
+                if theme::rail_button(ui, RAIL_TILE, tool.glyph, tool.name, self.tool == tool.tool)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.set_tool(tool.tool);
+                }
+            }
+        });
+    }
+
+    /// The assets the current tool places, filling the column.
+    pub(crate) fn asset_column(&mut self, ui: &mut egui::Ui) {
+        match self.tool {
+            Tool::Select => {}
+            Tool::Room => {
+                self.room
+                    .assets_ui(ui, &self.tilesets, &self.wall_textures, &mut self.thumbs);
+            }
+            Tool::Object => match &self.catalog {
+                Some(catalog) => self.objects.assets_ui(ui, catalog, &mut self.thumbs),
+                None => gathering(ui),
+            },
+            Tool::Door => match &self.door_catalog {
+                Some(catalog) => self.doors.assets_ui(ui, catalog, &mut self.thumbs),
+                None => gathering(ui),
+            },
+            Tool::Light => match &self.light_catalog {
+                Some(catalog) => self.lights.assets_ui(ui, catalog, &mut self.thumbs),
+                None => gathering(ui),
+            },
+            Tool::Terrain => {
+                let Some(catalog) = &self.terrain_catalog else {
+                    gathering(ui);
+                    return;
+                };
+                let Some(open) = &self.doc else { return };
+                let terrain = open.doc.levels[self.level].terrain.as_ref();
+                if let Some((terrain, label)) =
+                    self.terrain
+                        .assets_ui(ui, catalog, &mut self.thumbs, terrain)
+                {
+                    self.edit(|t| t.set_terrain(terrain, label));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.side_tab, SideTab::Properties, "Properties");
+            ui.selectable_value(&mut self.side_tab, SideTab::Map, "Map");
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.side_tab {
+                SideTab::Properties => self.properties_tab(ui),
+                SideTab::Map => self.map_tab(ui),
+            });
+    }
+
+    /// How the current tool is set up, then what's selected.
+    fn properties_tab(&mut self, ui: &mut egui::Ui) {
+        match self.tool {
+            Tool::Select => self.select.options_ui(ui),
+            Tool::Room => self.room.options_ui(ui),
+            Tool::Object => match (&self.catalog, &self.doc) {
+                (Some(catalog), Some(open)) => {
+                    let level = &open.doc.levels[self.level];
+                    self.objects
+                        .options_ui(ui, catalog, &mut self.thumbs, level);
+                }
+                _ => gathering(ui),
+            },
+            Tool::Door => match &self.door_catalog {
+                Some(catalog) => self.doors.options_ui(ui, catalog, &mut self.thumbs),
+                None => gathering(ui),
+            },
+            Tool::Light => match &self.light_catalog {
+                Some(catalog) => {
+                    let lighting_on = self.doc.as_ref().is_none_or(|o| o.doc.lighting.enabled);
+                    self.lights
+                        .options_ui(ui, catalog, &mut self.thumbs, lighting_on);
+                }
+                None => gathering(ui),
+            },
+            Tool::Terrain => {
+                let Some(open) = &self.doc else { return };
+                let level = &open.doc.levels[self.level];
+                let edited = self
+                    .terrain
+                    .options_ui(ui, level.terrain.as_ref(), &open.doc.grid);
+                if let Some((terrain, label)) = edited {
+                    self.edit(|t| t.set_terrain(terrain, label));
+                }
+            }
+        }
+        self.selection_section(ui);
+    }
+
+    /// What's selected, with its properties editable.
+    fn selection_section(&mut self, ui: &mut egui::Ui) {
+        let tool = self.tool;
+        let Some(open) = &mut self.doc else { return };
+        let level = &open.doc.levels[self.level];
+        let selected: Vec<Element> = open
+            .selection
+            .iter()
+            .filter_map(|&r| level.element(r))
+            .collect();
+        if selected.is_empty() && tool != Tool::Select {
+            return;
+        }
+        match selected.as_slice() {
+            [one] => theme::section(ui, &format!("Selected {}", one.kind().name())),
+            _ => theme::section(ui, "Selected"),
+        }
+        let mut to_points = false;
+        let edited = match selected.as_slice() {
+            [] => {
+                ui.weak("Nothing yet. Click something on the map.");
+                None
+            }
+            [one] => {
+                let edited = inspector::ui(ui, one, open.doc.grid.cell_size)
+                    .map(|(e, label, merge)| (vec![e], label, merge));
+                if mappie_doc::points::editable(one.kind()) {
+                    let r = one.reference();
+                    let mut on = self.select.editing_points() == Some(r);
+                    let toggle = ui
+                        .toggle_value(&mut on, format!("{} Edit points", icon::POLYGON))
+                        .on_hover_text(
+                            "Or double-click it. Drag points to move them, double-click an edge \
+                             to add one. A room's floor and walls keep their shared corners \
+                             together.",
+                        );
+                    if toggle.changed() {
+                        self.select.edit_points(on.then_some(r));
+                        to_points = on;
+                    }
+                }
+                edited
+            }
+            many => {
+                let mut counts = BTreeMap::new();
+                for e in many {
+                    *counts.entry(e.kind()).or_insert(0) += 1;
+                }
+                let parts: Vec<String> = counts
+                    .iter()
+                    .map(|(k, n)| format!("{n} {}{}", k.name(), if *n == 1 { "" } else { "s" }))
+                    .collect();
+                ui.label(parts.join(", "));
+                inspector::group_ui(ui, many).map(|(es, label)| (es, label, false))
+            }
+        };
+        if let Some((es, label, merge)) = edited {
+            let mut b = mappie_doc::edit::EditBuilder::new(&mut open.doc, self.level, label);
+            for e in es {
+                b.modify(e);
+            }
+            open.history.push_merging(b.finish(), merge);
+            self.refresh(Changed {
+                geometry: true,
+                lighting: true,
+                ..Changed::default()
+            });
+        }
+        if to_points {
+            self.set_tool(Tool::Select);
+        }
+    }
+
+    /// Settings and facts about the whole map.
+    fn map_tab(&mut self, ui: &mut egui::Ui) {
+        self.about_section(ui);
+        self.lighting_section(ui);
+        self.shadow_section(ui);
+        self.problems_section(ui);
+        self.packs_section(ui);
+    }
+
+    fn about_section(&self, ui: &mut egui::Ui) {
+        let Some(open) = &self.doc else { return };
+        let doc = &open.doc;
+        ui.strong(open.name());
+        ui.weak(format!("{} × {} cells", doc.grid.width, doc.grid.height));
+        let Some(level) = doc.levels.get(self.level) else {
+            return;
+        };
+        egui::CollapsingHeader::new("What's on this level")
+            .id_salt("counts")
+            .show(ui, |ui| {
+                theme::form(ui, "counts", |ui| {
+                    for (name, n) in [
+                        ("Objects", level.objects.len()),
+                        ("Walls", level.walls.len()),
+                        ("Doors", level.portals.len()),
+                        ("Paths", level.paths.len()),
+                        ("Patterns", level.patterns.len()),
+                        ("Floors", level.tiles.len()),
+                        ("Lights", level.lights.len()),
+                    ] {
+                        ui.label(name);
+                        ui.label(n.to_string());
+                        ui.end_row();
+                    }
+                });
+            });
+    }
+
+    /// Map-wide lighting settings; edits re-render live.
+    fn lighting_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        let Some(level) = open.doc.levels.get_mut(self.level) else {
+            return;
+        };
+        let lighting = &mut open.doc.lighting;
+        let before = (*lighting, level.ambient_light);
+        theme::section(ui, "Lighting");
+        ui.checkbox(&mut lighting.enabled, "Lighting on");
+        ui.add_enabled_ui(lighting.enabled, |ui| {
+            theme::form(ui, "lighting", |ui| {
+                ui.label("Ambient")
+                    .on_hover_text("The light everywhere, before any lamps");
+                let c = level.ambient_light;
+                let mut rgb = [c.r, c.g, c.b];
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    level.ambient_light = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                }
+                ui.end_row();
+
+                ui.label("Brightness");
+                ui.add(egui::Slider::new(&mut lighting.brightness, 0.0..=3.0));
+                ui.end_row();
+
+                ui.label("Softness")
+                    .on_hover_text("How soft shadow edges are, from the size of each light");
+                ui.add(egui::Slider::new(&mut lighting.light_size, 0.0..=256.0).integer());
+                ui.end_row();
+
+                ui.label("Bounce")
+                    .on_hover_text("How much light lit surfaces reflect onto their surroundings");
+                ui.add(egui::Slider::new(&mut lighting.bounce, 0.0..=6.0));
+                ui.end_row();
+
+                ui.label("Reach")
+                    .on_hover_text("How far reflected light carries, in world units");
+                ui.add(egui::Slider::new(&mut lighting.bounce_reach, 32.0..=2048.0).integer());
+                ui.end_row();
+            });
+        });
+        if (*lighting, level.ambient_light) != before {
+            open.settings_changed = true;
+            self.relight();
+        }
+    }
+
+    /// Map-wide object shadow settings; edits re-render live.
+    fn shadow_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        let shadow = &mut open.doc.object_shadows;
+        let before = *shadow;
+        theme::section(ui, "Object shadows");
+        ui.checkbox(&mut shadow.enabled, "Shadows on");
+        ui.add_enabled_ui(shadow.enabled, |ui| {
+            theme::form(ui, "shadow", |ui| {
+                ui.label("Color");
+                let mut rgba = egui::Rgba::from(egui::Color32::from_rgba_unmultiplied(
+                    shadow.color.r,
+                    shadow.color.g,
+                    shadow.color.b,
+                    shadow.color.a,
+                ));
+                if egui::color_picker::color_edit_button_rgba(
+                    ui,
+                    &mut rgba,
+                    egui::color_picker::Alpha::OnlyBlend,
+                )
+                .changed()
+                {
+                    let [r, g, b, a] = egui::Color32::from(rgba).to_srgba_unmultiplied();
+                    shadow.color = Color::rgba(r, g, b, a);
+                }
+                ui.end_row();
+
+                ui.label("Opacity");
+                let mut opacity = shadow.color.a as f32 / 255.0;
+                if ui
+                    .add(egui::Slider::new(&mut opacity, 0.0..=1.0).max_decimals(2))
+                    .changed()
+                {
+                    shadow.color.a = (opacity * 255.0).round() as u8;
+                }
+                ui.end_row();
+
+                ui.label("Softness");
+                ui.add(egui::Slider::new(&mut shadow.blur, 0.0..=128.0).integer());
+                ui.end_row();
+
+                // Edit the offset as distance + light angle; it's easier to reason about.
+                let mut distance = shadow.offset.length();
+                let mut angle = shadow.offset.y.atan2(shadow.offset.x).to_degrees();
+                ui.label("Distance");
+                let d = ui.add(egui::Slider::new(&mut distance, 0.0..=128.0).integer());
+                ui.end_row();
+                ui.label("Angle");
+                let a = ui.add(
+                    egui::Slider::new(&mut angle, -180.0..=180.0)
+                        .max_decimals(0)
+                        .suffix("°"),
+                );
+                ui.end_row();
+                if d.changed() || a.changed() {
+                    shadow.offset = glam::Vec2::from_angle(angle.to_radians()) * distance;
+                }
+            });
+        });
+        if *shadow != before {
+            open.settings_changed = true;
+            let level = self.level;
+            self.load_level(level);
+        }
+    }
+
+    /// Anything that didn't load or import cleanly.
+    fn problems_section(&self, ui: &mut egui::Ui) {
+        let Some(open) = &self.doc else { return };
+        let failed = &open.report.failed;
+        if failed.is_empty() && open.import_warnings.is_empty() {
+            return;
+        }
+        theme::section(ui, "Problems");
+        if !failed.is_empty() {
+            let mut by_pack: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for (path, _) in failed {
+                by_pack
+                    .entry(dd_format::map::pack_id(path).unwrap_or("built-in"))
+                    .or_default()
+                    .push(path);
+            }
+            egui::CollapsingHeader::new(format!(
+                "{} {} missing textures",
+                icon::WARNING,
+                failed.len()
+            ))
+            .id_salt("missing")
+            .show(ui, |ui| {
+                for (pack, paths) in by_pack {
+                    let name = pack_name(&open.doc, pack);
+                    egui::CollapsingHeader::new(format!("{name} ({})", paths.len()))
+                        .id_salt(pack)
+                        .show(ui, |ui| {
+                            for p in paths {
+                                ui.small(p);
+                            }
+                        });
+                }
+            });
+        }
+        if !open.import_warnings.is_empty() {
+            egui::CollapsingHeader::new(format!("Import notes ({})", open.import_warnings.len()))
+                .id_salt("import")
+                .show(ui, |ui| {
+                    for w in &open.import_warnings {
+                        ui.small(w);
+                    }
+                });
+        }
+    }
+
+    fn packs_section(&self, ui: &mut egui::Ui) {
+        theme::section(ui, "Assets");
+        egui::CollapsingHeader::new(format!("Asset packs ({})", self.assets.packs().len()))
+            .id_salt("packs")
+            .show(ui, |ui| {
+                for pack in self.assets.packs() {
+                    ui.small(pack.name());
+                }
+            });
+        self.asset_errors_ui(ui);
+    }
+
+    fn asset_errors_ui(&self, ui: &mut egui::Ui) {
+        for e in &self.asset_errors {
+            ui.colored_label(ui.visuals().warn_fg_color, e);
+        }
+    }
+
+    /// What to do when no map is open.
+    pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
+        let fill = ui.visuals().extreme_bg_color;
+        ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.5 - 90.0).max(0.0));
+            ui.heading(RichText::new("Mappie").size(30.0));
+            ui.add_space(4.0);
+            ui.weak("Open a Dungeondraft map or a Mappie file to get started.");
+            ui.add_space(14.0);
+            if ui
+                .add(egui::Button::new("Open Map…").min_size(egui::vec2(140.0, 32.0)))
+                .on_hover_text("Ctrl+O")
+                .clicked()
+            {
+                self.request(ui.ctx(), Pending::Open);
+            }
+            ui.add_space(14.0);
+            ui.weak(format!("{} asset packs loaded", self.assets.packs().len()));
+            self.asset_errors_ui(ui);
+        });
+    }
+
+    pub(crate) fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let (Some(w), Some(open)) = (self.viewport.cursor_world, &self.doc) {
+                let cell = w / open.doc.grid.cell_size;
+                ui.weak(format!("Cell {:.1}, {:.1}", cell.x, cell.y));
+            }
+            if let Some(open) = self.doc.as_ref().filter(|o| !o.selection.is_empty()) {
+                ui.separator();
+                ui.label(format!("{} selected", open.selection.len()));
+            }
+            let missing = self.doc.as_ref().map_or(0, |o| o.report.failed.len());
+            if missing > 0 {
+                ui.separator();
+                let text = format!("{} {missing} missing textures", icon::WARNING);
+                let warn = ui.visuals().warn_fg_color;
+                if ui
+                    .add(egui::Button::new(RichText::new(text).color(warn)).frame(false))
+                    .on_hover_text("Show them")
+                    .clicked()
+                {
+                    self.side_tab = SideTab::Map;
+                }
+            }
+            if self.export_job.is_some() {
+                ui.separator();
+                ui.label("Exporting…");
+                ui.spinner();
+            } else if let Some((path, when)) = &self.exported
+                && when.elapsed() < crate::app::EXPORTED_NOTICE
+                && let Some(name) = path.file_name()
+            {
+                ui.separator();
+                ui.label(format!("Exported {}", name.to_string_lossy()))
+                    .on_hover_text(path.display().to_string());
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                self.message(ui);
+            });
+        });
+    }
+
+    /// An error if there is one, otherwise what the current tool does.
+    fn message(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = &self.error {
+            let text = RichText::new(e.as_str()).color(ui.visuals().error_fg_color);
+            let label = egui::Label::new(text)
+                .truncate()
+                .sense(egui::Sense::click());
+            if ui.add(label).on_hover_text("Click to dismiss").clicked() {
+                self.error = None;
+            }
+        } else if self.doc.is_some() {
+            ui.add(egui::Label::new(RichText::new(self.hint()).weak()).truncate());
+        }
+    }
+
+    /// One line on what the current tool can do right now.
+    fn hint(&self) -> &'static str {
+        match self.tool {
+            Tool::Select if self.select.editing_points().is_some() => {
+                "Drag a point to move it  ·  Double-click an edge to add one  ·  Del removes  ·  \
+                 Esc finishes"
+            }
+            Tool::Select if self.doc.as_ref().is_some_and(|o| !o.selection.is_empty()) => {
+                "Drag to move  ·  R turn  ·  F flip  ·  Ctrl+D duplicate  ·  Del delete  ·  \
+                 Esc deselect"
+            }
+            Tool::Select => {
+                "Click to select  ·  Drag empty map to box-select  ·  Double-click a room to edit \
+                 its points  ·  F1 for all shortcuts"
+            }
+            Tool::Room if self.room.is_busy() => {
+                "Click the next corner  ·  Finish on the first corner, double-click or Enter  ·  \
+                 Hold Alt to cut out  ·  Backspace undoes a corner"
+            }
+            Tool::Room => {
+                "Drag for a rectangle  ·  Click corners for any shape  ·  Draw over a room to \
+                 join it"
+            }
+            Tool::Object if self.objects.chosen.is_none() => "Choose an object from the list",
+            Tool::Object => {
+                "Click to place  ·  Drag to scatter  ·  R turn  ·  F flip  ·  Alt+click to pick \
+                 one up from the map"
+            }
+            Tool::Door if self.doors.chosen.is_none() => "Choose a door or window from the list",
+            Tool::Door => "Click a wall to set it there  ·  F flip  ·  Alt+click to pick one up",
+            Tool::Light => {
+                "Click to place  ·  Drag out to set its range  ·  R turn  ·  Alt+click to pick \
+                 one up"
+            }
+            Tool::Terrain => {
+                "Drag to paint  ·  1-4 change texture  ·  [ ] brush size  ·  Alt+click picks the \
+                 texture under the cursor"
+            }
+        }
+    }
+}
+
+/// How much one press of a zoom button zooms by.
+const ZOOM_STEP: f32 = 1.25;
+
+fn pack_name<'a>(doc: &'a Document, id: &'a str) -> &'a str {
+    doc.packs
+        .iter()
+        .find(|p| p.id == id)
+        .map_or(id, |p| p.name.as_str())
+}
+
+/// Shown while the asset catalogs are still being made.
+fn gathering(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.weak("Gathering assets from the packs…");
+    });
+}

@@ -16,6 +16,8 @@ pub struct Viewport {
     pub panning: bool,
     /// Where the map was drawn last frame.
     pub last_view: Option<View>,
+    /// The map is framed to fit and hasn't been panned or zoomed since.
+    fitted: bool,
 }
 
 /// Where the map is on screen this frame.
@@ -58,11 +60,18 @@ impl Default for Viewport {
             cursor_world: None,
             panning: false,
             last_view: None,
+            fitted: false,
         }
     }
 }
 
 impl Viewport {
+    /// Zooms in or out about the middle of the view.
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.camera.zoom = (self.camera.zoom * factor).clamp(1e-3, 64.0);
+        self.fitted = false;
+    }
+
     /// Draws the map into the remaining space and handles pan/zoom input:
     /// middle-drag or Space+drag pans, the wheel zooms.
     pub fn ui(
@@ -77,9 +86,20 @@ impl Viewport {
         let viewport_px = Vec2::new(rect.width(), rect.height()) * ppp;
         let to_px = |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y) * ppp;
 
+        // Panels opening beside the map shouldn't move it: a fitted map stays
+        // fitted, and one the user has framed stays where it is on screen.
+        if let Some(last) = self.last_view.filter(|v| v.rect != rect) {
+            if self.fitted {
+                self.fit_pending = true;
+            } else {
+                let moved = rect.center() - last.rect.center();
+                self.camera.center += Vec2::new(moved.x, moved.y) * ppp / self.camera.zoom;
+            }
+        }
         if self.fit_pending && viewport_px.min_element() > 0.0 {
             self.camera = Camera::fit(world_size, viewport_px);
             self.fit_pending = false;
+            self.fitted = true;
         }
 
         let space = ui.input(|i| i.key_down(egui::Key::Space)) && !ui.egui_wants_keyboard_input();
@@ -88,6 +108,7 @@ impl Viewport {
         if pan {
             let d = response.drag_delta();
             self.camera.center -= Vec2::new(d.x, d.y) * ppp / self.camera.zoom;
+            self.fitted = false;
         }
         self.panning = pan || (space && response.hovered());
         if self.panning {
@@ -105,6 +126,7 @@ impl Viewport {
             let factor = (scroll * 0.002).exp() * pinch;
             if factor != 1.0 {
                 self.camera.zoom_at(factor, cursor, viewport_px);
+                self.fitted = false;
             }
             self.cursor_world = Some(self.camera.screen_to_world(cursor, viewport_px));
         }

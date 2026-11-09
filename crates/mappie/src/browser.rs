@@ -28,34 +28,43 @@ pub fn grid<T>(
     columns: usize,
     mut add: impl FnMut(&mut Ui, &T),
 ) {
+    if nothing_matches(ui, items) {
+        return;
+    }
     let rows = items.len().div_ceil(columns);
-    scroll.show_rows(ui, CELL, rows, |ui, range| {
+    ui.scope(|ui| {
+        // show_rows works out what's in view from the spacing it finds here.
         ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-        for row in range {
-            ui.horizontal(|ui| {
-                for item in items.iter().skip(row * columns).take(columns) {
-                    add(ui, item);
-                }
-            });
-        }
+        scroll.show_rows(ui, CELL, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    for item in items.iter().skip(row * columns).take(columns) {
+                        add(ui, item);
+                    }
+                });
+            }
+        });
     });
-    nothing_matches(ui, items);
 }
 
 /// `items` as a list, building only the rows in view.
 pub fn list<T>(ui: &mut Ui, scroll: ScrollArea, items: &[T], mut add: impl FnMut(&mut Ui, &T)) {
+    if nothing_matches(ui, items) {
+        return;
+    }
     scroll.show_rows(ui, ROW, items.len(), |ui, range| {
         for item in &items[range] {
             add(ui, item);
         }
     });
-    nothing_matches(ui, items);
 }
 
-fn nothing_matches<T>(ui: &mut Ui, items: &[T]) {
+/// Says so if there's nothing to show. Returns whether there was.
+fn nothing_matches<T>(ui: &mut Ui, items: &[T]) -> bool {
     if items.is_empty() {
         ui.weak("Nothing matches.");
     }
+    items.is_empty()
 }
 
 /// One thumbnail in a grid.
@@ -68,7 +77,7 @@ pub fn cell(
     on: bool,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), Sense::click());
-    describe(&response, name, on);
+    describe(&response, name, on, egui::Role::Button);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, fill(ui, &response, on));
     picture(ui, rect.shrink(4.0), path, form, thumbs);
@@ -87,7 +96,12 @@ pub fn row(
 ) -> Response {
     let size = egui::vec2(ui.available_width(), ROW);
     let (rect, response) = ui.allocate_exact_size(size, sense);
-    describe(&response, name, on);
+    let role = if sense.senses_click() {
+        egui::Role::Button
+    } else {
+        egui::Role::Label
+    };
+    describe(&response, name, on, role);
     ui.painter_at(rect)
         .rect_filled(rect, 3.0, fill(ui, &response, on));
     let inner = rect.shrink(PADDING);
@@ -115,8 +129,8 @@ pub fn row(
     response
 }
 
-fn describe(response: &Response, name: &str, on: bool) {
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+fn describe(response: &Response, name: &str, on: bool, role: egui::Role) {
+    response.widget_info(|| egui::WidgetInfo::selected(role, true, on, name));
 }
 
 fn fill(ui: &Ui, response: &Response, on: bool) -> Color32 {

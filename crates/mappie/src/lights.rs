@@ -8,7 +8,8 @@ use mappie_doc::{AssetPath, Color, Light};
 
 use crate::objects::{AssetBrowser, Catalog};
 use crate::select::{self, ACCENT, Changed, LIGHT_ICON_RADIUS, Target};
-use crate::thumbs::Thumbnails;
+use crate::theme;
+use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
 /// Built into Dungeondraft, so it's always there to start with.
@@ -59,6 +60,12 @@ impl LightTool {
         self.drag = None;
     }
 
+    /// The light shapes to choose from.
+    pub fn assets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
+        self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
+    }
+
+    /// How the next light will be placed.
     pub fn options_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -66,62 +73,41 @@ impl LightTool {
         thumbs: &mut Thumbnails,
         lighting_on: bool,
     ) {
-        ui.weak(
-            "Click the map to place a light, or drag out from where it goes to set its \
-             range. R / Shift+R turn it, Alt+click a light to pick it up.",
-        );
         if !lighting_on {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 "Lighting is off, so lights won't show until it's on.",
             );
         }
-        self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
-
-        ui.separator();
-        match self
-            .chosen
-            .as_ref()
-            .and_then(|p| catalog.assets.iter().find(|a| a.path == *p))
-        {
-            Some(a) => {
-                ui.strong(&a.name);
-                ui.weak(catalog.pack_name(a));
+        catalog.chosen_ui(ui, self.chosen.as_ref(), Form::Thumb, thumbs);
+        theme::form(ui, "light options", |ui| {
+            ui.label("Range");
+            ui.add(
+                egui::Slider::new(&mut self.range, MIN_RANGE..=MAX_RANGE)
+                    .logarithmic(true)
+                    .max_decimals(1),
+            );
+            ui.end_row();
+            ui.label("Intensity");
+            ui.add(egui::Slider::new(&mut self.intensity, 0.0..=3.0).max_decimals(2));
+            ui.end_row();
+            ui.label("Color");
+            let c = self.color;
+            let mut rgb = [c.r, c.g, c.b];
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                self.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
             }
-            None => {
-                ui.weak("Nothing chosen.");
+            ui.end_row();
+            ui.label("Rotation");
+            let mut degrees = self.rotation.to_degrees();
+            if ui
+                .add(egui::DragValue::new(&mut degrees).suffix("°").speed(1.0))
+                .changed()
+            {
+                self.rotation = degrees.rem_euclid(360.0).to_radians();
             }
-        }
-        egui::Grid::new("light options")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Range");
-                ui.add(
-                    egui::Slider::new(&mut self.range, MIN_RANGE..=MAX_RANGE)
-                        .logarithmic(true)
-                        .max_decimals(1),
-                );
-                ui.end_row();
-                ui.label("Intensity");
-                ui.add(egui::Slider::new(&mut self.intensity, 0.0..=3.0).max_decimals(2));
-                ui.end_row();
-                ui.label("Color");
-                let c = self.color;
-                let mut rgb = [c.r, c.g, c.b];
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    self.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
-                }
-                ui.end_row();
-                ui.label("Rotation");
-                let mut degrees = self.rotation.to_degrees();
-                if ui
-                    .add(egui::DragValue::new(&mut degrees).suffix("°").speed(1.0))
-                    .changed()
-                {
-                    self.rotation = degrees.rem_euclid(360.0).to_radians();
-                }
-                ui.end_row();
-            });
+            ui.end_row();
+        });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.shadows, "Shadows")
                 .on_hover_text("Walls and other blockers cast shadows from this light.");

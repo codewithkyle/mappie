@@ -2,14 +2,17 @@ mod app;
 mod browser;
 mod doors;
 mod export;
+mod help;
 mod inspector;
 mod lights;
 mod objects;
+mod panels;
 mod pick;
 mod room;
 mod scatter;
 mod select;
 mod terrain;
+mod theme;
 mod thumbs;
 #[cfg(test)]
 mod ui_tests;

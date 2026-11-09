@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: image export (item 20).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: UI pass (item 21).
 
 ## What this is
 
@@ -32,7 +32,7 @@ crates/
   mappie-doc/           the .mappie Document model, DD import, Color ("#rrggbbaa")
   mappie-assets/        AssetLibrary: DD built-ins + packs; first pack added wins on duplicate paths
   mappie-render/        wgpu renderer: meshes, texture cache, lighting, headless rendering
-  mappie/               the egui app: viewer, settings panels, select tool, undo/redo
+  mappie/               the egui app: panels, tools, undo/redo
 ```
 
 ### Sample data in `samples/`
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 130 tests; includes naga validation of every WGSL shader
+cargo test                       # 136 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -178,6 +178,15 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Grid lines are about 1 px at any export size.
    - Tools now ignore keys while `panning` is set, which is also true under a dialog, so Delete can't reach the map behind one.
 
+21. **UI pass: the sidebar is gone.** The user asked for this ("slamming everything into the sidebar is not something we can continue to tolerate") and chose the layout from three mockups. `mappie/src/panels.rs` (everything around the map), `theme.rs` (look, `section`, `form`, `icon_button`, `rail_button`), `help.rs` (shortcuts window, F1).
+   - **Layout:** top bar (menus, undo/redo, level picker, grid and lighting switches, zoom). Left rail of tools (`app.rs` `TOOLS`, fixed place, icon over name). Asset column beside it, full height, only for tools that place assets. Right panel with two tabs: **Properties** (how the tool is set up, then "Selected" in *every* tool, so what was just placed can be changed without switching tools) and **Map** (lighting, shadows, level contents, problems, packs). Status bar: a one-line hint for what the tool can do right now (`App::hint`), errors (click to dismiss), missing-texture warning (click opens Map).
+   - Each tool now has `assets_ui` (asset column) and `options_ui` (Properties). Picking a tool switches back to Properties.
+   - **The map doesn't jump when panels open** (`Viewport`): a map still fitted re-fits so it stays whole; one the user has panned or zoomed stays still on screen.
+   - The top-bar lighting switch is the map's own `lighting.enabled` (saved, marks the map changed), the same one as on the Map tab. One setting, on purpose.
+   - **Wording:** the user knows DD's words. Room floors are "Floors", DD patterns are "Patterns", portals are "Doors" in anything the user reads.
+   - Icons: Phosphor through `egui-pop-phosphor` 0.15 (fork of `egui-phosphor` for egui 0.37; font and constants only, no build script). Swap to upstream when it supports the egui in use.
+   - `browser::grid` must set its spacing *before* `show_rows`, which works out the visible rows from it; otherwise jumping to an asset far down a long list misses.
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers
@@ -299,7 +308,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 ## Next up
 
-The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. Candidate next steps (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
+The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) is done too. Agreed follow-up from it: **New Map** (there's no way to start a map from scratch yet), a recent files list, and adding packs from inside the app (packs are only set on the command line). Other candidates (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
 
 ## Original editor plan (kept for reference)
 

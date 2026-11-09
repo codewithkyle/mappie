@@ -22,6 +22,7 @@ use mappie_doc::terrain::{Region, TerrainChange};
 use mappie_doc::{Document, ElementId, Level, Light, Terrain};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
+use crate::theme;
 use crate::viewport::View;
 
 pub type Selection = BTreeSet<ElementRef>;
@@ -453,27 +454,30 @@ impl SelectTool {
     }
 
     pub fn options_ui(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Clicks can select");
         ui.horizontal_wrapped(|ui| {
-            ui.label("Pick:");
             for kind in Kind::ALL {
                 let mut on = self.filter.allows(kind);
                 let label = match kind {
-                    Kind::Tiles => "Tiles",
-                    Kind::Pattern => "Floors",
+                    Kind::Tiles => "Floors",
+                    Kind::Pattern => "Patterns",
                     Kind::Path => "Paths",
                     Kind::Object => "Objects",
                     Kind::Wall => "Walls",
-                    Kind::Portal => "Portals",
+                    Kind::Portal => "Doors",
                     Kind::Light => "Lights",
                 };
                 let r = ui.toggle_value(&mut on, label);
                 let r = match kind {
                     Kind::Tiles => r.on_hover_text(
-                        "Floor tiles. A room's tiles take its walls along when moved or deleted.",
+                        "Room floors. A room's floor takes its walls along when moved or deleted.",
                     ),
                     Kind::Portal => r.on_hover_text(
                         "Doors and windows. Drag one set in a wall to slide it along; it \
                          also moves with its wall.",
+                    ),
+                    Kind::Pattern => r.on_hover_text(
+                        "Painted ground patches. Off by default, because they cover the map.",
                     ),
                     _ => r,
                 };
@@ -481,12 +485,11 @@ impl SelectTool {
                     self.filter.set(kind, on);
                 }
             }
-            ui.separator();
-            ui.checkbox(&mut self.snap, "Snap").on_hover_text(
-                "Snap moves to half grid cells, and floor tiles to whole cells so they stay \
-                 on the grid. Hold Ctrl while dragging to invert.",
-            );
         });
+        ui.checkbox(&mut self.snap, "Snap to grid").on_hover_text(
+            "Snap moves to half grid cells, and floor tiles to whole cells so they stay \
+             on the grid. Hold Ctrl while dragging to invert.",
+        );
     }
 
     /// Handles input over the map and draws the selection on top of it.

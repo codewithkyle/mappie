@@ -35,12 +35,12 @@ impl Kind {
 
     pub fn name(self) -> &'static str {
         match self {
-            Kind::Tiles => "tile area",
+            Kind::Tiles => "floor",
             Kind::Pattern => "pattern",
             Kind::Path => "path",
             Kind::Object => "object",
             Kind::Wall => "wall",
-            Kind::Portal => "portal",
+            Kind::Portal => "door",
             Kind::Light => "light",
         }
     }

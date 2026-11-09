@@ -9,7 +9,7 @@ use mappie_doc::{AssetPath, Portal, Transform};
 use crate::objects::{AssetBrowser, Catalog};
 use crate::pick::{self, Filter, Sprites};
 use crate::select::{ACCENT, Changed, Target};
-use crate::thumbs::Thumbnails;
+use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
 /// Doors find walls this many cells from the cursor.
@@ -49,11 +49,8 @@ fn usually_closed(path: &str) -> bool {
 }
 
 impl DoorTool {
-    pub fn options_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
-        ui.weak(
-            "Pick a door or window, then click a wall to set it there. F flips it, \
-             Alt+click one on the map to pick it up.",
-        );
+    /// The doors and windows to choose from.
+    pub fn assets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
         let before = self.chosen.clone();
         self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
         if self.chosen != before
@@ -61,21 +58,11 @@ impl DoorTool {
         {
             self.closed = usually_closed(path);
         }
+    }
 
-        ui.separator();
-        match self
-            .chosen
-            .as_ref()
-            .and_then(|p| catalog.assets.iter().find(|a| a.path == *p))
-        {
-            Some(a) => {
-                ui.strong(&a.name);
-                ui.weak(format!("{} · {}", catalog.pack_name(a), a.folder));
-            }
-            None => {
-                ui.weak("Nothing chosen.");
-            }
-        }
+    /// How the next door will be set.
+    pub fn options_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
+        catalog.chosen_ui(ui, self.chosen.as_ref(), Form::Thumb, thumbs);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.closed, "Closed")
                 .on_hover_text("Closed doors block light; open ones let it through.");
