@@ -1,4 +1,5 @@
 mod app;
+mod browser;
 mod inspector;
 mod objects;
 mod pick;

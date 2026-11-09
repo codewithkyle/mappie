@@ -3,20 +3,18 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, Sense};
+use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{EditBuilder, Element, Kind};
 use mappie_doc::{AssetPath, Level, Object, Transform};
 
+use crate::browser::{self, CELL, GAP};
 use crate::pick::{self, Filter, Sprites};
 use crate::select::{ACCENT, Changed, Target};
 use crate::thumbs::Thumbnails;
 use crate::viewport::View;
 
-/// Thumbnail cells in the browser, in points.
-const CELL: f32 = 64.0;
-const GAP: f32 = 4.0;
 /// Where new objects go unless another layer is picked (DD's "User Layer 1").
 const DEFAULT_LAYER: i32 = 100;
 
@@ -277,9 +275,7 @@ impl ObjectTool {
     /// The search results as a grid of thumbnails; clicking one chooses it.
     fn browser(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
         let matches = std::mem::take(&mut self.matches);
-        let width = ui.available_width();
-        let columns = ((width + GAP) / (CELL + GAP)).floor().max(1.0) as usize;
-        let rows = matches.len().div_ceil(columns);
+        let columns = browser::columns(ui);
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("objects")
             .max_height(6.0 * (CELL + GAP))
@@ -294,23 +290,21 @@ impl ObjectTool {
             scroll = scroll.vertical_scroll_offset((at / columns) as f32 * (CELL + GAP));
         }
         let mut chosen = None;
-        scroll.show_rows(ui, CELL, rows, |ui, range| {
-            ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-            for row in range {
-                ui.horizontal(|ui| {
-                    for &i in matches.iter().skip(row * columns).take(columns) {
-                        let asset = &catalog.assets[i as usize];
-                        let on = self.chosen.as_ref() == Some(&asset.path);
-                        if cell(ui, asset, catalog, thumbs, on).clicked() {
-                            chosen = Some(asset.path.clone());
-                        }
-                    }
-                });
+        browser::grid(ui, scroll, &matches, columns, |ui, &i| {
+            let asset = &catalog.assets[i as usize];
+            let on = self.chosen.as_ref() == Some(&asset.path);
+            let response = browser::cell(ui, &asset.path, &asset.name, thumbs, on);
+            if response
+                .on_hover_ui(|ui| {
+                    ui.strong(&asset.name);
+                    ui.label(&asset.folder);
+                    ui.weak(catalog.pack_name(asset));
+                })
+                .clicked()
+            {
+                chosen = Some(asset.path.clone());
             }
         });
-        if matches.is_empty() {
-            ui.weak("Nothing matches.");
-        }
         self.matches = matches;
         if chosen.is_some() {
             self.chosen = chosen;
@@ -447,53 +441,6 @@ impl ObjectTool {
         self.shadow = o.shadow;
         self.reveal = true;
     }
-}
-
-/// One thumbnail in the browser.
-fn cell(
-    ui: &mut egui::Ui,
-    asset: &ObjectAsset,
-    catalog: &Catalog,
-    thumbs: &mut Thumbnails,
-    on: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &asset.name));
-    let visuals = ui.visuals();
-    let fill = if on {
-        visuals.selection.bg_fill
-    } else if response.hovered() {
-        visuals.widgets.hovered.weak_bg_fill
-    } else {
-        visuals.extreme_bg_color
-    };
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, fill);
-    let inner = rect.shrink(4.0);
-    if let Some(texture) = thumbs.thumbnail(&asset.path) {
-        let size = texture.size_vec2();
-        let fit = (inner.width() / size.x).min(inner.height() / size.y);
-        let shown = Rect::from_center_size(inner.center(), size * fit);
-        painter.image(
-            texture.id(),
-            shown,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    } else if thumbs.failed(&asset.path) {
-        painter.text(
-            inner.center(),
-            egui::Align2::CENTER_CENTER,
-            "?",
-            egui::FontId::proportional(18.0),
-            visuals.weak_text_color(),
-        );
-    }
-    response.on_hover_ui(|ui| {
-        ui.strong(&asset.name);
-        ui.label(&asset.folder);
-        ui.weak(catalog.pack_name(asset));
-    })
 }
 
 /// Picks one of the level's layers by name, or edits the number if the

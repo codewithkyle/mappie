@@ -34,8 +34,8 @@ pub struct App {
     pub(crate) room: RoomTool,
     pub(crate) objects: ObjectTool,
     /// Floor tilesets and wall textures the room tool offers.
-    tilesets: Vec<Asset>,
-    wall_textures: Vec<Asset>,
+    pub(crate) tilesets: Vec<Asset>,
+    pub(crate) wall_textures: Vec<Asset>,
     /// Object assets, gathered in the background at startup.
     pub(crate) catalog: Option<Catalog>,
     catalog_job: Option<std::thread::JoinHandle<Catalog>>,
@@ -593,7 +593,7 @@ impl App {
             Tool::Room => {
                 ui.strong("Room");
                 self.room
-                    .options_ui(ui, &self.tilesets, &self.wall_textures);
+                    .options_ui(ui, &self.tilesets, &self.wall_textures, &mut self.thumbs);
             }
             Tool::Object => {
                 ui.strong("Object");

@@ -234,6 +234,14 @@ fn md5_hex(s: &str) -> String {
         .collect()
 }
 
+/// The start of a long texture: cut to at most `aspect` times as wide as
+/// it is tall, then shrunk to at most `max` pixels on a side.
+pub fn strip(img: RgbaImage, aspect: u32, max: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let w = w.min(h.saturating_mul(aspect));
+    shrink(image::imageops::crop_imm(&img, 0, 0, w, h).to_image(), max)
+}
+
 /// Scales `img` down to fit in `max` pixels, averaging premultiplied colours so
 /// transparent pixels don't darken the edges.
 pub fn shrink(mut img: RgbaImage, max: u32) -> RgbaImage {
@@ -360,6 +368,24 @@ mod tests {
         assert_eq!(small.dimensions(), (2, 1));
         let px = small.get_pixel(0, 0);
         assert!(px[0] > 250 && (100..156).contains(&px[3]), "{px:?}");
+    }
+
+    #[test]
+    fn strips_keep_the_start_at_full_height() {
+        // Red at the start, blue past where the strip ends.
+        let img = RgbaImage::from_fn(2000, 40, |x, _| {
+            image::Rgba(if x < 160 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            })
+        });
+        let cut = strip(img, 4, 128);
+        assert_eq!(cut.dimensions(), (128, 32));
+        assert!(cut.pixels().all(|p| p[0] > 250 && p[2] < 5));
+        // Already short enough: nothing to cut.
+        let short = RgbaImage::new(64, 64);
+        assert_eq!(strip(short, 4, 128).dimensions(), (64, 64));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! corner (or double-click, or Enter). Holding Alt when finishing cuts the
 //! shape out instead. Corners snap to half cells; Ctrl inverts snapping.
 
-use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
+use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Sense, Stroke};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::AssetPath;
@@ -12,7 +12,9 @@ use mappie_doc::edit::EditBuilder;
 use mappie_doc::rooms::{self, RoomStyle, WallStyle};
 use mappie_doc::{Color, Level};
 
+use crate::browser::{self, CELL, GAP, ROW};
 use crate::select::{ACCENT, Changed, HANDLE_GRAB, HANDLE_RADIUS, Target};
+use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
 const CUT: Color32 = Color32::from_rgb(255, 96, 80);
@@ -81,6 +83,12 @@ impl Default for RoomTool {
 }
 
 impl RoomTool {
+    #[cfg(test)]
+    pub fn set_queries(&mut self, tileset: &str, wall: &str) {
+        self.tileset_query = tileset.to_owned();
+        self.wall_query = wall.to_owned();
+    }
+
     /// A room is being drawn.
     pub fn is_busy(&self) -> bool {
         self.drag.is_some() || !self.corners.is_empty()
@@ -122,7 +130,13 @@ impl RoomTool {
         }
     }
 
-    pub fn options_ui(&mut self, ui: &mut egui::Ui, tilesets: &[Asset], walls: &[Asset]) {
+    pub fn options_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        tilesets: &[Asset],
+        walls: &[Asset],
+        thumbs: &mut Thumbnails,
+    ) {
         ui.weak(
             "Drag for a rectangle, or click corners and finish on the first one \
              (or double-click, or Enter). Hold Alt when finishing to cut out. \
@@ -137,12 +151,22 @@ impl RoomTool {
             &mut self.tileset_query,
             tilesets,
             &mut self.tileset,
+            Form::Thumb,
+            thumbs,
         );
         ui.checkbox(&mut self.walls, "Walls").on_hover_text(
             "Build a wall around the room. Off lays floor only and leaves walls alone.",
         );
         if self.walls {
-            picker(ui, "walls", &mut self.wall_query, walls, &mut self.wall);
+            picker(
+                ui,
+                "walls",
+                &mut self.wall_query,
+                walls,
+                &mut self.wall,
+                Form::Strip,
+                thumbs,
+            );
         }
     }
 
@@ -294,18 +318,24 @@ impl RoomTool {
     }
 }
 
-/// A searchable list of `assets`, choosing `selected`.
+/// A searchable browser of `assets` shown as `form`, choosing `selected`:
+/// a grid of thumbnails, or a list of strips for textures too long for one.
+#[allow(clippy::too_many_arguments)]
 fn picker(
     ui: &mut egui::Ui,
     id: &str,
     query: &mut String,
     assets: &[Asset],
     selected: &mut AssetPath,
+    form: Form,
+    thumbs: &mut Thumbnails,
 ) {
-    let current = assets.iter().find(|a| a.path == *selected);
-    let name = current.map_or_else(|| file_name(selected), |a| a.name.clone());
-    ui.label(egui::RichText::new(name).strong())
-        .on_hover_text(current.map_or(selected.as_str(), |a| a.pack.as_str()));
+    if !selected.is_empty() {
+        let current = assets.iter().find(|a| a.path == *selected);
+        let name = current.map_or_else(|| file_name(selected), |a| a.name.clone());
+        browser::row(ui, selected, &name, form, thumbs, true, Sense::hover())
+            .on_hover_text(current.map_or(selected.as_str(), |a| a.pack.as_str()));
+    }
     ui.add(
         egui::TextEdit::singleline(query)
             .hint_text("Search")
@@ -319,25 +349,39 @@ fn picker(
             words.iter().all(|w| hay.contains(w))
         })
         .collect();
-    let row = ui.text_style_height(&egui::TextStyle::Body);
-    egui::ScrollArea::vertical()
+    let scroll = egui::ScrollArea::vertical()
         .id_salt(id)
-        .max_height(row * 8.0)
-        .auto_shrink([false, true])
-        .show_rows(ui, row, matches.len(), |ui, range| {
-            for a in &matches[range] {
-                let on = a.path == *selected;
-                if ui
-                    .selectable_label(on, &a.name)
-                    .on_hover_text(&a.pack)
-                    .clicked()
-                {
-                    *selected = a.path.clone();
-                }
-            }
-        });
-    if matches.is_empty() {
-        ui.weak("Nothing matches.");
+        .auto_shrink([false, true]);
+    let columns = browser::columns(ui);
+    let mut chosen = None;
+    let add = |ui: &mut egui::Ui, a: &&Asset| {
+        let on = a.path == *selected;
+        let response = match form {
+            Form::Strip => browser::row(ui, &a.path, &a.name, form, thumbs, on, Sense::click()),
+            _ => browser::cell(ui, &a.path, &a.name, thumbs, on),
+        };
+        if response
+            .on_hover_ui(|ui| {
+                ui.strong(&a.name);
+                ui.weak(&a.pack);
+            })
+            .clicked()
+        {
+            chosen = Some(a.path.clone());
+        }
+    };
+    match form {
+        Form::Strip => browser::list(ui, scroll.max_height(6.0 * ROW), &matches, add),
+        _ => browser::grid(
+            ui,
+            scroll.max_height(3.0 * (CELL + GAP)),
+            &matches,
+            columns,
+            add,
+        ),
+    }
+    if let Some(chosen) = chosen {
+        *selected = chosen;
     }
 }
 

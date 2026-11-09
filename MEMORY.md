@@ -1,0 +1,314 @@
+# Mappie: handoff notes
+
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: room picker thumbnails (item 15).
+
+## What this is
+
+Mappie is a private map editor that works with Dungeondraft's files. Dungeondraft (DD) is abandoned, and the user owns it plus hundreds of dollars of asset packs. Mappie is for the user's own non-commercial maps and will **never be published or redistributed**.
+
+- **Map files:** Mappie saves its own `.mappie` format (JSON). It's based on DD's map format but free to diverge.
+- **DD maps are import-only.** Never write `.dungeondraft_map` files.
+- **DD asset packs (`.dungeondraft_pack`) must always load directly**, with no conversion step. This is non-negotiable; the packs are the user's investment.
+- **Stack:** Rust with eframe/egui 0.37 and wgpu 30. Fully native, no webview. Tauri was dropped (WebKitGTK has weak GPU support and no compute), and Odin/raylib was considered. The user prefers native.
+- **Platform:** Arch Linux on an AMD Phoenix iGPU (Vulkan).
+
+## Ground rules (from the user, or agreed with them)
+
+- **Commit only when the user asks.** End commit messages with the Co-Authored-By line from the system reminder.
+- **Clean-room rule:** do not read or copy the `.cs` or `.shader` files inside `dd/Dungeondraft.pck`, and do not decompile `Dungeondraft.dll`. Work from file formats, assets (textures are fine) and observed behavior, such as DD's exports and maps saved by DD.
+- **Pack flag:** many packs (Forgotten Adventures, 2-Minute Tabletop) set `allow_3rd_party_mapping_software_to_read: false`. The user decided to ignore it: private use, perpetual licences they paid for. Read those packs normally and **don't raise it again**.
+- **DD mods won't carry over.** Mod data in maps is kept but not interpreted.
+- **Reporting:** the user wants plain-language progress reports describing what changed and how it compares to DD, and wants to be asked before commits.
+
+## Repository layout
+
+```
+Cargo.toml              workspace (resolver 3, edition 2024, publish = false)
+dd/                     the user's Dungeondraft install (gitignored): Dungeondraft.pck = built-in assets
+samples/                test data (gitignored): packs, 2 maps, 2 DD reference exports
+crates/
+  dd-format/            Godot PCK v1 reader, .stex/GDIM texture decoding, DD map JSON (typed + `extra` passthrough)
+  ddtool/               CLI: info, ls, cat, texture, verify, map, import, render
+  mappie-doc/           the .mappie Document model, DD import, Color ("#rrggbbaa")
+  mappie-assets/        AssetLibrary: DD built-ins + packs; first pack added wins on duplicate paths
+  mappie-render/        wgpu renderer: meshes, texture cache, lighting, headless rendering
+  mappie/               the egui app: viewer, settings panels, select tool, undo/redo
+```
+
+### Sample data in `samples/`
+
+- **Maps:**
+  - `Dune Reavers Outpost - 328.dungeondraft_map`: the main benchmark, with lights, walls, portals and terrain.
+  - `Dune Reavers Hideout.dungeondraft_map`: has simple tiles and a white ambient light.
+- **Packs:** FA Objects A/B, FA Textures A/B, BB-118 City, BB-63 Dwarven, BW Baileywiki Shadows.
+- **DD reference exports** (5120×2560, 128 px per cell):
+  - `outpost-no-lighting.webp`: no grid, no lighting.
+  - `outpost-lighting.webp`: DD's lighting, i.e. what we're replacing.
+  - `dune-reavers-hideout-no-lighting.webp` (5120×3840): no grid, no lighting.
+
+## Build, run, verify
+
+```sh
+cargo test                       # 87 tests; includes naga validation of every WGSL shader
+#   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
+MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
+cargo clippy --all-targets       # kept clean
+cargo fmt
+cargo run --release -p mappie -- "samples/Dune Reavers Outpost - 328.dungeondraft_map"
+#   defaults: --dd dd/Dungeondraft.pck --packs samples
+cargo run --release -p ddtool -- render "samples/Dune Reavers Outpost - 328.dungeondraft_map" -o out.png --width 5120 --no-grid
+#   also: --cells x,y,w,h (crop in grid cells), --no-light, --light-size, --bounce, --bounce-reach, --brightness
+cargo run -p ddtool -- texture <pack> <path> -o out.png   # -o is required
+```
+
+**Verification workflow:**
+1. Render headless with `ddtool render`.
+2. Compare against the reference exports with ImageMagick: `magick` for crops, side-by-side images (`-alpha off +append`) and PSNR.
+3. Look at the images.
+
+Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after item 9; 25.5 / 27.4 before it). Lit Outpost against `outpost-lighting.webp`: about 21.4 (20.8 before item 9).
+
+## Done so far (by commit)
+
+1. **`1478428`: dd-format and ddtool.**
+   - The PCK reader uses positioned reads, so loading is thread-safe.
+   - Texture decoding covers `.stex` and GDIM, with `.import` remapping.
+   - All 2,149 built-in textures and every sample pack decode.
+2. **`4b3dc64`: document model, asset library, renderer, map viewer.**
+   - `.mappie` saves are atomic (temp file plus rename).
+   - The app has a menu (Open, Save As, Quit, Fit, Grid), pan and zoom, a missing-texture report grouped by pack, and import notes.
+3. **`48e7f3a`: fidelity fixes.**
+   - Terrain uses height blending.
+   - Wall textures no longer shear at mitered joints.
+   - Doors and windows cut openings in their walls.
+4. **`a67899d`: soft object drop shadows and simple tilesets.**
+   - Drop shadows: settings for colour, opacity, softness, distance and angle, editable live in the side panel and saved in `.mappie`.
+   - Simple tilesets draw. Smart tilesets are skipped with an import note.
+5. **`85bbf04`: new lighting.**
+   - Soft shadows that depend on light size.
+   - Bounce light using radiance cascades.
+   - Closed doors block light.
+   - A Lighting panel with on/off, ambient colour, brightness, shadow softness, bounce and bounce reach.
+   - A relight takes about 15 ms on Outpost and runs only when something changes.
+6. **`31920fd`: editing foundation and the select tool.** See "Editing" below.
+7. **`3363869`: Hideout rendering fixes.**
+   - WebP alpha: many FA WebPs (e.g. shadow paths) are extended WebPs whose header omits the alpha flag; `image-webp` then drops alpha (solid black bands). `dd_format::texture::with_webp_alpha_flag` sets the flag when a `VP8L`/`ALPH` chunk exists.
+   - Tiles only show inside room outlines (`level.shapes` → `Level::rooms`), clipped exactly to the polygon.
+   - Object `custom_color` recolors reddish pixels per the pack's `custom_color_overrides` (`AssetLibrary::recolor_rule`; shader `recolor` in `sprite.wgsl`).
+   - Wall `joint: 1` draws beveled corners.
+8. **`4121acb`: path corners.** The Hideout building's `BW_Half_Shadow` loop has short 45° chamfer points between long sides; uniform Catmull-Rom overshot them into loops outside the building (stacked dark blobs). DD rounds such corners tightly, inside the turn (user-confirmed).
+   - `smooth_curve`: cubic Béziers with handles along (next − prev), each handle `segment length × smoothness / 3` (equals uniform Catmull-Rom for even spacing). Centripetal Catmull-Rom was tried and still bowed out ~16 units.
+   - Strips now have a centerline vertex (v = 0.5) per cross-section, and `trim_edge_loops` collapses an edge that doubles back on itself (crossing within `EDGE_LOOP_WINDOW` segments, or a backwards run). Only strict interior crossings count, so a closed wall's seam isn't mistaken for one.
+   - PSNR unchanged (Hideout 27.41, Outpost 25.51); the building corners now match DD's shape.
+9. **`0b96954`: sRGB-space blending, like DD (Godot 3 2D).** We used to blend in linear light, so a 25% black shadow gave ×0.87 where DD gives ×0.75; every translucent layer was too light.
+   - Textures upload as `Rgba8Unorm` (premultiplied on encoded bytes, as before) so sampling returns encoded values. Tints, grid colour and the background are used as sRGB values. The recolour shader no longer converts.
+   - The offscreen scene (Rgba16Float) holds encoded values. The blit decodes to linear before multiplying by light and re-encodes for the target. Bounce passes decode albedo with `albedo_to_linear` (light_common.wgsl). Light summing in sRGB terms is unchanged.
+   - Building shadow now fades like DD's (0.77/0.78/0.80 vs DD 0.77/0.79/0.81). Unlit PSNR Outpost 25.51 → 26.39, Hideout 27.41 → 27.53; lit Outpost 20.78 → 21.36.
+10. **`030ebe2`: walls are selectable; groups share toggles.** The user wants light blocking toggleable per path/wall/object (DD can't block light with paths, and FA's paths are richer than its walls). Paths and objects already had `block_light` (paths default off, as the user wants).
+   - `Wall.block_light` (serde default true; DD walls always block). `build_occluders` skips walls without it.
+   - `Kind::Wall` / `Element::Wall` (sorted between Object and Portal). Pick shape is the polyline at the texture's thickness, order (600, 4). The "Walls" pick filter is on by default.
+   - `Target::selected()` adds the portals set in selected walls, so move/rotate/scale/delete/duplicate carry doors along (duplicates re-point at the new wall). Wall-attached portals don't scale (their opening doesn't), and `prune`/undo keep them out of the selection set.
+   - Inspector: one wall shows "Blocks light". A same-kind group shows shared toggles (objects: Flipped/Shadow/Blocks light; paths and walls: Blocks light) as tri-state checkboxes; clicking sets all, as one undo step. Mixed kinds show only counts (the user said that's fine).
+   - Investigated "a light-blocking path darkens its own top": mostly the other fence's legitimate shadow. The rest (~5%) is that occluder texels get no bounce. Giving occluder probes bounce (skip out of their own occluder in `light_cascade.wgsl`) brightened all wall tops and lowered lit Outpost PSNR 21.36 → 21.12 (our walls are already brighter than DD's), so it was reverted. A "leaving occluder" penumbra skip in `light_direct.wgsl` made no difference and was reverted too.
+
+11. **`20d8f4f`: floor tiles are elements.** The user's big DD complaint: tiles from DD's building tool can't be selected, moved, resized or deleted, and deleted rooms leave hidden tiles behind forever.
+   - `Tiles` element (`Level.tiles: Vec<Tiles>`, `Kind::Tiles`, first in `Kind` order, drawn under every layer): world-space `outline` + `holes`, `tileset`, `color` (tint), `origin`/`rotation` (where the tile pattern starts, so tiles move with the area), `wall` (the wall built around it).
+   - Moving/rotating moves the origin too; scaling spreads the corners but tiles keep their size (that's "resize"). Selecting tiles brings their wall (and its doors) along for move/delete/duplicate; the wall alone can still be moved/edited without the floor.
+   - Import (`mappie-doc/src/tiles.rs`, uses `i_overlay` for polygon booleans): each DD room (`level.shapes`) becomes one `Tiles` per (tileset, colour) painted in it, cut exactly to the room; a one-look room keeps its own outline points. A split room's wall goes to its biggest part. Painted cells outside every room (hidden in DD) are dropped with an import note (Hideout: 50). `.mappie` FORMAT_VERSION is 2; v1 files (cell grid + `rooms`) upgrade on open (`tiles::upgrade_v1`).
+   - Picking: "Tiles" filter on by default (patterns/"Floors" stay off). Dragging *unselected* ground (tiles or patterns) box-selects instead of moving it; click first to move it.
+   - Unlit PSNR unchanged (Hideout 27.53, Outpost 26.39).
+
+12. **`3c2d61a`: point editing, and tiles that stay on the grid.**
+   - The user reported moving the Hideout room left it "½ a tile short" and suspected the grid. **The grid is right.** In the DD file the room is 4.5 × 4.5 cells, and its x edges sit at cells 11.29 and 15.79, off the grid (y edges are on half cells). DD's own export puts it there too. Snapping put one edge on the grid, so the other fell half a cell short, and the tile pattern (which moves with the room) drifted off the grid.
+   - User chose: when a move includes tiles, snap the **tile origin to whole cells** (`GestureKind::Move { anchor, step }`, set in `grab`). Off-grid rooms keep their offset; tiles stay aligned. Duplicates of tiles offset a whole cell (`Target::duplicate_offset`).
+   - **Point editing** (`mappie-doc/src/points.rs`, select tool): double-click a tile area or wall (or the inspector's "Edit points" toggle) to show its points instead of the transform box. Drag a point (snaps to half cells), double-click an edge to add one, Delete removes the picked point (never the element in this mode), Esc stops editing. A room's floor and wall share corners (matched by position within 0.01), so editing either moves both. Portals in an edited wall keep their `t` along their segment (and turn with it); when points are added or removed they re-attach to the nearest segment. Tile origin doesn't move, so tiles stay put.
+   - kittest: `with_step_dt(1/30)` so two clicks count as a double-click (default step is 0.25 s, and each queued event is its own frame).
+
+13. **`cdca127`: room tool.** Tools: Select (V) / Room (B), chosen in the side panel or the Tools menu; Esc with nothing in progress returns to Select.
+   - Drawing (`mappie/src/room.rs`): drag for a rectangle, or click corners and finish on the first corner, by double-clicking the last one, or with Enter. Backspace drops the last corner. Corners snap to half cells (Ctrl inverts). Holding Alt when finishing cuts the shape out. egui counts *any* two quick clicks as a double-click, so only a double-click on the corner just placed finishes.
+   - Side panel: searchable name lists of simple tilesets and wall textures from every loaded pack (`AssetLibrary::textures`, `room_assets`; `_end` wall caps and smart tilesets left out). Thumbnails came later (item 15). Defaults: the level's last walled room (`rooms::last_style`), else the first of each. A "Walls" checkbox; off = floor only, and walls are left alone.
+   - Geometry (`mappie-doc/src/rooms.rs`, i_overlay): `add` joins every closed wall that overlaps the new shape into one wall around the union. The first old wall keeps its id; the others are removed. Floor with the same tileset and colour (and the same origin/rotation as the first one found) joins the new floor; other floor under it is cut away. Tiles that pointed at a joined wall point at the new one. `cut` takes the shape out of floors and closed walls; a room cut in two gets two walls, and each floor goes with the wall piece it overlaps most. Doors: re-attached to the nearest new segment if within 1 unit, otherwise removed; they turn only if the wall's *line* turns (not when a segment merely runs the other way). Only positive-area overlaps count (rooms that just touch stay separate). Hole contours become extra closed walls that no floor owns.
+   - New walls: kind 0, joint 1 (bevel), normalize_uv, no shadow, blocks light (or copied from the first joined wall).
+
+14. **`70d1ca0`: object tool and asset browser.** Tools: Select (V) / Room (B) / Object (O) (`app.rs` `TOOLS`).
+   - Browser (`mappie/src/objects.rs`): every `/textures/objects/` asset in every pack (171k with the samples), in pack order then path. The search box needs every word to appear in the name, folder, pack name or tags. A tag combo narrows it. Shown as a virtualized 64-pt thumbnail grid (`show_rows`); hover shows name, folder and pack. The `Catalog` is built on a background thread at startup (about 0.3 s), with a spinner if the tool opens first.
+   - Placing: click places the chosen asset at the cursor (snap off by default; Ctrl inverts), scale 1, layer 100 ("User Layer 1"), shadow on, block_light off (the most common values in the sample maps), and selects it. R / Shift+R turn ±90°, F flips; the panel has scale, rotation, layer (named layers combo), shadow/flipped/snap. Alt+click an object on the map picks up its texture, scale, rotation, flip, layer and shadow, and the browser reveals it (clearing a search that hides it). A see-through preview at real size, turn and flip follows the cursor; it was checked against the placed object.
+   - Thumbnails (`mappie/src/thumbs.rs`): worker threads (half the cores, 1–4) decode only what's on screen this frame. Requests for things scrolled away are dropped, and about 3000 are kept. Previews (≤512 px, plus the texture's real size) come first.
+   - `AssetLibrary::thumbnail`: **packs ship their own thumbnails at `res://packs/<id>/thumbnails/<md5 of the full res:// path>.png`** (≤64 px; FA has them, BB/BW packs and DD's built-ins don't). Without one, the texture is shrunk with premultiplied averaging (`mappie_assets::shrink`).
+   - `AssetLibrary::tags`: `data/default.dungeondraft_tags` is `{"tags": {name: [paths]}, "sets": {set: [tag names]}}`. Pack paths are relative to `res://packs/<id>/`; built-in ones are full `res://` paths. **FA Objects A's file has trailing commas**, so they're stripped before parsing. Tags merge across packs by name (952 tags). Sets are not used yet.
+   - `AssetLibrary::textures()` now yields `(path, pack index)`.
+
+15. **Room picker thumbnails.** `mappie/src/browser.rs` holds what the browsers share: `grid`, `list`, `cell`, `row`. The object browser now uses it too.
+   - Floors are a 64-pt thumbnail grid. Walls are rows with a picture and name, because wall textures are about 25:1 (e.g. 2112×85): whole, they'd be a 2-pixel line in a cell, and packs' own thumbnails are as thin.
+   - `thumbs::Form` = Thumb / Preview / Strip. A strip is the first part of the full texture, cut to 4:1 at full height (`mappie_assets::strip`) and shrunk to 128 px wide.
+   - Each picker shows the current choice in a highlighted row above its search box, so it's visible even when scrolled away.
+
+## Format knowledge (learned the hard way)
+
+### Godot containers
+
+- **PCK v1:** `GDPC` header, engine 3.4.2.
+- **`.stex`:**
+  - The header is **20 bytes**, not 24.
+  - Format bits: PNG = `1<<20`, WEBP = `1<<21`. These are followed by a u32 mip count, then for each mip a u32 size, a `"WEBP"` or `"PNG "` tag and the data.
+  - Otherwise the file holds raw pixels: L8 = 0, LA8 = 1, RGB8 = 4, RGBA8 = 5.
+- **GDIM `.image`:** `"GDIM"`, then a u32 extension length, the extension and the original file bytes. `soft_circle.png` uses this wrapper.
+- **`.import` remap:** the `path=` key in `[remap]`, or `path.*` for VRAM imports.
+- **Packs:**
+  - `res://packs/<id>/...` holds raw png/webp files.
+  - `pack.json` holds id, name, author, version and `custom_color_overrides`.
+  - Tags live in `data/default.dungeondraft_tags`.
+
+### DD map JSON (format 3)
+
+- **Encoding:**
+  - Values are Godot text variants: `"Vector2( x, y )"`, `PoolVector2Array`, `PoolIntArray`, `PoolByteArray`.
+  - Colours are ARGB hex `"aarrggbb"`.
+  - Node ids are hex strings.
+- **Units:** a cell is **256 world units**.
+- **Terrain:**
+  - The splat map is one global RGBA image of (w·4)×(h·4), one channel per slot.
+  - **Terrain textures store height in alpha.** `smooth_blending: false` means height blending.
+  - 8-slot terrain is not handled yet.
+- **Portals:**
+  - Portals in walls are nested inside the wall, with `position`, `direction`, `radius`, `point_index`, `wall_id` and `wall_distance`.
+  - `wall_distance` is a fractional *segment index*: the integer part is the segment, the fraction is the position within it.
+  - **`wall_distance` and `point_index` can be stale after wall edits, so `position` is authoritative.** The importer snaps each portal to the nearest wall segment, and `wall_distance` only breaks ties.
+  - Freestanding portals are in `level.portals`.
+- **Shadows:** world-level `object_shadow` and `wall_shadow` toggles, plus a per-object `shadow` flag.
+- **Tiles:**
+  - `cells` is a row-major PoolIntArray; -1 means empty. `colors` holds one colour per cell.
+  - `lookup` maps an index to a tileset path and is a full palette: Outpost has 343 entries but no painted cells.
+  - `tilesets/simple/...` is a seamless texture. `tilesets/smart/...` and `smart_double/...` are edge-aware sheets whose **layout is still unknown**.
+- **Caves** are kept as raw bitmaps. The encoding isn't decoded yet; we need a map that has caves.
+- **Light blocking:** paths and objects can have `block_light`, and portals have a closed or open state.
+- **Rooms (`level.shapes`):** `polygons` (PoolVector2Array strings) plus `walls` (decimal wall node ids). DD draws tiles **only inside these polygons**, cut exactly along them; painted cells outside any room (left over from deleted rooms) stay hidden. Imported as `Tiles` elements (item 11).
+- **Wall `joint`:** 1 = bevel (outer corner cut, each segment ends square on the outside, inner side mitered). Both sample maps use 1. Other values draw mitered.
+- **Custom colors:** `pack.json` `custom_color_overrides {enabled, min_redness, min_saturation, red_tolerance}`. FA packs: enabled, 0.001 / 1 / 0 (only pure red pixels). Packs with `enabled: false` list 0.1 / 0 / 0.04, taken as DD's defaults (also used for built-ins). Our rule (sRGB): pixel qualifies if r − max(g,b) ≥ min_redness, saturation ≥ min_saturation, hue within red_tolerance turns of red; then rgb = min(g,b) + (r − min(g,b))·custom. Verified on the Hideout's colorable magic circle; the non-FA defaults are unverified.
+- **WebP quirk:** FA files can have a VP8X header without the alpha flag but alpha in the data; libwebp (DD) ignores the flag, `image-webp` honours it. Handled in `with_webp_alpha_flag`.
+
+## Renderer architecture (`crates/mappie-render`)
+
+- **Frame:**
+  - The map renders to an offscreen Rgba16Float target, then `blit.wgsl` draws it into egui's pass.
+  - The app hooks in through an `egui_wgpu` callback (`mappie/src/viewport.rs`), and the `Renderer` lives in `callback_resources`.
+- **Textures:**
+  - Sprites use premultiplied alpha, CPU-generated mips and `Rgba8Unorm` (sRGB-encoded values; the scene blends in sRGB terms like DD).
+  - `TextureKind::{Color, Data, Shadow(blur)}`. `Data` keeps straight alpha and is used for terrain heights.
+- **Mesh** (`mesh.rs`):
+  - Draws sort by (layer, kind): Pattern 0, Path 1, Shadow 2, Object 3, then Wall 4 and Portal 5 at layer 600. Tiles draw right after terrain.
+  - Paths are smoothed with chord-scaled Bézier curves (`smooth_curve`). Walls and paths are mitered strips with per-segment vertices, and u is projected along each segment.
+  - Portals cut gaps out of their walls (`subtract_gaps`). Patterns are triangulated with earcut.
+- **Drop shadows:** each object's alpha silhouette is baked into a padded, Gaussian-blurred white texture (max 256 px), drawn offset and tinted. Defaults: rgba(0,0,0,140), offset (12, 18), blur 48.
+- **Headless rendering:** `headless.rs` backs `ddtool render`.
+
+### Lighting (`lighting.rs` plus `shaders/light_*.wgsl`)
+
+- **Lighting grid:**
+  - The grid is laid over the map: texel = max(8, maxdim/1536) world units.
+  - Its size is padded to a multiple of 2^cascades. Outpost gives 1280×640 with 5 cascades.
+  - The grid is rebaked only when something changes (`Renderer::relight`).
+- **Occluder mask** (`mesh::build_occluders`):
+  - Walls are drawn with only their *open* portals cut out. Closed freestanding portals and `block_light` paths and objects are added.
+  - A texel is covered where alpha > 0.5 (`fs_mask` in `sprite.wgsl`).
+  - A jump-flood pass turns the mask into a distance field (SDF).
+- **Direct light:**
+  - Each light's falloff texture spans 2·range·cell and is rotated by the light's rotation.
+  - Each light is a disk of radius `light_size`, and the SDF cone trace measures how much of it a texel sees. Penumbra half-width = r·t/dist.
+  - Texels inside occluders skip up to 64 texels, so wall tops get lit. Lights placed inside walls shine out.
+- **Light summing (important):**
+  - Lights are summed **in sRGB-encoded terms, like DD**: `linear = pow(ambient + Σ I·f·c·vis, 2.2) − pow(ambient, 2.2)`.
+  - Physically correct linear summing made the Outpost much more saturated and darker than the author intended, so don't "fix" this.
+- **Bounce:**
+  - Emission = map-space albedo × light reaching the surface × bounce. Occluder faces use only a 1.5-texel skip, so light doesn't leak through walls.
+  - Radiance cascades:
+    - Cascade i has probes every 2^(i+1) texels with 4^(i+1) directions each.
+    - Intervals start at 2·(4^i − 1)/3.
+    - The floor acts as a glowing haze with extinction = texel/bounce_reach.
+    - Rays hitting an occluder return its surface emission.
+    - Each cascade merges bilinearly with the one above.
+  - One bounce only.
+- **Composite:** the blit samples the light texture by world position, multiplies, then applies a soft shoulder (knee 0.8). With lighting off, the map draws unlit.
+- **Compared with DD's lit export:** brightness, colour and light shapes match closely, with softer shadows and fill light added. DD's dark wedge past the Outpost entrance alcove's short walls is wider than ours; DD's wall occluders probably extend past the visible wall ends. This was left as is on purpose.
+
+## Editing (`mappie-doc/src/edit.rs`, `mappie/src/{select,pick,inspector}.rs`)
+
+- **User decisions (2026-11-02):** first tool = select/move/rotate/scale. The DD selection bug they mean is **"hard to deselect"**. Controls are **our own scheme** (Figma/Inkscape-like), not DD's.
+- **Model:** `ElementRef { kind, id }` (ids are unique per document). `Kind` = Tiles, Pattern, Path, Object, Wall, Portal, Light. Wall-attached portals belong to their wall (`pick::selectable`) and follow it via `Target::selected()`.
+- **Undo:** an `Edit` is a list of element-level changes (add/remove/replace at an index) on one level, applied in order and undone in reverse. `EditBuilder` applies and records. Live drags write via `Level::replace`, then record with `modified_from(start)`. `History::push_merging` folds inspector drags into one step. `History::state()` is compared with `OpenDoc::saved_state` for dirty tracking; settings sliders set `settings_changed` (they aren't undoable).
+- **After undo/redo**, the touched elements become the selection, which shows what changed. The selection clears on level switch and document open, and is pruned each frame against the filter and existing ids.
+- **Picking (`pick.rs`):** sprites hit-test against a CPU alpha mask (`GpuTexture::alpha`, first mip ≤128 px, threshold 64), so transparent margins click through. Order = renderer draw order (layer, kind, index), with light icons on top. Box-select needs the whole element inside (lights: their icon). The filter defaults to everything except floors (patterns), because floors cover the map and would make "click empty to deselect" fail.
+- **Renderer during edits:** `Renderer::update_level` rebuilds meshes and occluders only (no terrain re-upload). Lighting relights live while lights are dragged, otherwise on release.
+- **Controls:** listed in `app.rs` `CONTROLS` (Help menu). Click selects, Shift toggles, Alt+click cycles down the stack, dragging empty map box-selects, dragging moves (snaps to half cells by default; Ctrl inverts), Alt+drag moves a copy, corner handles scale uniformly (Alt: about the center), the round knob rotates (Shift: 15°). Esc cancels a drag or deselects; arrows nudge ⅛ cell (Shift: 1); R/Shift+R rotate 90°; F flips; Ctrl+D/Del/Ctrl+A. Panning is middle-drag or Space+drag (left-drag no longer pans); the wheel zooms.
+- **App:** Save (Ctrl+S) writes in place only for `.mappie`; otherwise it acts as Save As, never writing DD files. The window title shows • when dirty, and Open/Quit prompt about unsaved changes. The inspector (side panel) edits position/rotation/scale/layer/flags of one element, plus light range/intensity/colour/shadows.
+
+## Known gaps and differences from DD
+
+- **Not drawn yet:**
+  - Smart tilesets.
+  - Caves, water, roofs, text, shapes.
+  - 8-slot terrain.
+  - Wall end caps.
+  - `wall_shadow`.
+- **Cosmetic:**
+  - Wall texture u-phase: DD's `normalize_uv` behaviour is unknown. DD starts each corner with a whole block.
+  - DD darkens the floor near walls and objects.
+  - DD's object shadows are a uniform dark halo; ours are a directional soft silhouette. This difference is intentional.
+- **Lighting limits:**
+  - Shadow softness is one global setting, not per light.
+  - One bounce only.
+  - Lights can be moved and edited (inspector), but there's no tool to place new ones yet.
+- **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
+- **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
+- **Editing limits:** no tool yet for freestanding walls or for placing doors. The object tool places one at a time (no scatter/random rotation). Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall-attached portals can't be moved along their wall. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
+
+## Next up
+
+The room tool (item 13), object tool (item 14) and picker thumbnails (item 15) are done. Candidate next steps, in the user's order of use (ask): walls with portals (a door/window browser), terrain painting, placing lights, scatter options for objects (random turn/scale/flip). Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
+
+## Original editor plan (kept for reference)
+
+The approved plan order was shadows, then tilesets, then lighting (all done), then **editor features**. The two features the user named:
+
+1. **Search in the asset panels:** textures, portals, floors and walls. DD has no search, which is one of the user's main complaints.
+2. **Fix selection.** In DD, selected objects stay selected (partly mod-related).
+
+The editing foundation below is now built (see "Editing"); the asset browser and other tools are still to do:
+
+- **Selection model:**
+  - A selection set of `ElementId`s on the open document.
+  - Hit testing in world space using `Camera::screen_to_world`.
+  - Clear selection explicitly when tools switch, levels change or an undo runs.
+  - Draw a selection highlight.
+- **Undo/redo:** a command or snapshot history over `Document`.
+- **Asset browser panels:**
+  - A virtualized thumbnail grid with a search box, filtering by path, name and the pack's tags (`data/default.dungeondraft_tags`).
+  - Thumbnails need an async or lazy texture-loading path, separate from the level's `TextureCache`.
+- **Tools, in roughly the order the user uses them** (ask the user): select/move/rotate/scale objects, place objects, draw walls with portals, paint terrain, place lights.
+- **Relighting during edits:** after each edit that touches walls, portals or lights, call `Renderer::relight` (about 15 ms). Mesh rebuilds currently go through `load_level`. Incremental updates are only worth doing if that gets slow.
+
+Ask the user which tools matter most before going deep. The original plan was "editor tools one at a time, in the order you use them."
+
+## Roadmap after that
+
+- Fidelity: smart tilesets (work out the sheet layout from pack assets and DD behaviour), caves, water, 8-slot terrain, wall end caps, `normalize_uv` phase, `wall_shadow`.
+- Lighting extras: per-light softness, multiple bounces, lit export.
+- Export: PNG/WebP at chosen px-per-cell. Universal VTT export is probably wanted; ask first.
+- Performance on big maps: more objects, lazy texture loading, texture memory limits.
+
+## API gotchas (egui 0.37, eframe 0.37, wgpu 30, glam 0.34)
+
+- **egui/eframe:**
+  - `App::ui(&mut self, ui, frame)` replaces `update`.
+  - Panels are `egui::Panel::top/bottom/left(id).show(ui, …)`; use `CentralPanel::no_frame()` and `MenuBar::new().ui`.
+  - The keyboard check is `egui_wants_keyboard_input`.
+- **wgpu:**
+  - Pipeline layouts take `&[Option<&BindGroupLayout>]`, plus `immediate_size`.
+  - Pipelines need `multiview_mask`, and `VertexState.buffers` is `&[Option<VertexBufferLayout>]`.
+  - Samplers use `MipmapFilterMode`; colour attachments need `depth_slice`.
+  - Instances come from `InstanceDescriptor::new_without_display_handle_from_env()`; wait with `PollType::wait_indefinitely()`.
+  - `get_mapped_range` returns a `Result`.
+- **egui_kittest 0.37** (dev-dep, features eframe+wgpu): `Harness::builder().wgpu().build_eframe(..)` runs the real app headless with paint callbacks; the accessibility check must be off (unlabelled sliders). `consume_key` ignores extra Shift/Alt, so check Shift variants first.
+- **glam 0.34** has no `Mat4::orthographic_rh`, so the 2D projection is built by hand in `Camera`.
+- **naga `=30.0.1`** is pinned as a dev-dependency to validate shaders offline. Add new WGSL files to the validation test (`lighting::shader_sources()` chains the lighting shaders).
+- **clap:** use `value_delimiter = ','` for `--cells`; `num_args` breaks comma parsing.

@@ -14,6 +14,7 @@ use mappie_render::Renderer;
 
 use crate::app::App;
 use crate::pick::{self, Sprite};
+use crate::thumbs::Form;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -494,6 +495,48 @@ fn room_points_edit_floor_and_walls_together() {
 }
 
 #[test]
+fn room_pickers_show_pictures() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    key(&mut h, Modifiers::NONE, Key::B);
+    h.state_mut()
+        .room
+        .set_queries("marble tiles a black", "wall brick earthy a");
+    h.run_steps(2);
+    let find = |list: &[crate::room::Asset], name: &str| {
+        list.iter().find(|a| a.name == name).unwrap().path.clone()
+    };
+    let tile = find(&h.state().tilesets, "Marble Tiles A Black");
+    let wall = find(&h.state().wall_textures, "Wall Brick Earthy A");
+
+    h.get_by_label("Marble Tiles A Black").click();
+    h.get_by_label("Wall Brick Earthy A").click();
+    h.run_steps(2);
+    assert_eq!(h.state().room.tileset, tile);
+    assert_eq!(h.state().room.wall, wall);
+
+    // Pictures load in the background; walls come as readable strips.
+    for _ in 0..200 {
+        h.step();
+        let app = h.state_mut();
+        let tile_ready = app.thumbs.picture(&tile, Form::Thumb).is_some();
+        if tile_ready && app.thumbs.picture(&wall, Form::Strip).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.step();
+    let app = h.state_mut();
+    assert!(app.thumbs.picture(&tile, Form::Thumb).is_some());
+    let [w, h_px] = app.thumbs.picture(&wall, Form::Strip).unwrap().size();
+    assert_eq!(w / h_px, crate::thumbs::STRIP_ASPECT as usize);
+    h.state_mut().room.set_queries("", "");
+    h.run_steps(30);
+    shot(&mut h, "15-room-pickers");
+}
+
+#[test]
 fn room_tool_joins_and_cuts_rooms() {
     let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
         return;
@@ -652,7 +695,9 @@ fn object_tool_finds_places_and_picks_up() {
     for _ in 0..200 {
         h.step();
         let app = h.state_mut();
-        if app.thumbs.preview(&barrel).is_some() && app.thumbs.thumbnail(&barrel).is_some() {
+        if app.thumbs.preview(&barrel).is_some()
+            && app.thumbs.picture(&barrel, Form::Thumb).is_some()
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));

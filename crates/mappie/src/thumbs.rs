@@ -12,13 +12,24 @@ use mappie_assets::AssetLibrary;
 const THUMB: u32 = 128;
 /// Previews (what's about to be placed) are at most this big.
 const PREVIEW: u32 = 512;
+/// Strips are this many times as wide as they are tall.
+pub const STRIP_ASPECT: u32 = 4;
 /// Thumbnails kept once they scroll out of view, at most.
 const KEEP: usize = 3000;
+
+/// What a picture of an asset is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Form {
+    Thumb,
+    Preview,
+    /// The start of a long texture, such as a wall, at a readable height.
+    Strip,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     path: String,
-    max: u32,
+    form: Form,
 }
 
 struct Picture {
@@ -83,33 +94,34 @@ impl Thumbnails {
         }
     }
 
-    /// A thumbnail of `path`, or `None` while it loads (or if it can't).
-    pub fn thumbnail(&mut self, path: &str) -> Option<&TextureHandle> {
-        self.get(path, THUMB).map(|(t, _)| t)
+    /// A picture of `path` as `form`, or `None` while it loads (or if it
+    /// can't).
+    pub fn picture(&mut self, path: &str, form: Form) -> Option<&TextureHandle> {
+        self.get(path, form).map(|(t, _)| t)
     }
 
     /// A bigger picture of `path` with the texture's own size, or `None`
     /// while it loads.
     pub fn preview(&mut self, path: &str) -> Option<(&TextureHandle, Vec2)> {
-        match self.get(path, PREVIEW) {
+        match self.get(path, Form::Preview) {
             Some((t, Some(size))) => Some((t, size)),
             _ => None,
         }
     }
 
-    /// Whether `path`'s thumbnail failed to load.
-    pub fn failed(&self, path: &str) -> bool {
+    /// Whether `path`'s picture as `form` failed to load.
+    pub fn failed(&self, path: &str, form: Form) -> bool {
         let key = Key {
             path: path.to_owned(),
-            max: THUMB,
+            form,
         };
         matches!(self.slots.get(&key), Some(Slot::Failed))
     }
 
-    fn get(&mut self, path: &str, max: u32) -> Option<(&TextureHandle, Option<Vec2>)> {
+    fn get(&mut self, path: &str, form: Form) -> Option<(&TextureHandle, Option<Vec2>)> {
         let key = Key {
             path: path.to_owned(),
-            max,
+            form,
         };
         let frame = self.frame;
         match self.slots.get_mut(&key) {
@@ -146,7 +158,7 @@ impl Thumbnails {
         let mut queue = self.shared.queue.lock().unwrap();
         wanted.retain(|k| !queue.busy.contains(k) && !self.slots.contains_key(k));
         // Previews first, then thumbnails top to bottom.
-        wanted.sort_by_key(|k| k.max == PREVIEW);
+        wanted.sort_by_key(|k| k.form == Form::Preview);
         wanted.dedup();
         wanted.reverse();
         let changed = wanted != queue.wanted;
@@ -242,15 +254,21 @@ fn work(shared: &Shared, assets: &AssetLibrary, send: &mpsc::Sender<Loaded>, ctx
 }
 
 fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
-    let (image, size) = if key.max == PREVIEW {
-        let full = assets.load_image(&key.path).map_err(|e| e.to_string())?;
-        let size = Vec2::new(full.width() as f32, full.height() as f32);
-        (mappie_assets::shrink(full, key.max), Some(size))
-    } else {
-        let thumb = assets
-            .thumbnail(&key.path, key.max)
-            .map_err(|e| e.to_string())?;
-        (thumb, None)
+    let full = || assets.load_image(&key.path).map_err(|e| e.to_string());
+    let (image, size) = match key.form {
+        Form::Preview => {
+            let full = full()?;
+            let size = Vec2::new(full.width() as f32, full.height() as f32);
+            (mappie_assets::shrink(full, PREVIEW), Some(size))
+        }
+        // Packs' own thumbnails of long textures are too thin to see.
+        Form::Strip => (mappie_assets::strip(full()?, STRIP_ASPECT, THUMB), None),
+        Form::Thumb => {
+            let thumb = assets
+                .thumbnail(&key.path, THUMB)
+                .map_err(|e| e.to_string())?;
+            (thumb, None)
+        }
     };
     let image = ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
