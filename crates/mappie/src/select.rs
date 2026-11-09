@@ -7,6 +7,9 @@
 //! Double-clicking a tiled area or wall edits its points instead of its
 //! transform: drag a point to move it, double-click an edge to add one,
 //! and Delete removes the picked one.
+//!
+//! Doors and windows set in walls can be picked on their own; dragging one
+//! slides it along its wall, or onto another.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +17,7 @@ use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos
 use glam::Vec2;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
 use mappie_doc::points::{self, Vertex};
+use mappie_doc::portals::{self, Search};
 use mappie_doc::{Document, ElementId, Level};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
@@ -99,11 +103,62 @@ impl Target<'_> {
             }
         }
         for (i, p) in level.portals.iter().enumerate() {
-            if p.wall.is_some_and(|at| walls.contains(&at.wall)) {
+            let door = ElementRef {
+                kind: Kind::Portal,
+                id: p.id,
+            };
+            if !self.selection.contains(&door) && p.wall.is_some_and(|at| walls.contains(&at.wall))
+            {
                 out.push((i, Element::Portal(p.clone())));
             }
         }
         out
+    }
+
+    /// What moves as one rigid group: the selection, minus doors set in
+    /// walls that aren't moving with them.
+    fn rigid(&self) -> Vec<(usize, Element)> {
+        let mut out = self.selected();
+        let walls: BTreeSet<ElementId> = out
+            .iter()
+            .filter(|(_, e)| e.kind() == Kind::Wall)
+            .map(|(_, e)| e.id())
+            .collect();
+        out.retain(|(_, e)| match e {
+            Element::Portal(p) => p.wall.is_none_or(|at| walls.contains(&at.wall)),
+            _ => true,
+        });
+        out
+    }
+
+    /// Slides doors set in walls by `delta`, staying where they are if
+    /// they'd end up off the wall or in the way of another.
+    fn slide(&mut self, delta: Vec2) -> Changed {
+        let selected = self.selected();
+        let rigid: BTreeSet<ElementRef> = self.rigid().iter().map(|(_, e)| e.reference()).collect();
+        let mut b = EditBuilder::new(self.doc, self.level, "Nudge");
+        for (_, e) in selected {
+            let r = e.reference();
+            let Element::Portal(door) = e else { continue };
+            if door.wall.is_none() || rigid.contains(&r) {
+                continue;
+            }
+            let search = Search {
+                reach: delta.length(),
+                radius: door.radius,
+                snap: None,
+                ignore: Some(door.id),
+            };
+            let at = door.transform.position + delta;
+            if let Some(spot) = portals::find_spot(b.level(), at, search).filter(|s| s.fits) {
+                let flipped = portals::is_flipped(b.level(), &door);
+                let mut moved = door;
+                spot.seat(&mut moved, flipped);
+                b.modify(Element::Portal(moved));
+            }
+        }
+        let edit = b.finish();
+        self.commit(edit)
     }
 
     pub(crate) fn commit(&mut self, edit: Edit) -> Changed {
@@ -167,7 +222,10 @@ impl Target<'_> {
             }
             b.modify(room);
         }
-        *self.selection = copies;
+        // Doors set in a wall that isn't being copied have nowhere to go.
+        if !copies.is_empty() {
+            *self.selection = copies;
+        }
         let edit = b.finish();
         self.commit(edit)
     }
@@ -181,7 +239,7 @@ impl Target<'_> {
     }
 
     pub fn transform(&mut self, s: &Similarity, label: &str) -> Changed {
-        let selected = self.selected();
+        let selected = self.rigid();
         let mut b = EditBuilder::new(self.doc, self.level, label);
         for (_, e) in selected {
             b.modify(e.transformed(s));
@@ -190,15 +248,19 @@ impl Target<'_> {
         self.commit(edit)
     }
 
-    /// Mirrors selected objects left to right.
+    /// Mirrors selected objects left to right and turns selected doors to
+    /// face the other way.
     pub fn flip(&mut self) -> Changed {
         let selected = self.selected();
         let mut b = EditBuilder::new(self.doc, self.level, "Flip");
         for (_, mut e) in selected {
-            if let Element::Object(o) = &mut e {
-                o.mirror = !o.mirror;
-                b.modify(e);
+            let picked = self.selection.contains(&e.reference());
+            match &mut e {
+                Element::Object(o) => o.mirror = !o.mirror,
+                Element::Portal(p) if picked => p.turn_around(),
+                _ => continue,
             }
+            b.modify(e);
         }
         let edit = b.finish();
         self.commit(edit)
@@ -209,11 +271,25 @@ impl Target<'_> {
     }
 
     /// Drops selected elements that no longer exist, that `filter` hides,
-    /// or that go with something else (portals set in walls).
+    /// or that already go along with something selected (doors in a
+    /// selected wall or room).
     pub fn prune(&mut self, filter: Filter) {
         let level = &self.doc.levels[self.level];
+        let walls: BTreeSet<ElementId> = self
+            .selection
+            .iter()
+            .filter_map(|&r| match level.element(r)? {
+                Element::Wall(w) => Some(w.id),
+                Element::Tiles(t) => t.wall,
+                _ => None,
+            })
+            .collect();
         self.selection.retain(|&r| {
-            filter.allows(r.kind) && level.element(r).is_some_and(|e| pick::selectable(&e))
+            filter.allows(r.kind)
+                && level.element(r).is_some_and(|e| match e {
+                    Element::Portal(p) => !p.wall.is_some_and(|at| walls.contains(&at.wall)),
+                    _ => true,
+                })
         });
     }
 }
@@ -243,6 +319,10 @@ enum GestureKind {
     Move {
         anchor: Vec2,
         step: f32,
+    },
+    /// Slides a door set in a wall, `offset` from the pointer.
+    Slide {
+        offset: Vec2,
     },
     /// Drags one point, which started at `from`.
     Point {
@@ -356,7 +436,8 @@ impl SelectTool {
                         "Floor tiles. A room's tiles take its walls along when moved or deleted.",
                     ),
                     Kind::Portal => r.on_hover_text(
-                        "Freestanding doors and windows. Ones set in walls move with their wall.",
+                        "Doors and windows. Drag one set in a wall to slide it along; it \
+                         also moves with its wall.",
                     ),
                     _ => r,
                 };
@@ -393,7 +474,7 @@ impl SelectTool {
 
         let sel_box = |t: &Target| {
             let shapes: Vec<Shape> = t
-                .selected()
+                .rigid()
                 .iter()
                 .map(|(_, e)| Shape::of(e, cell, sprites))
                 .collect();
@@ -482,7 +563,8 @@ impl SelectTool {
                             .filter_map(|e| Some((level.index_of(e.reference())?, e)))
                             .collect()
                     }
-                    _ => t.selected(),
+                    GestureKind::Slide { .. } => t.selected(),
+                    _ => t.rigid(),
                 };
                 self.gesture = Some(Gesture {
                     kind,
@@ -535,7 +617,9 @@ impl SelectTool {
         // Cursor.
         if let Some(g) = &self.gesture {
             let icon = match g.kind {
-                GestureKind::Move { .. } | GestureKind::Point { .. } => CursorIcon::Grabbing,
+                GestureKind::Move { .. }
+                | GestureKind::Slide { .. }
+                | GestureKind::Point { .. } => CursorIcon::Grabbing,
                 GestureKind::Rotate { .. } => CursorIcon::Grabbing,
                 GestureKind::Scale { .. } => CursorIcon::Crosshair,
                 GestureKind::Marquee { .. } => CursorIcon::Default,
@@ -630,6 +714,7 @@ impl SelectTool {
             for (m, step) in [(Modifiers::SHIFT, cell), (Modifiers::NONE, cell / 8.0)] {
                 if key(m, k) {
                     changed.merge(t.transform(&Similarity::translate(dir * step), "Nudge"));
+                    changed.merge(t.slide(dir * step));
                 }
             }
         }
@@ -645,6 +730,30 @@ impl SelectTool {
         let snap = self.snap != modifiers.command;
         let s = match g.kind {
             GestureKind::Marquee { .. } => return Changed::default(),
+            GestureKind::Slide { offset } => {
+                let level = &mut t.doc.levels[t.level];
+                if let [(i, Element::Portal(door))] = g.start.as_slice() {
+                    let search = Search {
+                        reach: cell * crate::doors::REACH,
+                        radius: door.radius,
+                        snap: snap.then_some(cell * 0.5),
+                        ignore: Some(door.id),
+                    };
+                    // Stay at the last good spot until there's another.
+                    if let Some(spot) =
+                        portals::find_spot(level, p + offset, search).filter(|s| s.fits)
+                    {
+                        let flipped = portals::is_flipped(level, door);
+                        let mut moved = door.clone();
+                        spot.seat(&mut moved, flipped);
+                        level.replace(*i, Element::Portal(moved));
+                    }
+                }
+                return Changed {
+                    geometry: true,
+                    lighting: false,
+                };
+            }
             GestureKind::Point { vertex, from } => {
                 let mut to = from + p - g.press;
                 if snap {
@@ -724,7 +833,7 @@ impl SelectTool {
                 t.selection.extend(found);
                 return Changed::default();
             }
-            GestureKind::Move { .. } => "Move",
+            GestureKind::Move { .. } | GestureKind::Slide { .. } => "Move",
             GestureKind::Point { .. } => "Move point",
             GestureKind::Rotate { .. } => "Rotate",
             GestureKind::Scale { .. } => "Scale",
@@ -818,7 +927,8 @@ impl SelectTool {
         }
 
         // Transform box and handles.
-        let shapes: Vec<Shape> = selected
+        let shapes: Vec<Shape> = t
+            .rigid()
             .iter()
             .map(|(_, e)| Shape::of(e, cell, sprites))
             .collect();
@@ -942,6 +1052,19 @@ fn grab(
             t.selection.clear();
         }
         t.selection.insert(grabbed);
+    }
+    // A door set in a wall slides along it, unless its wall is moving too.
+    if let Some(Element::Portal(door)) = t.level().element(grabbed)
+        && door.wall.is_some()
+        && !t.rigid().iter().any(|(_, e)| e.reference() == grabbed)
+    {
+        *t.selection = [grabbed].into_iter().collect();
+        return (
+            GestureKind::Slide {
+                offset: door.transform.position - press,
+            },
+            changed,
+        );
     }
     // Alt-drag drags a copy, leaving the original behind.
     if modifiers.alt {
@@ -1232,12 +1355,47 @@ mod tests {
     }
 
     #[test]
-    fn doors_in_walls_cant_stay_selected() {
+    fn doors_go_with_a_selected_wall() {
         let (_, selection) = with_wall_selected(|t| {
             t.selection.insert(DOOR);
             t.prune(Filter::default());
         });
         assert_eq!(selection, Selection::from([WALL]));
+    }
+
+    #[test]
+    fn a_door_can_be_selected_without_its_wall() {
+        let (doc, selection) = with_selected(DOOR, |t| {
+            t.prune(Filter::default());
+            // Rotating and moving as a group leaves it set in its wall.
+            t.transform(&Similarity::translate(Vec2::new(0.0, 50.0)), "Move");
+            t.flip();
+        });
+        assert_eq!(selection, Selection::from([DOOR]));
+        let door = &doc.levels[0].portals[0];
+        assert_eq!(door.transform.position, Vec2::new(256.0, 0.0));
+        assert_eq!(door.transform.rotation, std::f32::consts::PI);
+    }
+
+    #[test]
+    fn nudged_doors_stay_on_their_wall() {
+        let (doc, _) = with_selected(DOOR, |t| {
+            t.slide(Vec2::new(32.0, 0.0));
+            // Nudging across the wall has nowhere to go.
+            t.slide(Vec2::new(0.0, 32.0));
+        });
+        let door = &doc.levels[0].portals[0];
+        assert_eq!(door.transform.position, Vec2::new(288.0, 0.0));
+        assert_eq!(door.wall.unwrap().wall, WALL.id);
+    }
+
+    #[test]
+    fn deleting_a_door_keeps_its_wall() {
+        let (doc, selection) = with_selected(DOOR, |t| {
+            t.delete();
+        });
+        assert!(selection.is_empty() && doc.levels[0].portals.is_empty());
+        assert_eq!(doc.levels[0].walls.len(), 1);
     }
 
     #[test]

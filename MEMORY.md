@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: room picker thumbnails (item 15).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: door tool (item 16).
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 87 tests; includes naga validation of every WGSL shader
+cargo test                       # 97 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -142,6 +142,13 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Floors are a 64-pt thumbnail grid. Walls are rows with a picture and name, because wall textures are about 25:1 (e.g. 2112×85): whole, they'd be a 2-pixel line in a cell, and packs' own thumbnails are as thin.
    - `thumbs::Form` = Thumb / Preview / Strip. A strip is the first part of the full texture, cut to 4:1 at full height (`mappie_assets::strip`) and shrunk to 128 px wide.
    - Each picker shows the current choice in a highlighted row above its search box, so it's visible even when scrolled away.
+
+16. **Door tool.** Tools: Select (V) / Room (B) / Object (O) / Door (D).
+   - Browser: `objects::AssetBrowser` (search, tag combo, grid) over `Catalog::new(lib, "portals")` (698 items with the samples); the object tool uses the same one. Both catalogs come from one background job.
+   - Placing (`mappie/src/doors.rs`, `mappie-doc/src/portals.rs`): the preview snaps to the nearest wall within 1 cell, turns with it, and snaps along it to half cells (Ctrl inverts) by world position on the axis the wall mostly runs along. Red preview = doesn't fit. Openings stay on one segment and can't overlap (touching is fine), and stay 32 units back from corners if the segment has room. F flips; Alt+click picks up a door.
+   - **Width:** `radius` = texture width / 2. Holds for every door in both sample maps (e.g. 369 px → 184.5), so it's taken as what DD does.
+   - **Closed by default** only for files named door (not frames); windows, frames, portcullises and thresholds start open, matching the samples. Choosing an asset sets it; the panel's "Closed" checkbox overrides.
+   - Wall-set doors are now selectable (`pick::selectable` is gone). A door in a selected wall or room is pruned from the selection, since it goes along anyway. `Target::rigid()` = what moves as a group, leaving out doors whose wall isn't moving. Dragging a lone door is `GestureKind::Slide` (can hop to another wall within 1 cell; stays at its last good spot otherwise); arrows nudge it along the wall; F turns it around (selected doors only, not doors that came with a wall); Delete takes only the door. No transform box for lone doors. Inspector: wall-set doors show only "Closed"; groups of portals share "Closed".
 
 ## Format knowledge (learned the hard way)
 
@@ -260,11 +267,11 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - Lights can be moved and edited (inspector), but there's no tool to place new ones yet.
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
-- **Editing limits:** no tool yet for freestanding walls or for placing doors. The object tool places one at a time (no scatter/random rotation). Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall-attached portals can't be moved along their wall. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
+- **Editing limits:** no tool yet for freestanding walls or for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). The object tool places one at a time (no scatter/random rotation). Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
 
 ## Next up
 
-The room tool (item 13), object tool (item 14) and picker thumbnails (item 15) are done. Candidate next steps, in the user's order of use (ask): walls with portals (a door/window browser), terrain painting, placing lights, scatter options for objects (random turn/scale/flip). Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
+The room tool (item 13), object tool (item 14) picker thumbnails (item 15) and the door tool (item 16) are done. Candidate next steps, in the user's order of use (ask): terrain painting, placing lights, scatter options for objects (random turn/scale/flip). Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
 
 ## Original editor plan (kept for reference)
 

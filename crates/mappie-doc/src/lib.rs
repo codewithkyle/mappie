@@ -11,6 +11,7 @@ mod color;
 pub mod edit;
 mod import;
 pub mod points;
+pub mod portals;
 pub mod rooms;
 mod tiles;
 

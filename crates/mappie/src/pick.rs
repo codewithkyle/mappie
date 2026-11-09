@@ -242,12 +242,6 @@ fn order(level: &Level, kind: Kind, index: usize) -> (i32, u8, usize) {
     (layer, kind_order, index)
 }
 
-/// Whether the select tool handles this element. Portals set in a wall
-/// belong to the wall.
-pub fn selectable(e: &Element) -> bool {
-    !matches!(e, Element::Portal(p) if p.wall.is_some())
-}
-
 /// Every selectable element of the allowed kinds, with its draw order.
 fn candidates(level: &Level, filter: Filter) -> impl Iterator<Item = ((i32, u8, usize), Element)> {
     Kind::ALL
@@ -256,7 +250,7 @@ fn candidates(level: &Level, filter: Filter) -> impl Iterator<Item = ((i32, u8, 
         .flat_map(move |k| {
             (0..level.len_of(k)).filter_map(move |i| {
                 let e = level.element_at(k, i)?;
-                selectable(&e).then(|| (order(level, k, i), e))
+                Some((order(level, k, i), e))
             })
         })
 }

@@ -18,19 +18,19 @@ use crate::viewport::View;
 /// Where new objects go unless another layer is picked (DD's "User Layer 1").
 const DEFAULT_LAYER: i32 = 100;
 
-/// An object asset the browser offers.
+/// An asset the browser offers.
 pub struct ObjectAsset {
     pub path: AssetPath,
     /// File name without extension, underscores as spaces.
     pub name: String,
-    /// Folders under `textures/objects`, e.g. "Furniture › Tables".
+    /// Folders under the catalog's own, e.g. "Furniture › Tables".
     pub folder: String,
     pack: usize,
     /// Lowercase name, folder, pack and tags, for searching.
     hay: String,
 }
 
-/// Every object asset in the loaded packs, with their tags.
+/// Every asset of one sort in the loaded packs, with their tags.
 pub struct Catalog {
     pub assets: Vec<ObjectAsset>,
     pack_names: Vec<String>,
@@ -39,10 +39,12 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn new(lib: &AssetLibrary) -> Self {
+    /// The assets in `/textures/<folder>/` of every pack.
+    pub fn new(lib: &AssetLibrary, folder: &str) -> Self {
+        let root = format!("/textures/{folder}/");
         let mut found: Vec<(usize, &str)> = lib
             .textures()
-            .filter(|(p, _)| p.contains("/textures/objects/"))
+            .filter(|(p, _)| p.contains(&root))
             .map(|(p, pack)| (pack, p))
             .collect();
         found.sort_unstable();
@@ -77,9 +79,7 @@ impl Catalog {
             .iter()
             .zip(&tag_names)
             .map(|(&(pack, path), tags)| {
-                let rest = path
-                    .split_once("/textures/objects/")
-                    .map_or(path, |(_, r)| r);
+                let rest = path.split_once(&root).map_or(path, |(_, r)| r);
                 let (folder, file) = rest.rsplit_once('/').unwrap_or(("", rest));
                 let name = file
                     .rsplit_once('.')
@@ -122,36 +122,25 @@ impl Catalog {
     }
 }
 
-pub struct ObjectTool {
-    /// What clicking the map places.
-    pub chosen: Option<AssetPath>,
-    pub scale: f32,
-    /// Radians, clockwise.
-    pub rotation: f32,
-    pub mirror: bool,
-    pub layer: i32,
-    pub shadow: bool,
-    /// Snap to half cells. Ctrl inverts it.
-    pub snap: bool,
+/// A search box, tag filter and thumbnail grid over a [`Catalog`].
+pub struct AssetBrowser {
+    id: &'static str,
+    /// What the catalog holds, for the count.
+    noun: &'static str,
     query: String,
     tag: Option<usize>,
     /// Search results and what they were for.
     matches: Vec<u32>,
     searched: Option<(String, Option<usize>)>,
-    /// Scroll the browser to the chosen asset next frame.
+    /// Scroll to the chosen asset next frame.
     reveal: bool,
 }
 
-impl Default for ObjectTool {
-    fn default() -> Self {
+impl AssetBrowser {
+    pub fn new(id: &'static str, noun: &'static str) -> Self {
         Self {
-            chosen: None,
-            scale: 1.0,
-            rotation: 0.0,
-            mirror: false,
-            layer: DEFAULT_LAYER,
-            shadow: true,
-            snap: false,
+            id,
+            noun,
             query: String::new(),
             tag: None,
             matches: Vec::new(),
@@ -159,12 +148,15 @@ impl Default for ObjectTool {
             reveal: false,
         }
     }
-}
 
-impl ObjectTool {
     #[cfg(test)]
     pub fn set_query(&mut self, query: &str) {
         self.query = query.to_owned();
+    }
+
+    /// Shows the chosen asset next frame, even if the search hides it.
+    pub fn reveal(&mut self) {
+        self.reveal = true;
     }
 
     /// Search results, as indices into the catalog.
@@ -177,17 +169,13 @@ impl ObjectTool {
         &self.matches
     }
 
-    pub fn options_ui(
+    pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         catalog: &Catalog,
         thumbs: &mut Thumbnails,
-        level: &Level,
+        chosen: &mut Option<AssetPath>,
     ) {
-        ui.weak(
-            "Pick an object, then click the map to place it. R / Shift+R turn it, \
-             F flips it, Alt+click an object on the map to pick it up.",
-        );
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Search names, folders, packs, tags")
@@ -199,7 +187,7 @@ impl ObjectTool {
                     format!("{name} ({})", held.len())
                 })
         };
-        egui::ComboBox::from_id_salt("object tag")
+        egui::ComboBox::from_id_salt((self.id, "tag"))
             .width(ui.available_width())
             .selected_text(tag_name(self.tag))
             .height(400.0)
@@ -211,21 +199,111 @@ impl ObjectTool {
             });
         // Show what was picked up off the map, even if the search hides it.
         if self.reveal
-            && let Some(chosen) = self.chosen.clone()
+            && let Some(path) = chosen.clone()
             && !self
                 .matches(catalog)
                 .iter()
-                .any(|&i| catalog.assets[i as usize].path == chosen)
+                .any(|&i| catalog.assets[i as usize].path == path)
         {
             self.query.clear();
             self.tag = None;
         }
         let count = self.matches(catalog).len();
         ui.weak(match count {
-            1 => "1 object".to_owned(),
-            n => format!("{n} objects"),
+            1 => format!("1 {}", self.noun),
+            n => format!("{n} {}s", self.noun),
         });
-        self.browser(ui, catalog, thumbs);
+        self.grid(ui, catalog, thumbs, chosen);
+    }
+
+    /// The search results as a grid of thumbnails; clicking one chooses it.
+    fn grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        catalog: &Catalog,
+        thumbs: &mut Thumbnails,
+        chosen: &mut Option<AssetPath>,
+    ) {
+        let matches = std::mem::take(&mut self.matches);
+        let columns = browser::columns(ui);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(self.id)
+            .max_height(6.0 * (CELL + GAP))
+            .auto_shrink([false, true]);
+        if std::mem::take(&mut self.reveal)
+            && let Some(at) = chosen.as_ref().and_then(|p| {
+                matches
+                    .iter()
+                    .position(|&i| catalog.assets[i as usize].path == *p)
+            })
+        {
+            scroll = scroll.vertical_scroll_offset((at / columns) as f32 * (CELL + GAP));
+        }
+        let mut clicked = None;
+        browser::grid(ui, scroll, &matches, columns, |ui, &i| {
+            let asset = &catalog.assets[i as usize];
+            let on = chosen.as_ref() == Some(&asset.path);
+            let response = browser::cell(ui, &asset.path, &asset.name, thumbs, on);
+            if response
+                .on_hover_ui(|ui| {
+                    ui.strong(&asset.name);
+                    ui.label(&asset.folder);
+                    ui.weak(catalog.pack_name(asset));
+                })
+                .clicked()
+            {
+                clicked = Some(asset.path.clone());
+            }
+        });
+        self.matches = matches;
+        if clicked.is_some() {
+            *chosen = clicked;
+        }
+    }
+}
+
+pub struct ObjectTool {
+    pub browser: AssetBrowser,
+    /// What clicking the map places.
+    pub chosen: Option<AssetPath>,
+    pub scale: f32,
+    /// Radians, clockwise.
+    pub rotation: f32,
+    pub mirror: bool,
+    pub layer: i32,
+    pub shadow: bool,
+    /// Snap to half cells. Ctrl inverts it.
+    pub snap: bool,
+}
+
+impl Default for ObjectTool {
+    fn default() -> Self {
+        Self {
+            browser: AssetBrowser::new("objects", "object"),
+            chosen: None,
+            scale: 1.0,
+            rotation: 0.0,
+            mirror: false,
+            layer: DEFAULT_LAYER,
+            shadow: true,
+            snap: false,
+        }
+    }
+}
+
+impl ObjectTool {
+    pub fn options_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        catalog: &Catalog,
+        thumbs: &mut Thumbnails,
+        level: &Level,
+    ) {
+        ui.weak(
+            "Pick an object, then click the map to place it. R / Shift+R turn it, \
+             F flips it, Alt+click an object on the map to pick it up.",
+        );
+        self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
 
         ui.separator();
         match self
@@ -270,45 +348,6 @@ impl ObjectTool {
             ui.checkbox(&mut self.snap, "Snap")
                 .on_hover_text("Snap to half grid cells. Hold Ctrl to invert.");
         });
-    }
-
-    /// The search results as a grid of thumbnails; clicking one chooses it.
-    fn browser(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
-        let matches = std::mem::take(&mut self.matches);
-        let columns = browser::columns(ui);
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt("objects")
-            .max_height(6.0 * (CELL + GAP))
-            .auto_shrink([false, true]);
-        if std::mem::take(&mut self.reveal)
-            && let Some(at) = self.chosen.as_ref().and_then(|p| {
-                matches
-                    .iter()
-                    .position(|&i| catalog.assets[i as usize].path == *p)
-            })
-        {
-            scroll = scroll.vertical_scroll_offset((at / columns) as f32 * (CELL + GAP));
-        }
-        let mut chosen = None;
-        browser::grid(ui, scroll, &matches, columns, |ui, &i| {
-            let asset = &catalog.assets[i as usize];
-            let on = self.chosen.as_ref() == Some(&asset.path);
-            let response = browser::cell(ui, &asset.path, &asset.name, thumbs, on);
-            if response
-                .on_hover_ui(|ui| {
-                    ui.strong(&asset.name);
-                    ui.label(&asset.folder);
-                    ui.weak(catalog.pack_name(asset));
-                })
-                .clicked()
-            {
-                chosen = Some(asset.path.clone());
-            }
-        });
-        self.matches = matches;
-        if chosen.is_some() {
-            self.chosen = chosen;
-        }
     }
 
     /// Handles input over the map and shows what's about to be placed.
@@ -439,7 +478,7 @@ impl ObjectTool {
         self.mirror = o.mirror;
         self.layer = o.layer;
         self.shadow = o.shadow;
-        self.reveal = true;
+        self.browser.reveal();
     }
 }
 

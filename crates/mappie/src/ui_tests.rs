@@ -537,6 +537,104 @@ fn room_pickers_show_pictures() {
 }
 
 #[test]
+fn door_tool_sets_doors_in_walls() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let level = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level].clone()
+    };
+    let start = level(&h);
+    key(&mut h, Modifiers::NONE, Key::D);
+    assert_eq!(h.state().tool, crate::app::Tool::Door);
+    for _ in 0..500 {
+        h.step();
+        if h.state().door_catalog.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.state_mut()
+        .doors
+        .browser
+        .set_query("door wood dark k1 1x1");
+    h.run_steps(2);
+    let app = h.state_mut();
+    let catalog = app.door_catalog.as_ref().unwrap();
+    assert!(catalog.assets.len() > 500, "{}", catalog.assets.len());
+    let matches = app.doors.browser.matches(catalog).to_vec();
+    let name = matches
+        .iter()
+        .map(|&i| catalog.assets[i as usize].name.clone())
+        .find(|n| n == "Door Wood Dark K1 1x1")
+        .unwrap();
+    h.get_by_label(&name).click();
+    h.run_steps(2);
+    let door = h.state().doors.chosen.clone().unwrap();
+    assert!(h.state().doors.closed);
+
+    // The clear stretch of the room's east wall, south of its door.
+    let wall = start.walls[0].clone();
+    let (a, b) = (wall.points[3], wall.points[0]);
+    let spot = Vec2::new(a.x, 4770.0);
+    let view = h.state().viewport.last_view.unwrap();
+    let screen = view.to_screen(spot);
+    h.hover_at(screen);
+    for _ in 0..300 {
+        h.step();
+        if h.state_mut().thumbs.preview(&door).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(2);
+    shot(&mut h, "16-door-preview");
+
+    // Clicking sets it in the wall, as wide as its art, and selects it.
+    click(&mut h, screen, Modifiers::NONE);
+    let placed = level(&h);
+    assert_eq!(placed.portals.len(), start.portals.len() + 1);
+    let new = placed.portals.last().unwrap().clone();
+    assert_eq!(new.texture, door);
+    assert_eq!(new.radius, 128.0);
+    assert!(new.closed);
+    assert_eq!(new.wall.unwrap().wall, wall.id);
+    let along = (b - a).normalize();
+    assert!((new.transform.position - a).perp_dot(along).abs() < 0.01);
+    let r = ElementRef {
+        kind: Kind::Portal,
+        id: new.id,
+    };
+    assert_eq!(selection(&h), [r]);
+
+    // In the select tool, dragging it slides it along the wall, even when
+    // the pointer wanders off the wall.
+    key(&mut h, Modifiers::NONE, Key::V);
+    let shift = along * 128.0 + along.perp() * 40.0;
+    drag(
+        &mut h,
+        view.to_screen(new.transform.position),
+        view.to_screen(new.transform.position + shift),
+    );
+    let slid = level(&h).portals.last().unwrap().clone();
+    // It stops short of the corner.
+    assert_eq!(slid.transform.position, Vec2::new(a.x, 4832.0));
+    assert_eq!(selection(&h), [r]);
+    shot(&mut h, "17-door-slid");
+
+    // F turns it around where it is, and Delete takes only the door.
+    key(&mut h, Modifiers::NONE, Key::F);
+    let turned = level(&h).portals.last().unwrap().clone();
+    assert_eq!(turned.transform.position, slid.transform.position);
+    assert_eq!(turned.direction, slid.direction.map(|d| -d));
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    let gone = level(&h);
+    assert_eq!(gone.portals, start.portals);
+    assert_eq!(gone.walls, start.walls);
+}
+
+#[test]
 fn room_tool_joins_and_cuts_rooms() {
     let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
         return;
@@ -672,12 +770,13 @@ fn object_tool_finds_places_and_picks_up() {
     }
     h.state_mut()
         .objects
+        .browser
         .set_query("barrel wood light water clear a1");
     h.run_steps(2);
     let app = h.state_mut();
     let catalog = app.catalog.as_ref().unwrap();
     assert!(catalog.assets.len() > 100_000, "{}", catalog.assets.len());
-    let matches = app.objects.matches(catalog).to_vec();
+    let matches = app.objects.browser.matches(catalog).to_vec();
     let [barrel] = matches.as_slice() else {
         panic!("{matches:?}")
     };

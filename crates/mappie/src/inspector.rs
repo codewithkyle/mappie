@@ -101,7 +101,10 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 ui.end_row();
             }
             Element::Portal(p) => {
-                transform(ui, &mut p.transform, cell, &mut n);
+                // Ones in walls go where their wall says; drag to slide them.
+                if p.wall.is_none() {
+                    transform(ui, &mut p.transform, cell, &mut n);
+                }
                 ui.label("Closed");
                 n.note(ui.checkbox(&mut p.closed, ""), "Edit closed");
                 ui.end_row();
@@ -158,6 +161,7 @@ enum Toggle {
     Flipped,
     Shadow,
     BlocksLight,
+    Closed,
 }
 
 impl Toggle {
@@ -166,7 +170,8 @@ impl Toggle {
         match kind {
             Kind::Object => &[Toggle::Flipped, Toggle::Shadow, Toggle::BlocksLight],
             Kind::Path | Kind::Wall => &[Toggle::BlocksLight],
-            Kind::Tiles | Kind::Pattern | Kind::Portal | Kind::Light => &[],
+            Kind::Portal => &[Toggle::Closed],
+            Kind::Tiles | Kind::Pattern | Kind::Light => &[],
         }
     }
 
@@ -175,6 +180,7 @@ impl Toggle {
             Toggle::Flipped => "Flipped",
             Toggle::Shadow => "Shadow",
             Toggle::BlocksLight => "Blocks light",
+            Toggle::Closed => "Closed",
         }
     }
 
@@ -183,6 +189,7 @@ impl Toggle {
             Toggle::Flipped => "Flip",
             Toggle::Shadow => "Edit shadow",
             Toggle::BlocksLight => "Edit light blocking",
+            Toggle::Closed => "Edit closed",
         }
     }
 
@@ -193,6 +200,7 @@ impl Toggle {
             (Toggle::BlocksLight, Element::Object(o)) => Some(&mut o.block_light),
             (Toggle::BlocksLight, Element::Path(p)) => Some(&mut p.block_light),
             (Toggle::BlocksLight, Element::Wall(w)) => Some(&mut w.block_light),
+            (Toggle::Closed, Element::Portal(p)) => Some(&mut p.closed),
             _ => None,
         }
     }

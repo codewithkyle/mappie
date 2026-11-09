@@ -11,9 +11,9 @@ use mappie_doc::{Color, Document};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
+use crate::doors::DoorTool;
 use crate::inspector;
 use crate::objects::{Catalog, ObjectTool};
-use crate::pick;
 use crate::pick::Sprite;
 use crate::room::{Asset, RoomTool, room_assets};
 use crate::select::{Changed, SelectTool, Selection, Target};
@@ -33,12 +33,14 @@ pub struct App {
     pub(crate) select: SelectTool,
     pub(crate) room: RoomTool,
     pub(crate) objects: ObjectTool,
+    pub(crate) doors: DoorTool,
     /// Floor tilesets and wall textures the room tool offers.
     pub(crate) tilesets: Vec<Asset>,
     pub(crate) wall_textures: Vec<Asset>,
-    /// Object assets, gathered in the background at startup.
+    /// Object and door assets, gathered in the background at startup.
     pub(crate) catalog: Option<Catalog>,
-    catalog_job: Option<std::thread::JoinHandle<Catalog>>,
+    pub(crate) door_catalog: Option<Catalog>,
+    catalog_job: Option<std::thread::JoinHandle<(Catalog, Catalog)>>,
     pub(crate) thumbs: Thumbnails,
     /// Waiting on the unsaved-changes prompt before doing this.
     confirm: Option<Pending>,
@@ -79,13 +81,15 @@ pub(crate) enum Tool {
     Select,
     Room,
     Object,
+    Door,
 }
 
 /// Each tool with its name and shortcut key.
-const TOOLS: [(Tool, &str, &str); 3] = [
+const TOOLS: [(Tool, &str, &str); 4] = [
     (Tool::Select, "Select", "V"),
     (Tool::Room, "Room", "B"),
     (Tool::Object, "Object", "O"),
+    (Tool::Door, "Door", "D"),
 ];
 
 /// Something that discards the open document once unsaved changes are
@@ -120,7 +124,12 @@ impl App {
         let thumbs = Thumbnails::new(assets.clone(), cc.egui_ctx.clone());
         let catalog_job = {
             let assets = assets.clone();
-            std::thread::spawn(move || Catalog::new(&assets))
+            std::thread::spawn(move || {
+                (
+                    Catalog::new(&assets, "objects"),
+                    Catalog::new(&assets, "portals"),
+                )
+            })
         };
         let mut app = Self {
             render_state,
@@ -134,9 +143,11 @@ impl App {
             select: SelectTool::default(),
             room: RoomTool::default(),
             objects: ObjectTool::default(),
+            doors: DoorTool::default(),
             tilesets,
             wall_textures,
             catalog: None,
+            door_catalog: None,
             catalog_job: Some(catalog_job),
             thumbs,
             confirm: None,
@@ -254,7 +265,7 @@ impl App {
             let level = &open.doc.levels[self.level];
             open.selection = touched
                 .into_iter()
-                .filter(|&r| level.element(r).is_some_and(|e| pick::selectable(&e)))
+                .filter(|&r| level.element(r).is_some())
                 .collect();
         }
     }
@@ -597,16 +608,9 @@ impl App {
             }
             Tool::Object => {
                 ui.strong("Object");
-                if self.catalog.is_none()
-                    && let Some(job) = self.catalog_job.take_if(|j| j.is_finished())
-                {
-                    self.catalog = job.join().ok();
-                }
+                self.collect_catalogs();
                 let Some(catalog) = &self.catalog else {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak("Gathering objects from the packs…");
-                    });
+                    gathering(ui);
                     return;
                 };
                 let Some(open) = &self.doc else { return };
@@ -614,10 +618,29 @@ impl App {
                 self.objects
                     .options_ui(ui, catalog, &mut self.thumbs, level);
             }
+            Tool::Door => {
+                ui.strong("Door");
+                self.collect_catalogs();
+                let Some(catalog) = &self.door_catalog else {
+                    gathering(ui);
+                    return;
+                };
+                self.doors.options_ui(ui, catalog, &mut self.thumbs);
+            }
         }
         self.lighting_section(ui);
         self.shadow_section(ui);
         self.packs_section(ui);
+    }
+
+    /// Takes in the catalogs once the background job has made them.
+    fn collect_catalogs(&mut self) {
+        if let Some(job) = self.catalog_job.take_if(|j| j.is_finished())
+            && let Ok((objects, doors)) = job.join()
+        {
+            self.catalog = Some(objects);
+            self.door_catalog = Some(doors);
+        }
     }
 
     /// Map-wide object shadow settings; edits re-render live.
@@ -905,6 +928,15 @@ impl eframe::App for App {
                         &sprites,
                         &mut self.thumbs,
                     ),
+                    Tool::Door => self.doors.ui(
+                        ui,
+                        &response,
+                        &view,
+                        panning,
+                        &mut target,
+                        &sprites,
+                        &mut self.thumbs,
+                    ),
                 }
             })
             .inner;
@@ -960,9 +992,17 @@ impl App {
     }
 }
 
+/// Shown while the asset catalogs are still being made.
+fn gathering(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.weak("Gathering assets from the packs…");
+    });
+}
+
 /// Shown under Help.
 const CONTROLS: &[(&str, &str)] = &[
-    ("V / B / O", "Select / Room / Object tool"),
+    ("V / B / O / D", "Select / Room / Object / Door tool"),
     ("Room: drag", "Draw a rectangular room"),
     (
         "Room: click corners",
@@ -978,11 +1018,19 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Object: R / Shift+R, F", "Turn it 90° / −90°, flip it"),
     ("Object: Alt+click", "Pick up an object's look from the map"),
     ("Object: Esc", "Back to Select"),
+    ("Door: click a wall", "Set the chosen door or window there"),
+    ("Door: F", "Face it the other way"),
+    ("Door: Alt+click", "Pick up a door from the map"),
+    ("Door: Esc", "Back to Select"),
     ("Click", "Select"),
     ("Shift+click", "Add to / remove from selection"),
     ("Alt+click", "Select the next thing down"),
     ("Drag empty map", "Box-select (Shift adds)"),
     ("Drag", "Move (Ctrl toggles snapping)"),
+    (
+        "Drag a door in a wall",
+        "Slide it along, or onto another wall",
+    ),
     ("Double-click room or wall", "Edit its points"),
     ("Double-click edge", "Add a point (while editing points)"),
     ("Alt+drag", "Move a copy"),
@@ -991,7 +1039,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Esc", "Cancel drag / stop editing points / deselect"),
     ("Arrows", "Nudge ⅛ cell (Shift: 1 cell)"),
     ("R / Shift+R", "Rotate 90° / −90°"),
-    ("F", "Flip objects"),
+    ("F", "Flip objects, turn doors around"),
     ("Ctrl+D", "Duplicate"),
     ("Del", "Delete (the picked point, while editing points)"),
     ("Ctrl+A", "Select all"),
