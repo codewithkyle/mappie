@@ -635,6 +635,91 @@ fn door_tool_sets_doors_in_walls() {
 }
 
 #[test]
+fn light_tool_places_and_picks_up_lights() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let lights = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level]
+            .lights
+            .clone()
+    };
+    let start = lights(&h);
+    key(&mut h, Modifiers::NONE, Key::L);
+    assert_eq!(h.state().tool, crate::app::Tool::Light);
+    for _ in 0..500 {
+        h.step();
+        if h.state().light_catalog.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let catalog = h.state().light_catalog.as_ref().unwrap();
+    assert!(catalog.assets.len() > 50, "{}", catalog.assets.len());
+    let shape = h.state().lights.chosen.clone().unwrap();
+    assert!(catalog.assets.iter().any(|a| a.path == shape));
+
+    // The preview loads in the background.
+    let view = h.state().viewport.last_view.unwrap();
+    let spot = Pos2::new(900.0, 450.0);
+    h.hover_at(spot);
+    for _ in 0..300 {
+        h.step();
+        if h.state_mut().thumbs.preview(&shape).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(2);
+    shot(&mut h, "18-light-preview");
+
+    // Clicking places one with the tool's settings, and selects it.
+    click(&mut h, spot, Modifiers::NONE);
+    let placed = lights(&h);
+    assert_eq!(placed.len(), start.len() + 1);
+    let first = placed.last().unwrap().clone();
+    assert!(first.position.distance(view.to_world(spot)) < 0.01);
+    assert_eq!((first.range, first.intensity), (5.0, 1.0));
+    assert_eq!(first.texture, shape);
+    assert!(first.shadows);
+    assert_eq!(
+        selection(&h),
+        [ElementRef {
+            kind: Kind::Light,
+            id: first.id,
+        }]
+    );
+    // With the pointer off the map, what shows is the real lighting.
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "19-light-placed");
+
+    // Dragging places one at the start of the drag, reaching the end.
+    let (from, to) = (Pos2::new(700.0, 300.0), Pos2::new(800.0, 300.0));
+    drag(&mut h, from, to);
+    let dragged = lights(&h).last().unwrap().clone();
+    assert_eq!(lights(&h).len(), start.len() + 2);
+    assert!(dragged.position.distance(view.to_world(from)) < 0.01);
+    let cell = 256.0;
+    let reach = view.to_world(from).distance(view.to_world(to)) / cell;
+    assert!((dragged.range - reach).abs() < 0.2, "{}", dragged.range);
+
+    // Alt+click picks up an existing light's settings.
+    let old = &start[0];
+    click(&mut h, view.to_screen(old.position), Modifiers::ALT);
+    assert_eq!(lights(&h).len(), start.len() + 2);
+    let tool = &h.state().lights;
+    assert_eq!((tool.range, tool.color), (old.range, old.color));
+    assert_eq!(tool.chosen.as_ref(), Some(&old.texture));
+
+    // Undo takes each one back off.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(lights(&h), start);
+}
+
+#[test]
 fn room_tool_joins_and_cuts_rooms() {
     let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
         return;

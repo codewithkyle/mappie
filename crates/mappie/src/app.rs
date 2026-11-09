@@ -13,6 +13,7 @@ use mappie_render::{LoadReport, Renderer, ViewOptions};
 use crate::Args;
 use crate::doors::DoorTool;
 use crate::inspector;
+use crate::lights::LightTool;
 use crate::objects::{Catalog, ObjectTool};
 use crate::pick::Sprite;
 use crate::room::{Asset, RoomTool, room_assets};
@@ -34,13 +35,15 @@ pub struct App {
     pub(crate) room: RoomTool,
     pub(crate) objects: ObjectTool,
     pub(crate) doors: DoorTool,
+    pub(crate) lights: LightTool,
     /// Floor tilesets and wall textures the room tool offers.
     pub(crate) tilesets: Vec<Asset>,
     pub(crate) wall_textures: Vec<Asset>,
-    /// Object and door assets, gathered in the background at startup.
+    /// Object, door and light assets, gathered in the background at startup.
     pub(crate) catalog: Option<Catalog>,
     pub(crate) door_catalog: Option<Catalog>,
-    catalog_job: Option<std::thread::JoinHandle<(Catalog, Catalog)>>,
+    pub(crate) light_catalog: Option<Catalog>,
+    catalog_job: Option<std::thread::JoinHandle<(Catalog, Catalog, Catalog)>>,
     pub(crate) thumbs: Thumbnails,
     /// Waiting on the unsaved-changes prompt before doing this.
     confirm: Option<Pending>,
@@ -82,14 +85,16 @@ pub(crate) enum Tool {
     Room,
     Object,
     Door,
+    Light,
 }
 
 /// Each tool with its name and shortcut key.
-const TOOLS: [(Tool, &str, &str); 4] = [
+const TOOLS: [(Tool, &str, &str); 5] = [
     (Tool::Select, "Select", "V"),
     (Tool::Room, "Room", "B"),
     (Tool::Object, "Object", "O"),
     (Tool::Door, "Door", "D"),
+    (Tool::Light, "Light", "L"),
 ];
 
 /// Something that discards the open document once unsaved changes are
@@ -128,6 +133,7 @@ impl App {
                 (
                     Catalog::new(&assets, "objects"),
                     Catalog::new(&assets, "portals"),
+                    Catalog::new(&assets, "lights"),
                 )
             })
         };
@@ -144,10 +150,12 @@ impl App {
             room: RoomTool::default(),
             objects: ObjectTool::default(),
             doors: DoorTool::default(),
+            lights: LightTool::default(),
             tilesets,
             wall_textures,
             catalog: None,
             door_catalog: None,
+            light_catalog: None,
             catalog_job: Some(catalog_job),
             thumbs,
             confirm: None,
@@ -184,6 +192,7 @@ impl App {
 
     fn load_level(&mut self, index: usize) {
         self.room.cancel();
+        self.lights.cancel();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
             open.selection.clear();
@@ -627,6 +636,17 @@ impl App {
                 };
                 self.doors.options_ui(ui, catalog, &mut self.thumbs);
             }
+            Tool::Light => {
+                ui.strong("Light");
+                self.collect_catalogs();
+                let Some(catalog) = &self.light_catalog else {
+                    gathering(ui);
+                    return;
+                };
+                let lighting_on = self.doc.as_ref().is_none_or(|o| o.doc.lighting.enabled);
+                self.lights
+                    .options_ui(ui, catalog, &mut self.thumbs, lighting_on);
+            }
         }
         self.lighting_section(ui);
         self.shadow_section(ui);
@@ -636,10 +656,11 @@ impl App {
     /// Takes in the catalogs once the background job has made them.
     fn collect_catalogs(&mut self) {
         if let Some(job) = self.catalog_job.take_if(|j| j.is_finished())
-            && let Ok((objects, doors)) = job.join()
+            && let Ok((objects, doors, lights)) = job.join()
         {
             self.catalog = Some(objects);
             self.door_catalog = Some(doors);
+            self.light_catalog = Some(lights);
         }
     }
 
@@ -755,6 +776,7 @@ impl App {
             return;
         }
         self.room.cancel();
+        self.lights.cancel();
         self.tool = tool;
     }
 
@@ -937,6 +959,10 @@ impl eframe::App for App {
                         &sprites,
                         &mut self.thumbs,
                     ),
+                    Tool::Light => {
+                        self.lights
+                            .ui(ui, &response, &view, panning, &mut target, &mut self.thumbs)
+                    }
                 }
             })
             .inner;
@@ -1002,7 +1028,10 @@ fn gathering(ui: &mut egui::Ui) {
 
 /// Shown under Help.
 const CONTROLS: &[(&str, &str)] = &[
-    ("V / B / O / D", "Select / Room / Object / Door tool"),
+    (
+        "V / B / O / D / L",
+        "Select / Room / Object / Door / Light tool",
+    ),
     ("Room: drag", "Draw a rectangular room"),
     (
         "Room: click corners",
@@ -1022,6 +1051,14 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Door: F", "Face it the other way"),
     ("Door: Alt+click", "Pick up a door from the map"),
     ("Door: Esc", "Back to Select"),
+    ("Light: click", "Place the light"),
+    ("Light: drag", "Place it, dragging out to set its range"),
+    ("Light: R / Shift+R", "Turn it 90° / −90°"),
+    (
+        "Light: Alt+click",
+        "Pick up a light's settings from the map",
+    ),
+    ("Light: Esc", "Drop the drag, or back to Select"),
     ("Click", "Select"),
     ("Shift+click", "Add to / remove from selection"),
     ("Alt+click", "Select the next thing down"),

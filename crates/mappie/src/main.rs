@@ -2,6 +2,7 @@ mod app;
 mod browser;
 mod doors;
 mod inspector;
+mod lights;
 mod objects;
 mod pick;
 mod room;

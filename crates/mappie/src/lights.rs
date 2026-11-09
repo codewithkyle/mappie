@@ -1,0 +1,341 @@
+//! The light tool: pick a light's shape, then click the map to place it,
+//! or drag out from where it goes to set how far it reaches.
+
+use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
+use glam::Vec2;
+use mappie_doc::edit::{EditBuilder, Element};
+use mappie_doc::{AssetPath, Color, Light};
+
+use crate::objects::{AssetBrowser, Catalog};
+use crate::select::{self, ACCENT, Changed, LIGHT_ICON_RADIUS, Target};
+use crate::thumbs::Thumbnails;
+use crate::viewport::View;
+
+/// Built into Dungeondraft, so it's always there to start with.
+const DEFAULT_TEXTURE: &str = "res://textures/lights/point.png";
+/// The warm firelight most of the sample maps' lights use.
+const DEFAULT_COLOR: Color = Color::rgba(0xff, 0xad, 0x58, 0xff);
+/// Range limits, in cells.
+const MIN_RANGE: f32 = 0.5;
+const MAX_RANGE: f32 = 40.0;
+/// How strongly the preview adds its light to the map.
+const PREVIEW_STRENGTH: f32 = 0.6;
+
+pub struct LightTool {
+    pub browser: AssetBrowser,
+    /// The light's shape.
+    pub chosen: Option<AssetPath>,
+    /// In cells.
+    pub range: f32,
+    pub intensity: f32,
+    pub color: Color,
+    /// Radians, clockwise.
+    pub rotation: f32,
+    pub shadows: bool,
+    /// Snap to half cells. Ctrl inverts it.
+    pub snap: bool,
+    /// Where a drag setting the range started.
+    drag: Option<Vec2>,
+}
+
+impl Default for LightTool {
+    fn default() -> Self {
+        Self {
+            browser: AssetBrowser::new("lights", "light"),
+            chosen: Some(DEFAULT_TEXTURE.to_owned()),
+            range: 5.0,
+            intensity: 1.0,
+            color: DEFAULT_COLOR,
+            rotation: 0.0,
+            shadows: true,
+            snap: false,
+            drag: None,
+        }
+    }
+}
+
+impl LightTool {
+    pub fn cancel(&mut self) {
+        self.drag = None;
+    }
+
+    pub fn options_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        catalog: &Catalog,
+        thumbs: &mut Thumbnails,
+        lighting_on: bool,
+    ) {
+        ui.weak(
+            "Click the map to place a light, or drag out from where it goes to set its \
+             range. R / Shift+R turn it, Alt+click a light to pick it up.",
+        );
+        if !lighting_on {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Lighting is off, so lights won't show until it's on.",
+            );
+        }
+        self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
+
+        ui.separator();
+        match self
+            .chosen
+            .as_ref()
+            .and_then(|p| catalog.assets.iter().find(|a| a.path == *p))
+        {
+            Some(a) => {
+                ui.strong(&a.name);
+                ui.weak(catalog.pack_name(a));
+            }
+            None => {
+                ui.weak("Nothing chosen.");
+            }
+        }
+        egui::Grid::new("light options")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Range");
+                ui.add(
+                    egui::Slider::new(&mut self.range, MIN_RANGE..=MAX_RANGE)
+                        .logarithmic(true)
+                        .max_decimals(1),
+                );
+                ui.end_row();
+                ui.label("Intensity");
+                ui.add(egui::Slider::new(&mut self.intensity, 0.0..=3.0).max_decimals(2));
+                ui.end_row();
+                ui.label("Color");
+                let c = self.color;
+                let mut rgb = [c.r, c.g, c.b];
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    self.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                }
+                ui.end_row();
+                ui.label("Rotation");
+                let mut degrees = self.rotation.to_degrees();
+                if ui
+                    .add(egui::DragValue::new(&mut degrees).suffix("°").speed(1.0))
+                    .changed()
+                {
+                    self.rotation = degrees.rem_euclid(360.0).to_radians();
+                }
+                ui.end_row();
+            });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.shadows, "Shadows")
+                .on_hover_text("Walls and other blockers cast shadows from this light.");
+            ui.checkbox(&mut self.snap, "Snap")
+                .on_hover_text("Snap to half grid cells. Hold Ctrl to invert.");
+        });
+    }
+
+    /// Handles input over the map and shows the light about to be placed.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        view: &View,
+        panning: bool,
+        t: &mut Target,
+        thumbs: &mut Thumbnails,
+    ) -> Changed {
+        let mut changed = Changed::default();
+        let modifiers = ui.input(|i| i.modifiers);
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let key = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
+            if self.drag.is_some() && key(Modifiers::NONE, Key::Escape) {
+                self.cancel();
+            }
+            if key(Modifiers::SHIFT, Key::R) {
+                self.turn(-std::f32::consts::FRAC_PI_2);
+            } else if key(Modifiers::NONE, Key::R) {
+                self.turn(std::f32::consts::FRAC_PI_2);
+            }
+        }
+
+        let cell = t.doc.grid.cell_size;
+        let step = cell * 0.5;
+        let snapping = self.snap != modifiers.command;
+        let snap = |p: Vec2| {
+            if snapping {
+                (p / step).round() * step
+            } else {
+                p
+            }
+        };
+        let pointer = ui
+            .input(|i| i.pointer.latest_pos())
+            .map(|p| view.to_world(p));
+        let picking = modifiers.alt;
+        let icon_reach = LIGHT_ICON_RADIUS * view.world_per_point();
+
+        if let Some(center) = self.drag {
+            if let Some(p) = pointer {
+                self.set_range_from(center.distance(p) / cell);
+            }
+            if !response.dragged_by(PointerButton::Primary) {
+                self.drag = None;
+                changed.merge(self.place(t, center));
+            }
+        } else if !panning && !picking && response.drag_started_by(PointerButton::Primary) {
+            let origin = ui.input(|i| i.pointer.press_origin());
+            self.drag = origin.map(|p| snap(view.to_world(p)));
+        } else if !panning
+            && response.clicked_by(PointerButton::Primary)
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            if picking {
+                self.pick_up(t, view.to_world(p), icon_reach);
+            } else {
+                changed.merge(self.place(t, snap(view.to_world(p))));
+            }
+        }
+
+        let hovered = response.hovered() && !panning;
+        if hovered {
+            ui.ctx().set_cursor_icon(if picking {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Crosshair
+            });
+        }
+        let painter = ui.painter_at(view.rect);
+        let center = self
+            .drag
+            .or_else(|| pointer.filter(|_| hovered && !picking).map(snap));
+        if let Some(center) = center {
+            self.paint(&painter, view, center, cell, thumbs);
+        }
+        let under = pointer
+            .filter(|_| hovered && picking)
+            .and_then(|p| light_at(t, p, icon_reach));
+        select::paint_light_icons(&painter, view, &t.level().lights, |r| {
+            t.selection.contains(&r) || under.is_some_and(|l| l == r.id)
+        });
+        changed
+    }
+
+    /// Sets the range a drag reached; a drag too short to mean one leaves
+    /// it alone.
+    fn set_range_from(&mut self, cells: f32) {
+        if cells >= MIN_RANGE {
+            self.range = cells.min(MAX_RANGE);
+        }
+    }
+
+    fn turn(&mut self, by: f32) {
+        self.rotation = (self.rotation + by).rem_euclid(std::f32::consts::TAU);
+    }
+
+    /// How far the light will reach, and a glow of its shape and color.
+    fn paint(
+        &self,
+        painter: &egui::Painter,
+        view: &View,
+        center: Vec2,
+        cell: f32,
+        thumbs: &mut Thumbnails,
+    ) {
+        let at = view.to_screen(center);
+        let radius = self.range * cell / view.world_per_point();
+        if let Some((texture, _)) = self.chosen.as_deref().and_then(|p| thumbs.preview(p)) {
+            let rect = Rect::from_center_size(at, egui::Vec2::splat(radius * 2.0));
+            let mut mesh = egui::Mesh::with_texture(texture.id());
+            mesh.add_rect_with_uv(
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                glow(self.color),
+            );
+            mesh.rotate(egui::emath::Rot2::from_angle(self.rotation), at);
+            painter.add(mesh);
+        }
+        let stroke = egui::Stroke::new(1.0, ACCENT);
+        painter.circle_stroke(at, radius, stroke);
+        painter.circle_stroke(at, 3.0, stroke);
+        if self.drag.is_some() {
+            painter.text(
+                at + egui::vec2(0.0, -radius - 4.0),
+                egui::Align2::CENTER_BOTTOM,
+                format!("{:.1} cells", self.range),
+                egui::FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    fn place(&self, t: &mut Target, position: Vec2) -> Changed {
+        let Some(texture) = self.chosen.clone() else {
+            return Changed::default();
+        };
+        let mut b = EditBuilder::new(t.doc, t.level, "Place light");
+        let placed = b.add(Element::Light(Light {
+            id: 0,
+            position,
+            rotation: self.rotation,
+            range: self.range,
+            intensity: self.intensity,
+            color: self.color,
+            texture,
+            shadows: self.shadows,
+        }));
+        let edit = b.finish();
+        *t.selection = [placed].into_iter().collect();
+        t.commit(edit)
+    }
+
+    /// Makes the light at `p` the one to place, as it is.
+    fn pick_up(&mut self, t: &Target, p: Vec2, reach: f32) {
+        let Some(id) = light_at(t, p, reach) else {
+            return;
+        };
+        let Some(l) = t.level().lights.iter().find(|l| l.id == id) else {
+            return;
+        };
+        self.chosen = Some(l.texture.clone());
+        self.range = l.range;
+        self.intensity = l.intensity;
+        self.color = l.color;
+        self.rotation = l.rotation.rem_euclid(std::f32::consts::TAU);
+        self.shadows = l.shadows;
+        self.browser.reveal();
+    }
+}
+
+/// The topmost light whose icon is at `p`.
+fn light_at(t: &Target, p: Vec2, reach: f32) -> Option<mappie_doc::ElementId> {
+    let mut lights = t.level().lights.iter().rev();
+    lights
+        .find(|l| l.position.distance(p) <= reach)
+        .map(|l| l.id)
+}
+
+/// A vertex tint that adds `color` to the map: light textures are white
+/// glows on black, and alpha 0 makes egui add them instead of covering it.
+fn glow(color: Color) -> Color32 {
+    let [r, g, b] = [color.r, color.g, color.b].map(|c| (c as f32 * PREVIEW_STRENGTH) as u8);
+    Color32::from_rgba_premultiplied(r, g, b, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_drags_keep_the_range_and_long_ones_stop_at_the_limit() {
+        let mut tool = LightTool::default();
+        tool.set_range_from(0.1);
+        assert_eq!(tool.range, 5.0);
+        tool.set_range_from(7.5);
+        assert_eq!(tool.range, 7.5);
+        tool.set_range_from(500.0);
+        assert_eq!(tool.range, MAX_RANGE);
+    }
+
+    #[test]
+    fn the_preview_adds_light() {
+        let c = glow(Color::rgba(255, 100, 0, 255));
+        assert_eq!(c.a(), 0);
+        assert_eq!((c.r(), c.g(), c.b()), (153, 60, 0));
+    }
+}

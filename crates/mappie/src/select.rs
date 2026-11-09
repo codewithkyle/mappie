@@ -18,7 +18,7 @@ use glam::Vec2;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
 use mappie_doc::points::{self, Vertex};
 use mappie_doc::portals::{self, Search};
-use mappie_doc::{Document, ElementId, Level};
+use mappie_doc::{Document, ElementId, Level, Light};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
 use crate::viewport::View;
@@ -30,7 +30,7 @@ pub(crate) const ACCENT: Color32 = Color32::from_rgb(64, 160, 255);
 pub(crate) const HANDLE_RADIUS: f32 = 4.5;
 pub(crate) const HANDLE_GRAB: f32 = 8.0;
 const ROTATE_KNOB_GAP: f32 = 22.0;
-const LIGHT_ICON_RADIUS: f32 = 7.0;
+pub(crate) const LIGHT_ICON_RADIUS: f32 = 7.0;
 const PICK_SLOP: f32 = 4.0;
 /// Shift-rotation steps.
 const ROTATE_STEP: f32 = std::f32::consts::PI / 12.0;
@@ -896,26 +896,9 @@ impl SelectTool {
 
         // Light icons, so lights can be found and grabbed.
         if self.filter.allows(Kind::Light) {
-            for l in &level.lights {
-                let r = ElementRef {
-                    kind: Kind::Light,
-                    id: l.id,
-                };
-                let c = view.to_screen(l.position);
-                let [red, g, b, _] = l.color.to_array();
-                let ring = if t.selection.contains(&r) || hover == Some(r) {
-                    ACCENT
-                } else {
-                    Color32::from_gray(20)
-                };
-                painter.circle(
-                    c,
-                    LIGHT_ICON_RADIUS - 1.0,
-                    Color32::from_rgb(red, g, b),
-                    Stroke::new(2.0, ring),
-                );
-                painter.circle_filled(c, 2.0, Color32::from_gray(20));
-            }
+            paint_light_icons(painter, view, &level.lights, |r| {
+                t.selection.contains(&r) || hover == Some(r)
+            });
         }
 
         let selected = t.selected();
@@ -1011,6 +994,35 @@ impl SelectTool {
                 egui::StrokeKind::Middle,
             );
         }
+    }
+}
+
+/// Draws each light's icon, ringed if `highlighted`.
+pub(crate) fn paint_light_icons(
+    painter: &egui::Painter,
+    view: &View,
+    lights: &[Light],
+    highlighted: impl Fn(ElementRef) -> bool,
+) {
+    for l in lights {
+        let r = ElementRef {
+            kind: Kind::Light,
+            id: l.id,
+        };
+        let c = view.to_screen(l.position);
+        let [red, g, b, _] = l.color.to_array();
+        let ring = if highlighted(r) {
+            ACCENT
+        } else {
+            Color32::from_gray(20)
+        };
+        painter.circle(
+            c,
+            LIGHT_ICON_RADIUS - 1.0,
+            Color32::from_rgb(red, g, b),
+            Stroke::new(2.0, ring),
+        );
+        painter.circle_filled(c, 2.0, Color32::from_gray(20));
     }
 }
 
