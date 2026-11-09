@@ -27,6 +27,9 @@ impl Settings {
         if cfg!(test) {
             return None;
         }
+        if cfg!(windows) {
+            return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("mappie/settings.json"));
+        }
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)

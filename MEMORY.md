@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: resizing the map (item 23).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: Windows build workflow.
 
 ## What this is
 
@@ -56,7 +56,7 @@ cargo clippy --all-targets       # kept clean
 cargo fmt
 cargo run --release -p mappie -- "samples/Dune Reavers Outpost - 328.dungeondraft_map"
 #   run from the repo, dd/Dungeondraft.pck and samples/ are used unless --dd / --packs say otherwise
-#   --settings <file> keeps settings somewhere other than ~/.config/mappie/settings.json
+#   --settings <file> keeps settings somewhere other than ~/.config/mappie/settings.json (%APPDATA%\mappie\settings.json on Windows)
 cargo run --release -p ddtool -- render "samples/Dune Reavers Outpost - 328.dungeondraft_map" -o out.png --width 5120 --no-grid
 #   also: --cells x,y,w,h (crop in grid cells), --no-light, --light-size, --bounce, --bounce-reach, --brightness
 cargo run -p ddtool -- texture <pack> <path> -o out.png   # -o is required
@@ -68,6 +68,8 @@ cargo run -p ddtool -- texture <pack> <path> -o out.png   # -o is required
 3. Look at the images.
 
 Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after item 9; 25.5 / 27.4 before it). Lit Outpost against `outpost-lighting.webp`: about 21.4 (20.8 before item 9).
+
+**Windows build:** `.github/workflows/windows.yml`, run by hand from the Actions tab on `master` (other branches are skipped). It builds `mappie.exe` and attaches it to the run as the `mappie-windows` artifact for 30 days. The workflow doesn't run the tests.
 
 ## Done so far (by commit)
 
