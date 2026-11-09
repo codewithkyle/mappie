@@ -1,17 +1,20 @@
 //! Everything around the map: the top bar, tool rail, asset column, side
 //! panel and status bar.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use eframe::egui::{self, Align, Layout, RichText};
-use mappie_doc::edit::{Element, History};
-use mappie_doc::{Color, Document};
+use mappie_doc::edit::{Element, History, Kind};
+use mappie_doc::{AssetPath, Color, Document};
 
 use crate::app::{App, Pending, TOOLS, Tool};
+use crate::browser;
 use crate::inspector;
+use crate::room::{Asset, file_name, picker, search_id};
 use crate::select::Changed;
 use crate::theme::{self, icon};
+use crate::thumbs::{Form, Thumbnails};
 
 /// The tool rail's width and each tile in it, in points.
 pub const RAIL_WIDTH: f32 = 62.0;
@@ -403,6 +406,32 @@ impl App {
             [one] => theme::section(ui, &format!("Selected {}", one.kind().name())),
             _ => theme::section(ui, "Selected"),
         }
+        // Walls or paths, all of one kind, can have their art swapped.
+        let art_list = match selected.first().map(Element::kind) {
+            Some(Kind::Wall) => Some(&self.wall_textures),
+            Some(Kind::Path) => Some(&self.path_textures),
+            _ => None,
+        }
+        .filter(|_| selected.iter().all(|e| e.kind() == selected[0].kind()));
+        let new_art = art_list.and_then(|list| {
+            let arts: BTreeSet<&str> = selected.iter().filter_map(inspector::line_art).collect();
+            let current = match arts.iter().collect::<Vec<_>>().as_slice() {
+                [only] => **only,
+                _ => "",
+            };
+            let mut open = self.art_was_open;
+            let art = art_menu(
+                ui,
+                list,
+                current,
+                &mut self.art_query,
+                &mut open,
+                &mut self.art_menu_focus,
+                &mut self.thumbs,
+            );
+            self.art_menu_open = open;
+            art
+        });
         let mut to_points = false;
         let edited = match selected.as_slice() {
             [] => {
@@ -441,6 +470,26 @@ impl App {
                 ui.label(parts.join(", "));
                 inspector::group_ui(ui, many).map(|(es, label)| (es, label, false))
             }
+        };
+        let edited = match new_art {
+            Some(art) => {
+                let mut heights = BTreeMap::new();
+                let measured = selected.iter().filter(|e| e.kind() == Kind::Path);
+                let measured = measured.filter_map(inspector::line_art);
+                for texture in measured.chain([art.as_str()]) {
+                    heights.entry(texture.to_owned()).or_insert_with(|| {
+                        let image = self.assets.load_image(texture).ok();
+                        image.map(|i| i.height() as f32)
+                    });
+                }
+                let height = |texture: &str| heights.get(texture).copied().flatten();
+                let swapped = selected
+                    .iter()
+                    .map(|e| inspector::with_art(e, &art, height))
+                    .collect();
+                Some((swapped, "Change artwork", false))
+            }
+            None => edited,
         };
         if let Some((es, label, merge)) = edited {
             let mut b = mappie_doc::edit::EditBuilder::new(&mut open.doc, self.level, label);
@@ -874,6 +923,67 @@ impl App {
             }
         }
     }
+}
+
+/// The size of the menu for changing a selection's art, and how the search
+/// box in it is known.
+const ART_MENU_WIDTH: f32 = 360.0;
+const ART_MENU_HEIGHT: f32 = 480.0;
+const ART_MENU: &str = "art menu";
+
+/// A button showing `current` (empty if there's a mix) and the menu it opens
+/// to choose from `list`. Returns what was chosen.
+fn art_menu(
+    ui: &mut egui::Ui,
+    list: &[Asset],
+    current: &str,
+    query: &mut String,
+    open: &mut bool,
+    focus: &mut bool,
+    thumbs: &mut Thumbnails,
+) -> Option<AssetPath> {
+    let name = match list.iter().find(|a| a.path == current) {
+        Some(asset) => asset.name.clone(),
+        None if current.is_empty() => "Mixed artwork".to_owned(),
+        None => file_name(current),
+    };
+    let button =
+        browser::choice(ui, current, &name, Form::Strip, thumbs).on_hover_text("Change artwork");
+    if button.clicked() {
+        *open = !*open;
+        *focus = *open;
+        query.clear();
+    }
+    let mut chosen = current.to_owned();
+    egui::Popup::from_response(&button)
+        .open_bool(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::LEFT_START)
+        .width(ART_MENU_WIDTH)
+        .show(|ui| {
+            ui.set_width(ART_MENU_WIDTH);
+            // Not on the click that opened it: egui takes focus back from
+            // anything that wasn't under that click.
+            if *focus && !button.clicked() {
+                *focus = false;
+                ui.memory_mut(|m| m.request_focus(search_id(ART_MENU)));
+            }
+            picker(
+                ui,
+                ART_MENU,
+                query,
+                list,
+                &mut chosen,
+                Form::Strip,
+                thumbs,
+                ART_MENU_HEIGHT,
+            );
+        });
+    let changed = chosen != current;
+    if changed {
+        *open = false;
+    }
+    changed.then_some(chosen)
 }
 
 /// How wide the welcome screen's buttons and list are.

@@ -2185,3 +2185,157 @@ fn a_paths_points_can_be_edited() {
     }
     assert_eq!(current_level(&h).paths, start.paths);
 }
+
+fn select_kind(h: &mut Harness<App>, kind: Kind) -> Vec<ElementRef> {
+    let app = h.state_mut();
+    let open = app.doc.as_mut().unwrap();
+    let refs = open.doc.levels[app.level].refs(kind);
+    open.selection = refs.iter().copied().collect();
+    h.run_steps(2);
+    refs
+}
+
+fn no_art_failed(h: &Harness<App>) {
+    let failed = &h.state().doc.as_ref().unwrap().report.failed;
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+fn open_art_menu(h: &mut Harness<App>) {
+    assert!(!h.state().art_menu_open);
+    h.get_by_label_contains("Artwork:").click();
+    h.run_steps(3);
+    assert!(h.state().art_menu_open, "the menu opened");
+}
+
+#[test]
+fn a_selected_walls_art_can_be_changed() {
+    let Some(mut h) = harness() else { return };
+    const NAME: &str = "Wall Brick Earthy A";
+    let start = current_level(&h);
+    let wall = start.walls[0].clone();
+
+    let me = ElementRef {
+        kind: Kind::Wall,
+        id: wall.id,
+    };
+    h.state_mut().doc.as_mut().unwrap().selection = [me].into_iter().collect();
+    h.run_steps(2);
+    assert!(h.query_by_label(NAME).is_none(), "no list in the panel");
+
+    open_art_menu(&mut h);
+    h.state_mut().art_query = NAME.to_owned();
+    h.run_steps(3);
+    shot(&mut h, "art-menu");
+    h.get_by_label(NAME).click();
+    h.run_steps(3);
+    assert!(!h.state().art_menu_open, "picking closes the menu");
+    shot(&mut h, "art-wall-changed");
+
+    let new = h
+        .state()
+        .wall_textures
+        .iter()
+        .find(|a| a.name == NAME)
+        .unwrap()
+        .path
+        .clone();
+    let changed = current_level(&h);
+    assert_eq!(changed.walls[0].texture, new);
+    assert_eq!(changed.walls[0].points, wall.points);
+    assert_eq!(changed.walls[1].texture, start.walls[1].texture);
+    assert_eq!(selection(&h), [me], "still selected");
+    no_art_failed(&h);
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).walls, start.walls);
+
+    // Every wall at once.
+    let walls = select_kind(&mut h, Kind::Wall);
+    assert!(walls.len() > 1);
+    open_art_menu(&mut h);
+    assert_eq!(h.state().art_query, "", "each opening starts a new search");
+    h.state_mut().art_query = NAME.to_owned();
+    h.run_steps(3);
+    h.get_by_label(NAME).click();
+    h.run_steps(3);
+    assert!(current_level(&h).walls.iter().all(|w| w.texture == new));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).walls, start.walls);
+}
+
+#[test]
+fn the_art_menu_gets_out_of_the_way() {
+    let Some(mut h) = harness() else { return };
+    let start = current_level(&h);
+    let chosen = select_kind(&mut h, Kind::Path);
+
+    // The search box is ready for typing, and keys don't reach the tools.
+    open_art_menu(&mut h);
+    h.event(Event::Text("v".to_owned()));
+    h.run_steps(2);
+    assert_eq!(h.state().art_query, "v");
+    assert_eq!(h.state().tool, crate::app::Tool::Select);
+
+    // Esc closes the menu and nothing else.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().art_menu_open);
+    assert_eq!(selection(&h).len(), chosen.len(), "still selected");
+
+    // So does clicking the map.
+    open_art_menu(&mut h);
+    let (_, spot) = around_middle(&h, Vec2::new(0.0, 0.0));
+    click(&mut h, spot, Modifiers::NONE);
+    assert!(!h.state().art_menu_open);
+    assert_eq!(selection(&h).len(), chosen.len(), "still selected");
+    assert_eq!(current_level(&h).paths, start.paths, "nothing changed");
+
+    // If the selection goes while it's open, the map isn't left blocked.
+    open_art_menu(&mut h);
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    h.run_steps(3);
+    assert!(!h.state().art_menu_open);
+    let (object, at) = clickable_object(&h);
+    let view = h.state().viewport.last_view.unwrap();
+    assert!(view.rect.contains(at));
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [object]);
+}
+
+#[test]
+fn a_selected_paths_art_can_be_changed() {
+    let Some(mut h) = harness() else { return };
+    const NAME: &str = "Desert Cliff Stone Volcanic Path B 15x2";
+    let start = current_level(&h);
+    assert!(start.paths.len() >= 2);
+    assert!(start.paths.iter().all(|p| p.width == 256.0));
+
+    select_kind(&mut h, Kind::Path);
+    open_art_menu(&mut h);
+    h.state_mut().art_query = NAME.to_owned();
+    h.run_steps(3);
+    h.get_by_label(NAME).click();
+    h.run_steps(3);
+    shot(&mut h, "art-path-changed");
+
+    let changed = current_level(&h);
+    for (new, old) in changed.paths.iter().zip(&start.paths) {
+        assert!(new.texture.ends_with("Path_B_15x2.webp"), "{}", new.texture);
+        assert_eq!(new.width, 512.0, "the art's own height, as before");
+        assert_eq!(new.points, old.points);
+        assert_eq!(new.layer, old.layer);
+    }
+    no_art_failed(&h);
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).paths, start.paths);
+}
+
+#[test]
+fn only_walls_or_paths_offer_a_change_of_art() {
+    let Some(mut h) = harness() else { return };
+    assert!(h.query_by_label_contains("Artwork:").is_none());
+    select_kind(&mut h, Kind::Object);
+    assert!(h.query_by_label_contains("Artwork:").is_none());
+    select_kind(&mut h, Kind::Path);
+    assert!(h.query_by_label_contains("Artwork:").is_some());
+}

@@ -4,6 +4,7 @@ use eframe::egui::{
     self, Color32, Pos2, Rect, Response, ScrollArea, Sense, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 
+use crate::theme::icon;
 use crate::thumbs::{Form, Thumbnails};
 
 /// Thumbnail cells, in points.
@@ -12,6 +13,8 @@ pub const GAP: f32 = 4.0;
 /// Rows with a picture and a name, in points.
 pub const ROW: f32 = 28.0;
 const PADDING: f32 = 2.0;
+/// Room for the caret at the end of a row that opens a menu.
+const CARET: f32 = 22.0;
 
 /// How many cells fit across `ui`.
 pub fn columns(ui: &Ui) -> usize {
@@ -120,13 +123,59 @@ pub fn row(
     describe(&response, name, on, role);
     ui.painter_at(rect)
         .rect_filled(rect, 3.0, fill(ui, &response, on));
+    contents(ui, rect, path, name, form, thumbs, on);
+    response
+}
+
+/// A row that opens a menu: like [`row`], with a caret at its end.
+pub fn choice(
+    ui: &mut Ui,
+    path: &str,
+    name: &str,
+    form: Form,
+    thumbs: &mut Thumbnails,
+) -> Response {
+    let size = egui::vec2(ui.available_width(), ROW);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    describe(
+        &response,
+        &format!("Artwork: {name}"),
+        false,
+        egui::Role::Button,
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, fill(ui, &response, false));
+    let (content, caret) = rect.split_left_right_at_x(rect.right() - CARET);
+    contents(ui, content, path, name, form, thumbs, false);
+    painter.text(
+        caret.center(),
+        egui::Align2::CENTER_CENTER,
+        icon::CARET_DOWN,
+        egui::FontId::proportional(14.0),
+        ui.visuals().weak_text_color(),
+    );
+    response
+}
+
+/// Draws a row's picture, if it has one, and its name.
+fn contents(
+    ui: &Ui,
+    rect: Rect,
+    path: &str,
+    name: &str,
+    form: Form,
+    thumbs: &mut Thumbnails,
+    on: bool,
+) {
     let inner = rect.shrink(PADDING);
     let width = match form {
         Form::Strip => inner.height() * crate::thumbs::STRIP_ASPECT as f32,
         _ => inner.height(),
     };
     let (image, text) = inner.split_left_right_at_x(inner.left() + width);
-    picture(ui, image, path, form, thumbs);
+    if !path.is_empty() {
+        picture(ui, image, path, form, thumbs);
+    }
     let visuals = ui.visuals();
     let color = if on {
         visuals.selection.stroke.color
@@ -142,7 +191,6 @@ pub fn row(
     );
     let at = Pos2::new(text.left(), text.center().y - galley.size().y * 0.5);
     ui.painter_at(rect).galley(at, galley, color);
-    response
 }
 
 fn describe(response: &Response, name: &str, on: bool, role: egui::Role) {

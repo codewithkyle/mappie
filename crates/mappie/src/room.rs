@@ -360,6 +360,7 @@ pub fn picker(
     }
     ui.add(
         egui::TextEdit::singleline(query)
+            .id(search_id(id))
             .hint_text(format!("{} Search", icon::MAGNIFYING_GLASS))
             .desired_width(f32::INFINITY),
     );
@@ -402,7 +403,12 @@ pub fn picker(
     }
 }
 
-fn file_name(path: &str) -> String {
+/// The search box of the picker called `id`.
+pub fn search_id(id: &str) -> egui::Id {
+    egui::Id::unique(id).with("search")
+}
+
+pub fn file_name(path: &str) -> String {
     let file = path.rsplit('/').next().unwrap_or(path);
     file.rsplit_once('.')
         .map_or(file, |(s, _)| s)

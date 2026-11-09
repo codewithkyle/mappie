@@ -12,6 +12,34 @@ use crate::theme;
 /// into one undo step.
 pub type Edited = (Element, &'static str, bool);
 
+/// The art of `e`, if it's something that can be swapped for other art.
+pub fn line_art(e: &Element) -> Option<&str> {
+    match e {
+        Element::Wall(w) => Some(&w.texture),
+        Element::Path(p) => Some(&p.texture),
+        _ => None,
+    }
+}
+
+/// `e` drawn with `texture` instead. A path as wide as its old art is tall
+/// stays that way with the new art; one set to another width keeps it.
+pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>) -> Element {
+    let mut out = e.clone();
+    match &mut out {
+        Element::Wall(w) => w.texture = texture.to_owned(),
+        Element::Path(p) => {
+            if let (Some(old), Some(new)) = (height(&p.texture), height(texture))
+                && (p.width - old).abs() < 0.5
+            {
+                p.width = new;
+            }
+            p.texture = texture.to_owned();
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Shows `e`'s properties. Positions and ranges are in grid cells.
 pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
     let mut out = e.clone();
@@ -31,8 +59,11 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
         .rsplit_once('.')
         .map_or(file, |(s, _)| s)
         .replace('_', " ");
-    ui.add(egui::Label::new(name).truncate())
-        .on_hover_text(texture);
+    // Walls and paths have the button for changing their art instead.
+    if line_art(e).is_none() {
+        ui.add(egui::Label::new(name).truncate())
+            .on_hover_text(texture);
+    }
 
     theme::form(ui, "inspector", |ui| {
         match &mut out {
@@ -321,6 +352,48 @@ fn transform(ui: &mut egui::Ui, t: &mut Transform, cell: f32, note: &mut Notes) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path(width: f32) -> Element {
+        Element::Path(mappie_doc::PathElement {
+            id: 1,
+            transform: Transform::default(),
+            points: vec![glam::Vec2::ZERO, glam::Vec2::X],
+            closed: false,
+            smoothness: 1.0,
+            texture: "old".into(),
+            width,
+            layer: 100,
+            fade_in: false,
+            fade_out: false,
+            grow: false,
+            shrink: false,
+            block_light: false,
+        })
+    }
+
+    fn swapped(width: f32, height: impl Fn(&str) -> Option<f32>) -> (String, f32) {
+        match with_art(&path(width), "new", height) {
+            Element::Path(p) => (p.texture, p.width),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_path_at_its_arts_height_takes_the_new_arts() {
+        let height = |t: &str| Some(if t == "old" { 256.0 } else { 512.0 });
+        assert_eq!(swapped(256.0, height), ("new".to_owned(), 512.0));
+    }
+
+    #[test]
+    fn a_path_given_its_own_width_keeps_it() {
+        let height = |t: &str| Some(if t == "old" { 256.0 } else { 512.0 });
+        assert_eq!(swapped(300.0, height), ("new".to_owned(), 300.0));
+    }
+
+    #[test]
+    fn a_path_keeps_its_width_when_art_cant_be_measured() {
+        assert_eq!(swapped(256.0, |_| None), ("new".to_owned(), 256.0));
+    }
     use egui::accesskit::Role;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;

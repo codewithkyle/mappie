@@ -76,6 +76,14 @@ pub struct App {
     pub(crate) tilesets: Vec<Asset>,
     pub(crate) wall_textures: Vec<Asset>,
     pub(crate) path_textures: Vec<Asset>,
+    /// Search text for changing the selection's art.
+    pub(crate) art_query: String,
+    /// The menu for changing the selection's art was showing last frame, and
+    /// still is this frame. Only showing it keeps it open.
+    pub(crate) art_was_open: bool,
+    pub(crate) art_menu_open: bool,
+    /// The menu's search box is yet to be given the keyboard.
+    pub(crate) art_menu_focus: bool,
     /// Object, door, light and terrain assets, gathered in the background at startup.
     pub(crate) catalog: Option<Catalog>,
     pub(crate) door_catalog: Option<Catalog>,
@@ -344,6 +352,10 @@ impl App {
             tilesets,
             wall_textures,
             path_textures,
+            art_query: String::new(),
+            art_was_open: false,
+            art_menu_open: false,
+            art_menu_focus: false,
             catalog: None,
             door_catalog: None,
             light_catalog: None,
@@ -542,6 +554,7 @@ impl App {
     /// A dialog is waiting for an answer, so the map shouldn't react.
     fn is_modal(&self) -> bool {
         self.confirm.is_some()
+            || self.art_was_open
             || self.new_map_open
             || self.resize.is_some()
             || self.export_open
@@ -893,6 +906,7 @@ impl eframe::App for App {
             self.title = title;
         }
 
+        self.art_was_open = std::mem::take(&mut self.art_menu_open);
         self.collect_packs(&ctx);
         self.thumbs.begin_frame();
         self.finish_export();
