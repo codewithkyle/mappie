@@ -20,6 +20,7 @@ use mappie_doc::points::{self, Vertex};
 use mappie_doc::portals::{self, Search};
 use mappie_doc::terrain::{Region, TerrainChange};
 use mappie_doc::{Document, ElementId, Level, Light, Terrain};
+use mappie_render::mesh::{PATH_SUBDIVISIONS, path_centerline};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
 use crate::theme;
@@ -731,6 +732,8 @@ impl SelectTool {
         }
         if key(Modifiers::NONE, Key::F) {
             changed.merge(t.flip());
+            // Flipping a path turns its points around.
+            self.point = None;
         }
         for (m, angle) in [
             (Modifiers::SHIFT, -std::f32::consts::FRAC_PI_2),
@@ -796,6 +799,12 @@ impl SelectTool {
             }
             GestureKind::Point { vertex, from } => {
                 let mut to = from + p - g.press;
+                // Paths are drawn freehand, so theirs only snap on request.
+                let snap = if vertex.element.kind == Kind::Path {
+                    modifiers.command
+                } else {
+                    snap
+                };
                 if snap {
                     let step = cell * 0.5;
                     to = (to / step).round() * step;
@@ -1184,21 +1193,36 @@ fn vertex_at(level: &Level, r: ElementRef, view: &View, p: Pos2) -> Option<Verte
 fn edge_at(level: &Level, r: ElementRef, p: Vec2, slop: f32) -> Option<(usize, usize, Vec2)> {
     let e = level.element(r)?;
     let mut best: Option<(f32, (usize, usize, Vec2))> = None;
-    for (ring, (pts, closed)) in points::rings(&e).into_iter().enumerate() {
+    for (ring, (mut pts, closed)) in points::rings(&e).into_iter().enumerate() {
         let n = pts.len();
         let edges = if closed { n } else { n.saturating_sub(1) };
-        for i in 0..edges {
-            let (a, b) = (pts[i], pts[(i + 1) % n]);
+        if closed {
+            pts.extend(pts.first().copied());
+        }
+        let (line, pieces) = match curve_of(&e, edges) {
+            Some(curve) => (curve, PATH_SUBDIVISIONS),
+            None => (pts, 1),
+        };
+        for (i, piece) in line.windows(2).enumerate() {
+            let (a, b) = (piece[0], piece[1]);
             let ab = b - a;
             let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
             let at = a + ab * t;
             let d = at.distance(p);
             if d <= slop && best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, (ring, i, at)));
+                best = Some((d, (ring, i / pieces, at)));
             }
         }
     }
     best.map(|(_, hit)| hit)
+}
+
+/// The curve a smoothed path with `edges` edges is drawn along, cut into
+/// `PATH_SUBDIVISIONS` pieces per edge. `None` for anything drawn straight.
+fn curve_of(e: &Element, edges: usize) -> Option<Vec<Vec2>> {
+    let Element::Path(path) = e else { return None };
+    let curve = path_centerline(path);
+    (curve.len() == edges * PATH_SUBDIVISIONS + 1).then_some(curve)
 }
 
 /// A click without dragging: select the top element under the pointer.

@@ -2108,3 +2108,80 @@ fn the_path_tool_draws_a_cliff_edge() {
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(current_level(&h).paths, start.paths);
 }
+
+#[test]
+fn a_paths_points_can_be_edited() {
+    let Some(mut h) = harness() else { return };
+    let start = current_level(&h);
+    key(&mut h, Modifiers::NONE, Key::P);
+    h.state_mut().paths.texture = h.state().path_textures[0].path.clone();
+    h.run_steps(2);
+    let (a, at_a) = around_middle(&h, Vec2::new(-4.0, 0.0));
+    let (b, at_b) = around_middle(&h, Vec2::new(0.0, -2.0));
+    let (c, at_c) = around_middle(&h, Vec2::new(4.0, 0.0));
+    click(&mut h, at_a, Modifiers::NONE);
+    click(&mut h, at_b, Modifiers::NONE);
+    click(&mut h, at_c, Modifiers::NONE);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    let path = current_level(&h).paths.last().unwrap().clone();
+    assert_eq!(path.points.len(), 3);
+    let me = ElementRef {
+        kind: Kind::Path,
+        id: path.id,
+    };
+    let world = |h: &Harness<App>| -> Vec<Vec2> {
+        let level = current_level(h);
+        let e = level.element(me).unwrap();
+        mappie_doc::points::rings(&e).swap_remove(0).0
+    };
+    let near = |got: Vec2, want: Vec2| assert!(got.abs_diff_eq(want, 1.0), "{got:?} {want:?}");
+    near(world(&h)[1], b);
+
+    // Double-clicking the path, in the Select tool, starts editing it.
+    key(&mut h, Modifiers::NONE, Key::V);
+    let curve = mappie_render::mesh::path_centerline(&path);
+    let view = h.state().viewport.last_view.unwrap();
+    let on_curve = curve[curve.len() / 4];
+    h.state_mut().select.edit_points(None);
+    h.run_steps(2);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(selection(&h).is_empty());
+    double_click(&mut h, view.to_screen(on_curve));
+    assert_eq!(selection(&h), [me]);
+    assert_eq!(h.state().select.editing_points(), Some(me));
+    h.run_steps(2);
+    shot(&mut h, "path-points");
+
+    // Dragging a point moves it there, off the half-cell grid.
+    let (target, _) = around_middle(&h, Vec2::new(0.3, -3.3));
+    drag(&mut h, view.to_screen(b), view.to_screen(target));
+    near(world(&h)[1], target);
+    near(world(&h)[0], a);
+    near(world(&h)[2], c);
+
+    // Double-clicking the curve itself, well off the straight line between
+    // two points, adds a point where it was clicked.
+    let moved = current_level(&h).paths.last().unwrap().clone();
+    let curve = mappie_render::mesh::path_centerline(&moved);
+    let on_curve = curve[curve.len() / 4];
+    let points = world(&h);
+    let chord = points[1] - points[0];
+    let off = (on_curve - points[0]).perp_dot(chord.normalize()).abs();
+    assert!(off > 8.0 * view.world_per_point(), "curve hugs its chord");
+    double_click(&mut h, view.to_screen(on_curve));
+    assert_eq!(world(&h).len(), 4, "added");
+    near(world(&h)[1], on_curve);
+
+    // Delete takes the point away, not the path.
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(world(&h).len(), 3);
+    assert_eq!(selection(&h), [me]);
+
+    // Esc stops editing, and undo goes back through it all.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().select.editing_points(), None);
+    for _ in 0..4 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    assert_eq!(current_level(&h).paths, start.paths);
+}

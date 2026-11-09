@@ -1,4 +1,4 @@
-//! Editing the corner points of tiled areas and walls.
+//! Editing the points of tiled areas, walls and paths.
 //!
 //! A room's floor and the wall built around it share corners, so moving,
 //! adding or removing a point on one does the same to the other wherever
@@ -7,13 +7,13 @@
 use glam::Vec2;
 
 use crate::edit::{Element, ElementRef, Kind};
-use crate::{Level, Portal, Wall};
+use crate::{Level, Portal, Transform, Wall};
 
 /// Points closer than this are the same corner.
 const SAME: f32 = 0.01;
 
 /// One point of an element: `ring` 0 is a tiled area's outline or a wall's
-/// line, rings after it are the area's holes.
+/// or path's line, rings after it are the area's holes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vertex {
     pub element: ElementRef,
@@ -23,17 +23,19 @@ pub struct Vertex {
 
 /// Whether `kind` has points to edit.
 pub fn editable(kind: Kind) -> bool {
-    matches!(kind, Kind::Tiles | Kind::Wall)
+    matches!(kind, Kind::Tiles | Kind::Wall | Kind::Path)
 }
 
-/// An element's point rings, and whether each closes back on itself.
-pub fn rings(e: &Element) -> Vec<(&[Vec2], bool)> {
+/// An element's point rings in world space, and whether each closes back
+/// on itself.
+pub fn rings(e: &Element) -> Vec<(Vec<Vec2>, bool)> {
     match e {
-        Element::Tiles(t) => std::iter::once(t.outline.as_slice())
-            .chain(t.holes.iter().map(Vec::as_slice))
-            .map(|r| (r, true))
+        Element::Tiles(t) => std::iter::once(&t.outline)
+            .chain(&t.holes)
+            .map(|r| (r.clone(), true))
             .collect(),
-        Element::Wall(w) => vec![(w.points.as_slice(), w.closed)],
+        Element::Wall(w) => vec![(w.points.clone(), w.closed)],
+        Element::Path(p) => vec![(p.transform.apply_all(&p.points), p.closed)],
         _ => Vec::new(),
     }
 }
@@ -44,14 +46,29 @@ fn rings_mut(e: &mut Element) -> Vec<&mut Vec<Vec2>> {
             .chain(t.holes.iter_mut())
             .collect(),
         Element::Wall(w) => vec![&mut w.points],
+        Element::Path(p) => vec![&mut p.points],
         _ => Vec::new(),
     }
+}
+
+/// World point `p` as `e` stores its points: paths keep theirs relative to
+/// their transform.
+fn stored(e: &Element, p: Vec2) -> Vec2 {
+    match e {
+        Element::Path(path) => local(&path.transform, p),
+        _ => p,
+    }
+}
+
+fn local(t: &Transform, p: Vec2) -> Vec2 {
+    Vec2::from_angle(-t.rotation).rotate(p - t.position) / t.scale
 }
 
 /// The fewest points a ring can keep.
 fn min_points(e: &Element) -> usize {
     match e {
         Element::Wall(w) if !w.closed => 2,
+        Element::Path(p) if !p.closed => 2,
         _ => 3,
     }
 }
@@ -102,11 +119,12 @@ pub fn move_point(level: &Level, v: Vertex, to: Vec2) -> Vec<Element> {
     let Some(from) = point(out.first(), v) else {
         return Vec::new();
     };
+    let own = stored(&out[0], to);
     for (i, e) in out.iter_mut().enumerate() {
         for (k, r) in rings_mut(e).into_iter().enumerate() {
             if i == 0 {
                 if k == v.ring {
-                    r[v.index] = to;
+                    r[v.index] = own;
                 }
                 continue;
             }
@@ -130,7 +148,7 @@ pub fn insert_point(
     let Some(e) = level.element(element) else {
         return Vec::new();
     };
-    let Some((points, closed)) = rings(&e).get(ring).copied() else {
+    let Some((points, closed)) = rings(&e).into_iter().nth(ring) else {
         return Vec::new();
     };
     let n = points.len();
@@ -138,13 +156,14 @@ pub fn insert_point(
         return Vec::new();
     }
     let (a, b) = (points[edge], points[(edge + 1) % n]);
+    let own = stored(&e, at);
     let mut out = affected(level, element);
     for (i, e) in out.iter_mut().enumerate() {
         let closed: Vec<bool> = rings(e).iter().map(|r| r.1).collect();
         for (k, r) in rings_mut(e).into_iter().enumerate() {
             if i == 0 {
                 if k == ring {
-                    r.insert(edge + 1, at);
+                    r.insert(edge + 1, own);
                 }
                 continue;
             }
@@ -273,7 +292,7 @@ pub(crate) fn angle(v: Vec2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Color, Tiles, Transform, WallAttachment};
+    use crate::{Color, PathElement, Tiles, WallAttachment};
 
     const FLOOR: ElementRef = ElementRef {
         kind: Kind::Tiles,
@@ -401,6 +420,94 @@ mod tests {
         let door = &level.portals[0];
         assert_eq!(door.wall.unwrap().segment, 0);
         assert_eq!(door.transform.position, Vec2::new(256.0, 0.0));
+    }
+
+    const PATH: ElementRef = ElementRef {
+        kind: Kind::Path,
+        id: 4,
+    };
+
+    /// A three-point path, turned a quarter and doubled in size, so its
+    /// points are at (100, 50), (100, 250) and (100, 450) on the map.
+    fn path_level() -> Level {
+        Level {
+            paths: vec![PathElement {
+                id: 4,
+                transform: Transform {
+                    position: Vec2::new(100.0, 50.0),
+                    rotation: std::f32::consts::FRAC_PI_2,
+                    scale: Vec2::splat(2.0),
+                },
+                points: vec![Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(200.0, 0.0)],
+                closed: false,
+                smoothness: 1.0,
+                texture: "cliff".into(),
+                width: 256.0,
+                layer: 100,
+                fade_in: false,
+                fade_out: false,
+                grow: false,
+                shrink: false,
+                block_light: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn world_points(level: &Level) -> Vec<Vec2> {
+        let path = level.element(PATH).unwrap();
+        rings(&path).swap_remove(0).0
+    }
+
+    fn assert_near(got: &[Vec2], want: &[Vec2]) {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(g.abs_diff_eq(*w, 0.01), "{got:?} {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_turned_paths_points_are_where_they_show() {
+        let want = [
+            Vec2::new(100.0, 50.0),
+            Vec2::new(100.0, 250.0),
+            Vec2::new(100.0, 450.0),
+        ];
+        assert_near(&world_points(&path_level()), &want);
+    }
+
+    #[test]
+    fn a_turned_paths_point_lands_under_the_cursor() {
+        let mut level = path_level();
+        let v = Vertex {
+            element: PATH,
+            ring: 0,
+            index: 1,
+        };
+        let to = Vec2::new(300.0, 260.0);
+        apply(&mut level, |l| move_point(l, v, to));
+        let want = [Vec2::new(100.0, 50.0), to, Vec2::new(100.0, 450.0)];
+        assert_near(&world_points(&level), &want);
+        assert_eq!(level.paths[0].transform.position, Vec2::new(100.0, 50.0));
+    }
+
+    #[test]
+    fn a_paths_points_can_be_added_and_removed() {
+        let mut level = path_level();
+        let at = Vec2::new(90.0, 150.0);
+        apply(&mut level, |l| insert_point(l, PATH, 0, 0, at));
+        assert_near(&world_points(&level)[..2], &[Vec2::new(100.0, 50.0), at]);
+        assert_eq!(level.paths[0].points.len(), 4);
+
+        let v = |index| Vertex {
+            element: PATH,
+            ring: 0,
+            index,
+        };
+        apply(&mut level, |l| remove_point(l, v(1)));
+        apply(&mut level, |l| remove_point(l, v(1)));
+        assert_eq!(level.paths[0].points.len(), 2, "an open line can be two");
+        assert!(remove_point(&level, v(0)).is_empty());
     }
 
     #[test]

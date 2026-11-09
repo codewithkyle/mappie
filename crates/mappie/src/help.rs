@@ -35,8 +35,9 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Editing points",
             &[
-                ("Double-click room or wall", "Start editing its points"),
+                ("Double-click room, wall, path", "Start editing its points"),
                 ("Drag a point", "Move it"),
+                ("Ctrl+drag", "Snap a path's point, free a wall's"),
                 ("Double-click an edge", "Add a point"),
                 ("Del", "Remove the picked point"),
                 ("Esc", "Finish"),

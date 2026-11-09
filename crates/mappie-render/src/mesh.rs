@@ -58,7 +58,7 @@ const GAP_EPSILON: f32 = 0.01;
 /// off); other values draw mitered corners.
 const WALL_JOINT_BEVEL: u32 = 1;
 
-const PATH_SUBDIVISIONS: usize = 8;
+pub const PATH_SUBDIVISIONS: usize = 8;
 
 #[derive(Clone, Copy)]
 enum Item<'a> {
