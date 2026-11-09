@@ -1,7 +1,8 @@
 //! Painting terrain: a brush blends one texture into the weights.
 
-use glam::{UVec2, Vec2};
+use glam::{IVec2, UVec2, Vec2};
 
+use crate::resize::Margins;
 use crate::{AssetPath, Grid, Level, Terrain};
 
 /// Weight samples per cell along each axis of new terrain, as in Dungeondraft.
@@ -122,6 +123,51 @@ impl Terrain {
         let sample = self.weights.get(start..start + self.channels())?;
         let strongest = (0..sample.len().min(limit)).max_by_key(|&i| sample[i])?;
         (sample[strongest] > 0).then_some(strongest)
+    }
+
+    /// Adds and removes samples for `margins`, while `grid` is still the old
+    /// size. New ground is all the texture most of the old edge was, so it
+    /// carries on from what's there.
+    pub(crate) fn resize(&mut self, grid: &Grid, margins: Margins) {
+        let channels = self.channels();
+        let spc = self.samples_per_cell as i32;
+        let old = self.size(grid).as_ivec2();
+        let new = margins.size(grid) * spc;
+        let shift = IVec2::new(margins.left, margins.top) * spc;
+
+        let mut ground = vec![0; channels];
+        ground[self.edge_slot(old.as_uvec2())] = FULL;
+        let mut weights = ground.repeat((new.x * new.y) as usize);
+        let (left, right) = (shift.x.max(0), (old.x + shift.x).min(new.x));
+        if left < right {
+            let bytes = (right - left) as usize * channels;
+            for y in shift.y.max(0)..(old.y + shift.y).min(new.y) {
+                let from = ((y - shift.y) * old.x + left - shift.x) as usize * channels;
+                let to = (y * new.x + left) as usize * channels;
+                weights[to..to + bytes].copy_from_slice(&self.weights[from..from + bytes]);
+            }
+        }
+        self.weights = weights;
+    }
+
+    /// The slot with the most weight around the edge of `size` samples.
+    fn edge_slot(&self, size: UVec2) -> usize {
+        let channels = self.channels();
+        let mut totals = vec![0u64; channels];
+        for y in 0..size.y {
+            let across = if y == 0 || y == size.y - 1 {
+                1
+            } else {
+                (size.x - 1).max(1)
+            };
+            for x in (0..size.x).step_by(across as usize) {
+                let start = (y * size.x + x) as usize * channels;
+                for (total, &weight) in totals.iter_mut().zip(&self.weights[start..]) {
+                    *total += u64::from(weight);
+                }
+            }
+        }
+        (0..channels).max_by_key(|&i| totals[i]).unwrap_or(0)
     }
 }
 

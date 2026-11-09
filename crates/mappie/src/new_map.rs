@@ -11,8 +11,8 @@ use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
 
 /// Limits on a side of the map, in cells.
-const MIN_SIDE: u32 = 1;
-const MAX_SIDE: u32 = 1000;
+pub(crate) const MIN_SIDE: u32 = 1;
+pub(crate) const MAX_SIDE: u32 = 1000;
 /// What each of [`STARTING_TEXTURES`] is called.
 const GROUND_NAMES: [&str; 4] = ["Grass", "Dirt", "Gravel", "Sand"];
 

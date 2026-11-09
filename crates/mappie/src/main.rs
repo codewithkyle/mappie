@@ -10,6 +10,7 @@ mod objects;
 mod packs;
 mod panels;
 mod pick;
+mod resize;
 mod room;
 mod scatter;
 mod select;

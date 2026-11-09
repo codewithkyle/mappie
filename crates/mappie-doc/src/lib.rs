@@ -12,6 +12,7 @@ pub mod edit;
 mod import;
 pub mod points;
 pub mod portals;
+pub mod resize;
 pub mod rooms;
 pub mod terrain;
 mod tiles;

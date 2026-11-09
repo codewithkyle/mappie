@@ -6,6 +6,7 @@
 
 use glam::Vec2;
 
+use crate::resize::Resize;
 use crate::terrain::TerrainChange;
 use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Tiles, Wall};
 
@@ -332,6 +333,7 @@ pub struct Edit {
     pub level: usize,
     changes: Vec<Change>,
     terrain: Option<TerrainChange>,
+    resize: Option<Resize>,
 }
 
 impl Edit {
@@ -342,7 +344,23 @@ impl Edit {
             level,
             changes: Vec::new(),
             terrain: Some(change),
+            resize: None,
         }
+    }
+
+    /// A step that resized the map, which has already been applied.
+    pub(crate) fn resize(label: impl Into<String>, level: usize, change: Resize) -> Self {
+        Self {
+            label: label.into(),
+            level,
+            changes: Vec::new(),
+            terrain: None,
+            resize: Some(change),
+        }
+    }
+
+    pub fn resizes_map(&self) -> bool {
+        self.resize.is_some()
     }
 
     pub fn changes_terrain(&self) -> bool {
@@ -350,10 +368,13 @@ impl Edit {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.terrain.is_none()
+        self.changes.is_empty() && self.terrain.is_none() && self.resize.is_none()
     }
 
     fn redo(&self, doc: &mut Document) {
+        if let Some(r) = &self.resize {
+            return r.redo(doc);
+        }
         let level = &mut doc.levels[self.level];
         for c in &self.changes {
             Change::apply(level, c.index, &c.before, &c.after);
@@ -366,6 +387,9 @@ impl Edit {
     /// Takes the edit back without going through a history, for one that
     /// was never recorded.
     pub fn undo(&self, doc: &mut Document) {
+        if let Some(r) = &self.resize {
+            return r.undo(doc);
+        }
         let level = &mut doc.levels[self.level];
         for c in self.changes.iter().rev() {
             Change::apply(level, c.index, &c.after, &c.before);
@@ -409,6 +433,7 @@ impl<'a> EditBuilder<'a> {
                 level,
                 changes: Vec::new(),
                 terrain: None,
+                resize: None,
             },
         }
     }

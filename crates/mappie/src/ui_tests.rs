@@ -11,6 +11,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use glam::Vec2;
 use mappie_doc::edit::{Element, ElementRef, Kind};
+use mappie_doc::resize::Margins;
 use mappie_render::Renderer;
 
 use crate::app::App;
@@ -1549,6 +1550,130 @@ fn a_new_maps_size_can_be_typed() {
     key(&mut h, Modifiers::NONE, Key::Enter);
     assert_eq!(h.state().new_map.width, 137);
     assert_eq!(h.state().new_map.height, 20);
+}
+
+#[test]
+fn the_map_grows_and_shrinks_on_any_side() {
+    let Some(mut h) = bare_app() else { return };
+    h.state_mut().create(crate::new_map::NewMap::default());
+    h.run_steps(3);
+    let object = |x: f32| mappie_doc::Object {
+        id: x as u64 + 1000,
+        transform: mappie_doc::Transform {
+            position: Vec2::new(x, 256.0),
+            ..Default::default()
+        },
+        mirror: false,
+        texture: "res://missing.png".into(),
+        layer: 100,
+        shadow: false,
+        block_light: false,
+        custom_color: None,
+    };
+    h.state_mut().doc.as_mut().unwrap().doc.levels[0]
+        .objects
+        .extend([object(256.0), object(4096.0)]);
+
+    button(&mut h, "Edit");
+    h.get_by_label_contains("Resize Map").click();
+    h.run_steps(3);
+    assert!(h.state().resize.is_some());
+    shot(&mut h, "resize-empty");
+
+    button(&mut h, "Top one more");
+    button(&mut h, "Top one more");
+    button(&mut h, "Bottom one less");
+    // In the order they're laid out: top, left, right, bottom.
+    h.get_all_by_role(Role::SpinButton).nth(2).unwrap().click();
+    h.run_steps(3);
+    h.event(egui::Event::Text("-6".to_owned()));
+    h.run_steps(2);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().resize,
+        Some(Margins {
+            top: 2,
+            bottom: -1,
+            left: 0,
+            right: -6
+        })
+    );
+    h.get_by_label_contains("1 object");
+    shot(&mut h, "resize-set");
+    button(&mut h, "Resize");
+    h.run_steps(3);
+
+    let app = h.state();
+    let doc = &app.doc.as_ref().unwrap().doc;
+    assert!(app.resize.is_none());
+    assert_eq!((doc.grid.width, doc.grid.height), (14, 21));
+    assert_eq!(doc.levels[0].objects.len(), 1);
+    assert_eq!(doc.levels[0].objects[0].transform.position.y, 256.0 * 3.0);
+    let terrain = doc.levels[0].terrain.as_ref().unwrap();
+    assert_eq!(terrain.weights.len(), 14 * 21 * 16 * 4);
+    assert!(app.is_dirty());
+    shot(&mut h, "resize-done");
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    let doc = &h.state().doc.as_ref().unwrap().doc;
+    assert_eq!((doc.grid.width, doc.grid.height), (20, 20));
+    assert_eq!(doc.levels[0].objects.len(), 2);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    h.run_steps(3);
+    let doc = &h.state().doc.as_ref().unwrap().doc;
+    assert_eq!((doc.grid.width, doc.grid.height), (14, 21));
+    assert_eq!(doc.levels[0].objects.len(), 1);
+}
+
+#[test]
+fn a_side_cannot_take_the_map_below_one_cell() {
+    let Some(mut h) = bare_app() else { return };
+    let new = crate::new_map::NewMap {
+        width: 2,
+        ..Default::default()
+    };
+    h.state_mut().create(new);
+    h.state_mut().side_tab = crate::panels::SideTab::Map;
+    h.run_steps(3);
+    shot(&mut h, "resize-map-tab");
+    button(&mut h, "Resize…");
+    button(&mut h, "Left one less");
+    assert_eq!(h.state().resize.unwrap().left, -1);
+    button(&mut h, "Left one less");
+    assert_eq!(h.state().resize.unwrap().left, -1, "stops at one cell wide");
+    button(&mut h, "Cancel");
+    let doc = &h.state().doc.as_ref().unwrap().doc;
+    assert_eq!(doc.grid.width, 2);
+    assert!(!h.state().is_dirty());
+}
+
+#[test]
+fn a_real_map_resizes_and_comes_back() {
+    let Some(mut h) = harness() else { return };
+    h.run_steps(3);
+    let before = h.state().doc.as_ref().unwrap().doc.to_json().unwrap();
+    let grid = h.state().doc.as_ref().unwrap().doc.grid.clone();
+    let margins = Margins {
+        top: 3,
+        bottom: -2,
+        left: -4,
+        right: 5,
+    };
+    h.state_mut().resize_map(margins);
+    h.run_steps(3);
+    let open = h.state().doc.as_ref().unwrap();
+    assert_eq!(open.doc.grid.width, grid.width + 1);
+    assert_eq!(open.doc.grid.height, grid.height + 1);
+    shot(&mut h, "resize-outpost");
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().doc.to_json().unwrap(),
+        before
+    );
 }
 
 #[test]

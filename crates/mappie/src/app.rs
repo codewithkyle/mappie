@@ -9,6 +9,7 @@ use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::History;
+use mappie_doc::resize::Margins;
 use mappie_doc::{Document, PackRef};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
@@ -82,6 +83,8 @@ pub struct App {
     /// The new map dialog is showing, and what it last said.
     pub(crate) new_map_open: bool,
     pub(crate) new_map: NewMap,
+    /// What the resize dialog says, while it's showing.
+    pub(crate) resize: Option<Margins>,
     /// The export dialog is showing.
     export_open: bool,
     /// The keyboard shortcuts window is showing.
@@ -325,6 +328,7 @@ impl App {
             confirm: None,
             new_map_open: false,
             new_map: NewMap::default(),
+            resize: None,
             export_open: false,
             shortcuts_open: false,
             side_tab: SideTab::default(),
@@ -480,7 +484,10 @@ impl App {
         let Some(edit) = edit else { return };
         // Select what the step touched, so it's visible what changed.
         let (level, touched, terrain) = (edit.level, edit.touched(redo), edit.changes_terrain());
-        if level == self.level {
+        if edit.resizes_map() {
+            self.load_level(self.level);
+            self.viewport.fit_pending = true;
+        } else if level == self.level {
             self.refresh(Changed {
                 geometry: true,
                 lighting: true,
@@ -509,6 +516,7 @@ impl App {
     fn is_modal(&self) -> bool {
         self.confirm.is_some()
             || self.new_map_open
+            || self.resize.is_some()
             || self.export_open
             || self.packs_open
             || !self.map_packs.is_empty()
@@ -960,6 +968,7 @@ impl eframe::App for App {
         self.refresh(changed);
         self.confirm_dialog(&ctx);
         self.new_map_dialog(&ctx);
+        self.resize_dialog(&ctx);
         self.export_dialog(&ctx);
         self.packs_dialog(&ctx);
         self.map_packs_dialog(&ctx);

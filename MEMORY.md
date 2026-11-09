@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: opt-in asset packs and a simpler New Map (item 22).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: resizing the map (item 23).
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 156 tests; includes naga validation of every WGSL shader
+cargo test                       # 169 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -198,6 +198,14 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Same pack twice:** `add_pack` leaves out a second copy with the same id.
    - **`Document::note_packs`** on save records the packs a map uses, so a missing one can still be named under Problems.
    - The panic-on-missing-glyph behaviour is kittest's only; the real app draws a box. Don't put characters Ubuntu-Light lacks (such as →) in UI text or tests fail.
+
+23. **Resizing the map.** Edit > Resize Map… or "Resize…" on the Map tab; `mappie/src/resize.rs` (dialog), `mappie-doc/src/resize.rs` (`Margins`).
+   - The dialog gives each side a number with − and + (negative takes cells off), a picture of what's kept, added and cut, the resulting size, and what will be removed. Each side is limited so the map stays 1-1000 cells.
+   - Applies to every level. The map's top left is the world origin, so adding to the top or left moves everything; whole-cell moves keep tiles on the grid.
+   - **Shrinking removes only what has nothing left on the map**, and the dialog says how much first. Objects, lights and freestanding doors count by their centre; floors, walls, paths and patterns by their bounds. Anything partly on stays whole, so it overhangs the edge in the editor and is cut off by exports. Doors in walls go with the wall.
+   - **New terrain** is all the one texture most of the old edge was, so a repainted or imported base carries on. Painted ground running off the old edge meets it with a hard line.
+   - **Undo:** `Edit.resize` keeps every level whole (a resize touches everything) and redo recomputes it. `App::undo` does a full `load_level` and re-fits the view.
+   - Not moved: cave bitmaps and `unmodeled` DD data (roofs, water, text), which aren't drawn yet. When those get implemented, resized maps will need handling.
 
 ## Format knowledge (learned the hard way)
 

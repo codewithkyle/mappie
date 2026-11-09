@@ -127,6 +127,10 @@ impl App {
                 self.edit(|t| t.delete());
             }
             ui.separator();
+            if item(ui, has_doc, "Resize Map…", "") {
+                self.open_resize();
+            }
+            ui.separator();
             if item(ui, has_doc, "Select All", "Ctrl+A") {
                 let filter = self.select.filter;
                 self.edit(|t| {
@@ -449,11 +453,26 @@ impl App {
         self.packs_section(ui);
     }
 
-    fn about_section(&self, ui: &mut egui::Ui) {
+    fn about_section(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .horizontal(|ui| {
+                let Some(open) = &self.doc else { return false };
+                let grid = &open.doc.grid;
+                ui.vertical(|ui| {
+                    ui.strong(open.name());
+                    ui.weak(format!("{} × {} cells", grid.width, grid.height));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.button("Resize…").clicked()
+                })
+                .inner
+            })
+            .inner
+        {
+            self.open_resize();
+        }
         let Some(open) = &self.doc else { return };
         let doc = &open.doc;
-        ui.strong(open.name());
-        ui.weak(format!("{} × {} cells", doc.grid.width, doc.grid.height));
         let Some(level) = doc.levels.get(self.level) else {
             return;
         };
@@ -570,17 +589,20 @@ impl App {
                 // Edit the offset as distance + light angle; it's easier to reason about.
                 let mut distance = shadow.offset.length();
                 let mut angle = shadow.offset.y.atan2(shadow.offset.x).to_degrees();
+                // The sliders round what they're given just by showing it,
+                // which mustn't count as changing the shadow.
+                let shown = (distance.round(), angle.round());
                 ui.label("Distance");
-                let d = ui.add(egui::Slider::new(&mut distance, 0.0..=128.0).integer());
+                ui.add(egui::Slider::new(&mut distance, 0.0..=128.0).integer());
                 ui.end_row();
                 ui.label("Angle");
-                let a = ui.add(
+                ui.add(
                     egui::Slider::new(&mut angle, -180.0..=180.0)
                         .max_decimals(0)
                         .suffix("°"),
                 );
                 ui.end_row();
-                if d.changed() || a.changed() {
+                if (distance.round(), angle.round()) != shown {
                     shadow.offset = glam::Vec2::from_angle(angle.to_radians()) * distance;
                 }
             });
