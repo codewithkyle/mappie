@@ -84,6 +84,22 @@ pub fn cell(
     response
 }
 
+/// A cell showing `mark` instead of a picture, for choosing nothing.
+pub fn blank_cell(ui: &mut Ui, mark: &str, name: &str, on: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), Sense::click());
+    describe(&response, name, on, egui::Role::Button);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, fill(ui, &response, on));
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        mark,
+        egui::FontId::proportional(24.0),
+        ui.visuals().weak_text_color(),
+    );
+    response
+}
+
 /// A picture of `path` as `form`, with its name beside it.
 pub fn row(
     ui: &mut Ui,

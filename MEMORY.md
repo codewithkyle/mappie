@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: UI pass (item 21).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: New Map, recent maps and adding packs (item 22).
 
 ## What this is
 
@@ -49,13 +49,14 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 136 tests; includes naga validation of every WGSL shader
+cargo test                       # 153 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
 cargo fmt
 cargo run --release -p mappie -- "samples/Dune Reavers Outpost - 328.dungeondraft_map"
-#   defaults: --dd dd/Dungeondraft.pck --packs samples
+#   run from the repo, dd/Dungeondraft.pck and samples/ are used unless --dd / --packs say otherwise
+#   --settings <file> keeps settings somewhere other than ~/.config/mappie/settings.json
 cargo run --release -p ddtool -- render "samples/Dune Reavers Outpost - 328.dungeondraft_map" -o out.png --width 5120 --no-grid
 #   also: --cells x,y,w,h (crop in grid cells), --no-light, --light-size, --bounce, --bounce-reach, --brightness
 cargo run -p ddtool -- texture <pack> <path> -o out.png   # -o is required
@@ -187,6 +188,16 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Icons: Phosphor through `egui-pop-phosphor` 0.15 (fork of `egui-phosphor` for egui 0.37; font and constants only, no build script). Swap to upstream when it supports the egui in use.
    - `browser::grid` must set its spacing *before* `show_rows`, which works out the visible rows from it; otherwise jumping to an asset far down a long list misses.
 
+22. **New Map, recent maps, adding packs in the app.**
+   - **New Map** (`mappie/src/new_map.rs`, Ctrl+N, File menu, welcome screen): size in cells (4-256, Small/Medium/Large presets) and a starting ground (DD's grass, dirt, gravel, sand, or none). `Document::new` gives one "Ground" level with DD's eight named layers and white ambient. The map is "Untitled" (`OpenDoc.path` is `None`) and not dirty until edited; the first save asks where.
+   - **Settings** (`mappie/src/settings.rs`): `~/.config/mappie/settings.json` (`$XDG_CONFIG_HOME` honoured) holds the DD path, pack folders/files and the last 10 maps. A file that can't be read is left alone and nothing is saved over it that run. Under `cfg!(test)` there's no default path, so tests can't touch the real settings.
+   - **Recent maps:** File > Open Recent and the welcome screen. Opening or saving puts a map on top. One that's gone is dropped from the list when clicked.
+   - **Asset Packs window** (`mappie/src/packs.rs`; File menu, Map tab "Manage…", welcome screen): add folders (searched through subfolders, `find_packs`) or single packs, remove them (no files touched), set where DD's own assets are. Each folder says how many packs it held. Packs from `--packs` show as "this run only" and can't be removed.
+   - **No restart:** `App::reload_packs` reads everything on a thread (`packs_job`), then `use_library` swaps library, catalogs, thumbnails, and clears the renderer's textures before reloading the level, so newly found textures appear and removed ones show as missing. It waits for any drag on the map to end. Tools drop chosen assets that are gone (`assets_changed`), and browsers forget index-based results (`forget_results`).
+   - **Same pack twice:** `add_pack` leaves out a second copy with the same id.
+   - **`Document::note_packs`** on save records the packs a map uses, so a missing one can still be named under Problems.
+   - The panic-on-missing-glyph behaviour is kittest's only; the real app draws a box. Don't put characters Ubuntu-Light lacks (such as →) in UI text or tests fail.
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers
@@ -308,7 +319,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 ## Next up
 
-The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) is done too. Agreed follow-up from it: **New Map** (there's no way to start a map from scratch yet), a recent files list, and adding packs from inside the app (packs are only set on the command line). Other candidates (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
+The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) and New Map, recent maps and adding packs (item 22) are done too. Candidates (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
 
 ## Original editor plan (kept for reference)
 
@@ -352,6 +363,7 @@ Ask the user which tools matter most before going deep. The original plan was "e
   - Samplers use `MipmapFilterMode`; colour attachments need `depth_slice`.
   - Instances come from `InstanceDescriptor::new_without_display_handle_from_env()`; wait with `PollType::wait_indefinitely()`.
   - `get_mapped_range` returns a `Result`.
+- **Waiting in UI tests:** use `wait_until` for anything finishing on a thread (catalogs, thumbnails, packs). Fixed loop counts let a slow run carry on with the work undone.
 - **egui_kittest 0.37** (dev-dep, features eframe+wgpu): `Harness::builder().wgpu().build_eframe(..)` runs the real app headless with paint callbacks; the accessibility check must be off (unlabelled sliders). `consume_key` ignores extra Shift/Alt, so check Shift variants first.
 - **glam 0.34** has no `Mat4::orthographic_rh`, so the 2D projection is built by hand in `Camera`.
 - **naga `=30.0.1`** is pinned as a dev-dependency to validate shaders offline. Add new WGSL files to the validation test (`lighting::shader_sources()` chains the lighting shaders).

@@ -202,6 +202,13 @@ impl AssetBrowser {
         self.query = query.to_owned();
     }
 
+    /// The catalog was replaced, so results and tags don't mean what they did.
+    pub fn forget_results(&mut self) {
+        self.matches.clear();
+        self.searched = None;
+        self.tag = None;
+    }
+
     /// Shows the chosen asset next frame, even if the search hides it.
     pub fn reveal(&mut self) {
         self.reveal = true;
@@ -368,6 +375,12 @@ impl Default for ObjectTool {
 }
 
 impl ObjectTool {
+    /// The asset packs changed; what was chosen may be gone.
+    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+        self.browser.forget_results();
+        self.chosen.take_if(|p| !assets.contains(p));
+    }
+
     /// Whether a drag is scattering objects.
     pub fn is_busy(&self) -> bool {
         self.stroke.is_some()

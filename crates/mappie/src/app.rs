@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -7,8 +8,8 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use mappie_assets::AssetLibrary;
-use mappie_doc::Document;
 use mappie_doc::edit::History;
+use mappie_doc::{Document, PackRef};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
@@ -16,11 +17,14 @@ use crate::doors::DoorTool;
 use crate::export;
 use crate::help;
 use crate::lights::LightTool;
+use crate::new_map::NewMap;
 use crate::objects::{Catalog, ObjectTool};
+use crate::packs::{self, Catalogs, Library};
 use crate::panels::{self, SideTab};
 use crate::pick::Sprite;
-use crate::room::{Asset, RoomTool, room_assets};
+use crate::room::{Asset, RoomTool};
 use crate::select::{Changed, SelectTool, Selection, Target};
+use crate::settings::Settings;
 use crate::terrain::TerrainTool;
 use crate::theme::{self, icon};
 use crate::thumbs::Thumbnails;
@@ -29,8 +33,21 @@ use crate::viewport::Viewport;
 pub struct App {
     pub(crate) render_state: RenderState,
     pub(crate) assets: Arc<AssetLibrary>,
-    /// Problems loading asset packs at startup.
+    /// Problems loading asset packs.
     pub(crate) asset_errors: Vec<String>,
+    pub(crate) settings: Settings,
+    /// Where settings are kept, if they can be.
+    settings_path: Option<PathBuf>,
+    /// Dungeondraft's own assets.
+    pub(crate) dungeondraft: Option<PathBuf>,
+    /// Pack folders named when starting the app, used for this run only.
+    pub(crate) command_line_packs: Vec<PathBuf>,
+    /// How many packs each folder or file held.
+    pub(crate) packs_found: HashMap<PathBuf, usize>,
+    /// The packs being read again after a change.
+    pub(crate) packs_job: Option<JoinHandle<(Library, Catalogs)>>,
+    /// The asset packs window is showing.
+    pub(crate) packs_open: bool,
     pub(crate) doc: Option<OpenDoc>,
     pub(crate) level: usize,
     pub(crate) viewport: Viewport,
@@ -50,10 +67,13 @@ pub struct App {
     pub(crate) door_catalog: Option<Catalog>,
     pub(crate) light_catalog: Option<Catalog>,
     pub(crate) terrain_catalog: Option<Catalog>,
-    catalog_job: Option<JoinHandle<(Catalog, Catalog, Catalog, Catalog)>>,
+    catalog_job: Option<JoinHandle<Catalogs>>,
     pub(crate) thumbs: Thumbnails,
     /// Waiting on the unsaved-changes prompt before doing this.
     confirm: Option<Pending>,
+    /// The new map dialog is showing, and what it last said.
+    pub(crate) new_map_open: bool,
+    pub(crate) new_map: NewMap,
     /// The export dialog is showing.
     export_open: bool,
     /// The keyboard shortcuts window is showing.
@@ -72,7 +92,8 @@ pub struct App {
 
 pub(crate) struct OpenDoc {
     pub(crate) doc: Document,
-    path: PathBuf,
+    /// Where it's kept; a new map isn't anywhere until it's saved.
+    pub(crate) path: Option<PathBuf>,
     pub(crate) import_warnings: Vec<String>,
     pub(crate) report: LoadReport,
     pub(crate) history: History,
@@ -90,8 +111,17 @@ impl OpenDoc {
 
     pub(crate) fn name(&self) -> String {
         self.path
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            .as_deref()
+            .and_then(Path::file_name)
+            .map_or_else(|| UNTITLED.to_owned(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// What to suggest calling files made from this map.
+    fn stem(&self) -> String {
+        self.path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or_else(|| UNTITLED.to_owned(), |s| s.to_string_lossy().into_owned())
     }
 }
 
@@ -183,6 +213,8 @@ impl Tool {
 pub(crate) enum Pending {
     /// Ask for a map and open it.
     Open,
+    OpenPath(PathBuf),
+    Create(NewMap),
     Quit,
 }
 
@@ -204,25 +236,56 @@ impl App {
             .callback_resources
             .insert(renderer);
 
-        let (assets, asset_errors) = load_assets(&args.dd, &args.packs);
-        let assets = Arc::new(assets);
-        let (tilesets, wall_textures) = room_assets(&assets);
+        let mut settings_path = args.settings.clone().or_else(Settings::default_path);
+        let (settings, settings_error) = match settings_path.as_deref().map(Settings::load) {
+            Some(Ok(settings)) => (settings, None),
+            Some(Err(e)) => {
+                // Leave a file we can't read alone rather than replace it.
+                settings_path = None;
+                let e = format!("Couldn't read settings, so changes won't be kept. {e}");
+                (Settings::default(), Some(e))
+            }
+            None => (Settings::default(), None),
+        };
+        // When run from the repository, its Dungeondraft install and samples.
+        let found = |p: &str| Path::new(p).exists().then(|| PathBuf::from(p));
+        let dungeondraft = args
+            .dd
+            .clone()
+            .or_else(|| settings.dungeondraft.clone())
+            .or_else(|| found("dd/Dungeondraft.pck"));
+        let command_line_packs = match args.packs.is_empty() {
+            true => found("samples").into_iter().collect(),
+            false => args.packs.clone(),
+        };
+        let sources: Vec<PathBuf> = command_line_packs
+            .iter()
+            .chain(&settings.packs)
+            .cloned()
+            .collect();
+        let Library {
+            assets,
+            errors: asset_errors,
+            found: packs_found,
+            tilesets,
+            walls: wall_textures,
+        } = packs::load(dungeondraft.as_deref(), &sources);
         let thumbs = Thumbnails::new(assets.clone(), cc.egui_ctx.clone());
         let catalog_job = {
             let assets = assets.clone();
-            std::thread::spawn(move || {
-                (
-                    Catalog::new(&assets, "objects"),
-                    Catalog::new(&assets, "portals"),
-                    Catalog::new(&assets, "lights"),
-                    Catalog::new(&assets, "terrain"),
-                )
-            })
+            std::thread::spawn(move || packs::catalogs(&assets))
         };
         let mut app = Self {
             render_state,
             assets,
             asset_errors,
+            settings,
+            settings_path,
+            dungeondraft,
+            command_line_packs,
+            packs_found,
+            packs_job: None,
+            packs_open: false,
             doc: None,
             level: 0,
             viewport: Viewport::default(),
@@ -243,6 +306,8 @@ impl App {
             catalog_job: Some(catalog_job),
             thumbs,
             confirm: None,
+            new_map_open: false,
+            new_map: NewMap::default(),
             export_open: false,
             shortcuts_open: false,
             side_tab: SideTab::default(),
@@ -256,27 +321,58 @@ impl App {
         if let Some(map) = &args.map {
             app.open(map);
         }
+        if app.error.is_none() {
+            app.error = settings_error;
+        }
         app
     }
 
-    fn open(&mut self, path: &Path) {
+    pub(crate) fn open(&mut self, path: &Path) {
         match open_document(path) {
             Ok((doc, import_warnings)) => {
-                self.doc = Some(OpenDoc {
-                    doc,
-                    path: path.to_owned(),
-                    import_warnings,
-                    report: LoadReport::default(),
-                    history: History::default(),
-                    selection: Selection::new(),
-                    saved_state: 0,
-                    settings_changed: false,
-                });
-                self.load_level(0);
-                self.viewport.fit_pending = true;
-                self.error = None;
+                self.show_document(doc, Some(path.to_owned()), import_warnings);
+                self.settings.add_recent(path);
+                self.save_settings();
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                if !path.exists() {
+                    self.settings.forget_recent(path);
+                    self.save_settings();
+                }
+            }
+        }
+    }
+
+    /// Makes `doc` the map being edited, replacing any other.
+    pub(crate) fn show_document(
+        &mut self,
+        doc: Document,
+        path: Option<PathBuf>,
+        import_warnings: Vec<String>,
+    ) {
+        self.doc = Some(OpenDoc {
+            doc,
+            path,
+            import_warnings,
+            report: LoadReport::default(),
+            history: History::default(),
+            selection: Selection::new(),
+            saved_state: 0,
+            settings_changed: false,
+        });
+        self.load_level(0);
+        self.viewport.fit_pending = true;
+        self.error = None;
+    }
+
+    /// Keeps the settings for next time, if there's somewhere to.
+    pub(crate) fn save_settings(&mut self) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        if let Err(e) = self.settings.save(path) {
+            self.error = Some(format!("Saving settings to {}: {e}", path.display()));
         }
     }
 
@@ -387,39 +483,47 @@ impl App {
 
     /// A tool is partway through something that undo or switching tools
     /// would disturb.
-    fn is_busy(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         self.select.is_busy() || self.terrain.is_busy() || self.objects.is_busy()
     }
 
     /// A dialog is waiting for an answer, so the map shouldn't react.
     fn is_modal(&self) -> bool {
-        self.confirm.is_some() || self.export_open || self.shortcuts_open
+        self.confirm.is_some()
+            || self.new_map_open
+            || self.export_open
+            || self.packs_open
+            || self.shortcuts_open
     }
 
-    fn is_dirty(&self) -> bool {
+    pub(crate) fn is_dirty(&self) -> bool {
         self.doc.as_ref().is_some_and(OpenDoc::is_dirty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn title_for_tests(&self) -> &str {
+        &self.title
     }
 
     /// Saves in place if the map is already a .mappie file. Returns whether it saved.
     pub(crate) fn save(&mut self) -> bool {
         let Some(open) = &self.doc else { return false };
-        if open.path.extension().is_none_or(|e| e != "mappie") {
-            return self.save_as();
+        match open
+            .path
+            .clone()
+            .filter(|p| p.extension().is_some_and(|e| e == "mappie"))
+        {
+            Some(path) => self.save_to(path),
+            None => self.save_as(),
         }
-        let path = open.path.clone();
-        self.save_to(path)
     }
 
     /// Returns whether it saved.
     pub(crate) fn save_as(&mut self) -> bool {
         let Some(open) = &self.doc else { return false };
-        let stem = open
-            .path
-            .file_stem()
-            .map_or("map".into(), |s| s.to_string_lossy().into_owned());
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Mappie map", &["mappie"])
-            .set_file_name(format!("{stem}.mappie"))
+            .set_file_name(format!("{}.mappie", open.stem()))
             .save_file()
         else {
             return false;
@@ -427,15 +531,30 @@ impl App {
         self.save_to(path)
     }
 
-    fn save_to(&mut self, path: PathBuf) -> bool {
+    pub(crate) fn save_to(&mut self, path: PathBuf) -> bool {
         let Some(open) = &mut self.doc else {
             return false;
         };
+        let assets = &self.assets;
+        open.doc.note_packs(|id| {
+            let meta = assets
+                .packs()
+                .iter()
+                .find_map(|p| p.meta.as_ref().filter(|m| m.id == id))?;
+            Some(PackRef {
+                id: meta.id.clone(),
+                name: meta.name.clone(),
+                version: meta.version.clone(),
+                author: meta.author.clone(),
+            })
+        });
         match open.doc.save(&path) {
             Ok(()) => {
-                open.path = path;
                 open.saved_state = open.history.state();
                 open.settings_changed = false;
+                self.settings.add_recent(&path);
+                open.path = Some(path);
+                self.save_settings();
                 true
             }
             Err(e) => {
@@ -494,10 +613,7 @@ impl App {
     /// Asks where to put the image, then exports it.
     fn export_as(&mut self) {
         let Some(open) = &self.doc else { return };
-        let stem = open
-            .path
-            .file_stem()
-            .map_or("map".into(), |s| s.to_string_lossy().into_owned());
+        let stem = open.stem();
         let name = match open.doc.levels.len() {
             0 | 1 => stem,
             _ => format!("{stem} - {}", open.doc.levels[self.level].name),
@@ -580,6 +696,8 @@ impl App {
                     self.open(&path);
                 }
             }
+            Pending::OpenPath(path) => self.open(&path),
+            Pending::Create(new) => self.create(new),
             Pending::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -629,13 +747,56 @@ impl App {
     /// Takes in the catalogs once the background job has made them.
     fn collect_catalogs(&mut self) {
         if let Some(job) = self.catalog_job.take_if(|j| j.is_finished())
-            && let Ok((objects, doors, lights, terrain)) = job.join()
+            && let Ok(catalogs) = job.join()
         {
-            self.catalog = Some(objects);
-            self.door_catalog = Some(doors);
-            self.light_catalog = Some(lights);
-            self.terrain_catalog = Some(terrain);
+            self.set_catalogs(catalogs);
         }
+    }
+
+    fn set_catalogs(&mut self, (objects, doors, lights, terrain): Catalogs) {
+        self.catalog = Some(objects);
+        self.door_catalog = Some(doors);
+        self.light_catalog = Some(lights);
+        self.terrain_catalog = Some(terrain);
+    }
+
+    /// Takes in the packs once they've been read again, unless a drag on the
+    /// map is partway through; reloading the level would disturb it.
+    fn collect_packs(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(job) = self.packs_job.take_if(|j| j.is_finished()) else {
+            return;
+        };
+        match job.join() {
+            Ok((library, catalogs)) => self.use_library(ctx, library, catalogs),
+            Err(_) => self.error = Some("Loading the asset packs failed unexpectedly.".to_owned()),
+        }
+    }
+
+    /// Switches everything over to a newly read set of packs.
+    fn use_library(&mut self, ctx: &egui::Context, library: Library, catalogs: Catalogs) {
+        self.assets = library.assets;
+        self.asset_errors = library.errors;
+        self.packs_found = library.found;
+        self.tilesets = library.tilesets;
+        self.wall_textures = library.walls;
+        self.thumbs = Thumbnails::new(self.assets.clone(), ctx.clone());
+        // Still working from the old packs, if it's not done.
+        self.catalog_job = None;
+        self.set_catalogs(catalogs);
+        self.room.assets_changed(&self.assets);
+        self.objects.assets_changed(&self.assets);
+        self.doors.assets_changed(&self.assets);
+        self.lights.assets_changed(&self.assets);
+        self.terrain.assets_changed();
+        {
+            let mut renderer = self.render_state.renderer.write();
+            let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+            r.forget_textures();
+        }
+        self.load_level(self.level);
     }
 
     pub(crate) fn set_tool(&mut self, tool: Tool) {
@@ -669,6 +830,7 @@ impl eframe::App for App {
             self.title = title;
         }
 
+        self.collect_packs(&ctx);
         self.thumbs.begin_frame();
         self.finish_export();
         if !self.is_modal() {
@@ -772,7 +934,9 @@ impl eframe::App for App {
         }
         self.refresh(changed);
         self.confirm_dialog(&ctx);
+        self.new_map_dialog(&ctx);
         self.export_dialog(&ctx);
+        self.packs_dialog(&ctx);
         if self.shortcuts_open {
             self.shortcuts_open = help::shortcuts(&ctx);
         }
@@ -793,6 +957,9 @@ impl App {
         use egui::{Key, Modifiers};
         let typing = ctx.egui_wants_keyboard_input();
         let key = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if key(Modifiers::COMMAND, Key::N) {
+            self.open_new_map();
+        }
         if key(Modifiers::COMMAND, Key::O) {
             self.request(ctx, Pending::Open);
         }
@@ -831,29 +998,11 @@ impl App {
     }
 }
 
+/// What a map is called until it's saved.
+const UNTITLED: &str = "Untitled";
+
 /// How long the status bar says an export finished.
 pub(crate) const EXPORTED_NOTICE: Duration = Duration::from_secs(10);
-
-fn load_assets(dd: &Path, pack_dirs: &[PathBuf]) -> (AssetLibrary, Vec<String>) {
-    let mut lib = AssetLibrary::new();
-    let mut errors = Vec::new();
-    if let Err(e) = lib.add_pack(dd) {
-        errors.push(format!("Dungeondraft assets ({}): {e}", dd.display()));
-    }
-    for dir in pack_dirs {
-        match lib.add_pack_dir(dir) {
-            Ok(failures) => {
-                errors.extend(
-                    failures
-                        .into_iter()
-                        .map(|(p, e)| format!("{}: {e}", p.display())),
-                );
-            }
-            Err(e) => errors.push(format!("{}: {e}", dir.display())),
-        }
-    }
-    (lib, errors)
-}
 
 fn open_document(path: &Path) -> Result<(Document, Vec<String>)> {
     if path.extension().is_some_and(|e| e == "dungeondraft_map") {

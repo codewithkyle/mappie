@@ -8,9 +8,6 @@ use glam::Vec2;
 
 use crate::*;
 
-/// Dungeondraft's fixed world units per grid cell.
-const DD_CELL_SIZE: f32 = 256.0;
-
 /// Converts a parsed Dungeondraft map. Returns the document plus warnings
 /// about anything that couldn't be carried over faithfully.
 pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<String>) {
@@ -18,7 +15,7 @@ pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<S
     let world = &map.world;
 
     let grid = Grid {
-        cell_size: DD_CELL_SIZE,
+        cell_size: CELL_SIZE,
         width: world.width,
         height: world.height,
         color: world
@@ -215,7 +212,7 @@ impl Importer {
             let (tiles, hidden) = tiles::from_grid(
                 &grid,
                 world.width as usize,
-                DD_CELL_SIZE,
+                CELL_SIZE,
                 &rooms,
                 &mut self.next_id,
             );

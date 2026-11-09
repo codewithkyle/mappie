@@ -14,6 +14,7 @@ const COLUMNS: [&[Group]; 3] = [
             "Everywhere",
             &[
                 ("V B O D L T", "Switch tools"),
+                ("Ctrl+N", "New map"),
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
                 ("Ctrl+E", "Export an image"),

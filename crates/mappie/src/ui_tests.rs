@@ -35,8 +35,9 @@ fn harness_for(map: &str) -> Option<Harness<'static, App>> {
     }
     Some(build(crate::Args {
         map: Some(map),
-        dd,
+        dd: Some(dd),
         packs: vec![root().join("samples")],
+        settings: None,
     }))
 }
 
@@ -106,6 +107,16 @@ fn drag(h: &mut Harness<App>, from: Pos2, to: Pos2) {
     press(h, to, false, Modifiers::NONE);
     h.step();
     h.step();
+}
+
+/// Runs frames until `done`, for work that finishes in its own time.
+fn wait_until(h: &mut Harness<App>, mut done: impl FnMut(&mut App) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(h.state_mut()) {
+        assert!(start.elapsed().as_secs() < 120, "gave up waiting");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn key(h: &mut Harness<App>, modifiers: Modifiers, k: Key) {
@@ -522,15 +533,10 @@ fn room_pickers_show_pictures() {
     assert_eq!(h.state().room.wall, wall);
 
     // Pictures load in the background; walls come as readable strips.
-    for _ in 0..200 {
-        h.step();
-        let app = h.state_mut();
+    wait_until(&mut h, |app| {
         let tile_ready = app.thumbs.picture(&tile, Form::Thumb).is_some();
-        if tile_ready && app.thumbs.picture(&wall, Form::Strip).is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+        tile_ready && app.thumbs.picture(&wall, Form::Strip).is_some()
+    });
     h.step();
     let app = h.state_mut();
     assert!(app.thumbs.picture(&tile, Form::Thumb).is_some());
@@ -553,13 +559,7 @@ fn door_tool_sets_doors_in_walls() {
     let start = level(&h);
     key(&mut h, Modifiers::NONE, Key::D);
     assert_eq!(h.state().tool, crate::app::Tool::Door);
-    for _ in 0..500 {
-        h.step();
-        if h.state().door_catalog.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.door_catalog.is_some());
     h.state_mut()
         .doors
         .browser
@@ -586,13 +586,7 @@ fn door_tool_sets_doors_in_walls() {
     let view = h.state().viewport.last_view.unwrap();
     let screen = view.to_screen(spot);
     h.hover_at(screen);
-    for _ in 0..300 {
-        h.step();
-        if h.state_mut().thumbs.preview(&door).is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.thumbs.preview(&door).is_some());
     h.run_steps(2);
     shot(&mut h, "16-door-preview");
 
@@ -654,13 +648,7 @@ fn light_tool_places_and_picks_up_lights() {
     let start = lights(&h);
     key(&mut h, Modifiers::NONE, Key::L);
     assert_eq!(h.state().tool, crate::app::Tool::Light);
-    for _ in 0..500 {
-        h.step();
-        if h.state().light_catalog.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.light_catalog.is_some());
     let catalog = h.state().light_catalog.as_ref().unwrap();
     assert!(catalog.assets.len() > 50, "{}", catalog.assets.len());
     let shape = h.state().lights.chosen.clone().unwrap();
@@ -670,13 +658,7 @@ fn light_tool_places_and_picks_up_lights() {
     let view = h.state().viewport.last_view.unwrap();
     let spot = Pos2::new(900.0, 450.0);
     h.hover_at(spot);
-    for _ in 0..300 {
-        h.step();
-        if h.state_mut().thumbs.preview(&shape).is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.thumbs.preview(&shape).is_some());
     h.run_steps(2);
     shot(&mut h, "18-light-preview");
 
@@ -852,13 +834,7 @@ fn object_tool_finds_places_and_picks_up() {
     let view = h.state().viewport.last_view.unwrap();
     assert_eq!(h.state().tool, crate::app::Tool::Object);
     // The catalog of every pack's objects is gathered in the background.
-    for _ in 0..500 {
-        if h.state().catalog.is_some() {
-            break;
-        }
-        h.step();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.catalog.is_some());
     h.state_mut()
         .objects
         .browser
@@ -882,16 +858,9 @@ fn object_tool_finds_places_and_picks_up() {
     // Thumbnails and the preview load in the background.
     let spot = Pos2::new(900.0, 450.0);
     h.hover_at(spot);
-    for _ in 0..200 {
-        h.step();
-        let app = h.state_mut();
-        if app.thumbs.preview(&barrel).is_some()
-            && app.thumbs.picture(&barrel, Form::Thumb).is_some()
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| {
+        app.thumbs.preview(&barrel).is_some() && app.thumbs.picture(&barrel, Form::Thumb).is_some()
+    });
     h.step();
     assert!(h.state_mut().thumbs.preview(&barrel).is_some());
     shot(&mut h, "14-object-browser");
@@ -979,29 +948,15 @@ fn terrain_tool_paints_and_undoes() {
     let start_slots = slots(&h);
     key(&mut h, Modifiers::NONE, Key::T);
     assert_eq!(h.state().tool, crate::app::Tool::Terrain);
-    for _ in 0..500 {
-        h.step();
-        if h.state().terrain_catalog.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.terrain_catalog.is_some());
     let catalog = h.state().terrain_catalog.as_ref().unwrap();
     assert!(catalog.assets.len() > 13, "{}", catalog.assets.len());
 
     // The swatches load in the background.
     let wanted = start_slots[0].clone().unwrap();
-    for _ in 0..300 {
-        h.step();
-        if h.state_mut()
-            .thumbs
-            .picture(&wanted, Form::Swatch)
-            .is_some()
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| {
+        app.thumbs.picture(&wanted, Form::Swatch).is_some()
+    });
     h.run_steps(3);
     shot(&mut h, "21-terrain-panel");
 
@@ -1128,13 +1083,7 @@ fn object_tool_scatters_along_a_drag() {
     };
     let start = objects(&h);
     key(&mut h, Modifiers::NONE, Key::O);
-    for _ in 0..500 {
-        h.step();
-        if h.state().catalog.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.catalog.is_some());
     let app = h.state_mut();
     let barrel = app
         .catalog
@@ -1151,7 +1100,7 @@ fn object_tool_scatters_along_a_drag() {
         size: 40.0,
         flip: true,
     };
-    let (from, to) = (Pos2::new(450.0, 620.0), Pos2::new(1100.0, 650.0));
+    let (from, to) = (Pos2::new(450.0, 440.0), Pos2::new(1050.0, 470.0));
     let view = h.state().viewport.last_view.unwrap();
     drag(&mut h, from, to);
 
@@ -1330,13 +1279,7 @@ fn panels_follow_the_tool() {
     h.run_steps(2);
     assert_eq!(h.state().tool, Tool::Object);
     assert!(map_rect(&h).width() < wide - 200.0);
-    for _ in 0..500 {
-        if h.state().catalog.is_some() {
-            break;
-        }
-        h.step();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_until(&mut h, |app| app.catalog.is_some());
     h.run_steps(2);
     assert!(h.query_by_label("Placing").is_some());
     shot(&mut h, "panels-object");
@@ -1435,10 +1378,297 @@ fn with_no_map_it_offers_to_open_one() {
     }
     let mut h = build(crate::Args {
         map: None,
-        dd,
+        dd: Some(dd),
         packs: vec![root().join("samples")],
+        settings: None,
     });
     assert!(h.query_by_label("Open Map…").is_some());
+    assert!(h.query_by_label("New Map…").is_some());
     assert!(h.query_by_label("Select").is_none());
     shot(&mut h, "welcome");
+}
+
+/// The app with Dungeondraft's own assets and no packs or map.
+fn bare_app() -> Option<Harness<'static, App>> {
+    let dd = root().join("dd/Dungeondraft.pck");
+    if !dd.exists() {
+        eprintln!("sample data missing; skipping");
+        return None;
+    }
+    Some(build(crate::Args {
+        map: None,
+        dd: Some(dd),
+        packs: vec![],
+        settings: None,
+    }))
+}
+
+/// Runs frames until the packs have finished being read again.
+fn wait_for_packs(h: &mut Harness<App>) {
+    wait_until(h, |app| app.packs_job.is_none());
+    h.run_steps(2);
+}
+
+fn button(h: &mut Harness<App>, name: &str) {
+    h.get_by_role_and_label(Role::Button, name).click();
+    h.run_steps(3);
+}
+
+fn scratch_file(name: &str) -> PathBuf {
+    let dir = root().join("target/ui-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+#[test]
+fn a_new_map_starts_untitled_and_clean() {
+    let Some(mut h) = bare_app() else { return };
+    button(&mut h, "New Map…");
+    assert!(h.query_by_label("Width").is_some());
+    wait_until(&mut h, |app| {
+        crate::terrain::STARTING_TEXTURES
+            .iter()
+            .all(|p| app.thumbs.picture(p, Form::Swatch).is_some())
+    });
+    h.run_steps(2);
+    shot(&mut h, "new-map");
+    button(&mut h, "Sand");
+    button(&mut h, "Create");
+
+    let app = h.state();
+    let open = app.doc.as_ref().unwrap();
+    assert_eq!(open.name(), "Untitled");
+    assert_eq!((open.doc.grid.width, open.doc.grid.height), (40, 30));
+    let terrain = open.doc.levels[0].terrain.as_ref().unwrap();
+    assert_eq!(
+        terrain.slots[0].as_deref(),
+        Some("res://textures/terrain/terrain_sand.png")
+    );
+    assert!(open.report.failed.is_empty(), "{:?}", open.report.failed);
+    assert_eq!(app.title_for_tests(), "Untitled — Mappie");
+    assert!(!app.is_dirty());
+    assert!(h.query_by_label("Unsaved changes").is_none());
+    shot(&mut h, "new-map-created");
+}
+
+#[test]
+fn a_map_can_start_with_no_ground() {
+    let Some(mut h) = bare_app() else { return };
+    h.state_mut().new_map.ground = None;
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    let open = h.state().doc.as_ref().unwrap();
+    assert!(open.doc.levels[0].terrain.is_none());
+    h.run_steps(3);
+}
+
+#[test]
+fn the_biggest_new_map_works() {
+    let Some(mut h) = bare_app() else { return };
+    h.state_mut().new_map.width = 256;
+    h.state_mut().new_map.height = 256;
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    h.run_steps(3);
+    assert!(h.state().doc.as_ref().unwrap().report.failed.is_empty());
+}
+
+#[test]
+fn a_new_map_asks_before_replacing_unsaved_work() {
+    let Some(mut h) = harness() else { return };
+    h.state_mut().doc.as_mut().unwrap().settings_changed = true;
+    key(&mut h, Modifiers::COMMAND, Key::N);
+    button(&mut h, "Create");
+    assert!(h.query_by_label("Unsaved changes").is_some());
+    // Still the old map until that's answered.
+    assert_ne!(h.state().doc.as_ref().unwrap().name(), "Untitled");
+    button(&mut h, "Don't save");
+    assert_eq!(h.state().doc.as_ref().unwrap().name(), "Untitled");
+}
+
+#[test]
+fn saving_a_new_map_names_it_and_remembers_it() {
+    let Some(mut h) = bare_app() else { return };
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    let path = scratch_file("saved-new.mappie");
+    assert!(h.state_mut().save_to(path.clone()));
+    h.run_steps(2);
+
+    let app = h.state();
+    assert_eq!(app.doc.as_ref().unwrap().name(), "saved-new.mappie");
+    assert_eq!(app.settings.recent[0], path.canonicalize().unwrap());
+    let back = mappie_doc::Document::open(&path).unwrap();
+    assert_eq!(back.grid.width, 40);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn recent_maps_open_from_the_welcome_screen() {
+    let Some(mut h) = bare_app() else { return };
+    let map = root()
+        .join("samples/Dune Reavers Hideout.dungeondraft_map")
+        .canonicalize();
+    let Ok(map) = map else { return };
+    let gone = Path::new("/nonexistent/lost map.mappie").to_owned();
+    h.state_mut().settings.recent = vec![gone.clone(), map.clone()];
+    h.run_steps(3);
+    shot(&mut h, "welcome-recent");
+
+    h.get_by_label_contains("lost map.mappie").click();
+    h.run_steps(3);
+    assert!(h.state().doc.is_none());
+    assert!(h.state().error.is_some());
+    assert_eq!(h.state().settings.recent.len(), 1);
+    assert_eq!(h.state().settings.recent[0], map);
+
+    h.get_by_label_contains("Dune Reavers Hideout").click();
+    h.run_steps(3);
+    assert!(h.state().doc.is_some());
+    assert_eq!(h.state().settings.recent[0], map);
+}
+
+#[test]
+fn adding_and_removing_packs_needs_no_restart() {
+    let Some(mut h) = bare_app() else { return };
+    let map = root().join("samples/Dune Reavers Outpost - 328.dungeondraft_map");
+    if !map.exists() {
+        return;
+    }
+    h.run_steps(2);
+    h.state_mut().open(&map);
+    h.run_steps(3);
+    let missing = h.state().doc.as_ref().unwrap().report.failed.len();
+    assert!(missing > 0, "without packs this map should lack textures");
+    assert_eq!(h.state().assets.packs().len(), 1);
+
+    let samples = root().join("samples");
+    h.state_mut().set_tool(crate::app::Tool::Object);
+    h.state_mut().open_packs();
+    h.run_steps(3);
+    h.state_mut().add_pack_sources(vec![samples.clone()]);
+    h.state_mut().add_pack_sources(vec![samples.clone()]);
+    wait_for_packs(&mut h);
+    shot(&mut h, "packs-window");
+
+    let app = h.state();
+    assert_eq!(app.settings.packs.len(), 1, "adding it twice keeps one");
+    assert!(app.assets.packs().len() > 1);
+    assert!(app.packs_found[&app.settings.packs[0]] > 0);
+    assert!(app.doc.as_ref().unwrap().report.failed.is_empty());
+    assert!(app.catalog.as_ref().unwrap().assets.len() > 1000);
+
+    // What's chosen from a pack goes when the pack does.
+    let source = h.state().settings.packs[0].clone();
+    let asset = h
+        .state()
+        .catalog
+        .as_ref()
+        .unwrap()
+        .assets
+        .iter()
+        .find(|a| a.path.starts_with("res://packs/"))
+        .unwrap()
+        .path
+        .clone();
+    h.state_mut().objects.chosen = Some(asset);
+    h.state_mut().remove_pack_source(&source);
+    wait_for_packs(&mut h);
+
+    let app = h.state();
+    assert_eq!(app.assets.packs().len(), 1);
+    assert_eq!(app.doc.as_ref().unwrap().report.failed.len(), missing);
+    assert!(app.objects.chosen.is_none());
+    assert!(app.settings.packs.is_empty());
+}
+
+#[test]
+fn a_folder_without_packs_says_so() {
+    let Some(mut h) = bare_app() else { return };
+    let empty = scratch_file("no-packs-here");
+    std::fs::create_dir_all(&empty).unwrap();
+    h.state_mut().open_packs();
+    h.run_steps(3);
+    h.state_mut().add_pack_sources(vec![empty.clone()]);
+    wait_for_packs(&mut h);
+    assert!(h.query_by_label("no packs found").is_some());
+    std::fs::remove_dir(empty).unwrap();
+}
+
+#[test]
+fn packs_and_recent_maps_are_there_next_time() {
+    let dd = root().join("dd/Dungeondraft.pck");
+    let map = root().join("samples/Dune Reavers Hideout.dungeondraft_map");
+    if !dd.exists() || !map.exists() {
+        return;
+    }
+    let settings = scratch_file("remembered.json");
+    let args = || crate::Args {
+        map: None,
+        dd: Some(dd.clone()),
+        packs: vec![],
+        settings: Some(settings.clone()),
+    };
+
+    let mut first = build(args());
+    assert_eq!(first.state().assets.packs().len(), 1);
+    first
+        .state_mut()
+        .add_pack_sources(vec![root().join("samples")]);
+    first.state_mut().open(&map);
+    wait_for_packs(&mut first);
+    drop(first);
+
+    let mut second = build(args());
+    assert!(second.state().assets.packs().len() > 1);
+    assert_eq!(
+        second.state().settings.recent[0],
+        map.canonicalize().unwrap()
+    );
+    second.run_steps(2);
+    assert!(
+        second
+            .query_by_label_contains("Dune Reavers Hideout")
+            .is_some()
+    );
+    std::fs::remove_file(settings).unwrap();
+}
+
+#[test]
+fn settings_that_cant_be_read_are_left_alone() {
+    let settings = scratch_file("damaged.json");
+    std::fs::write(&settings, "not settings").unwrap();
+    let mut h = build(crate::Args {
+        map: None,
+        dd: Some(root().join("no-such-dungeondraft.pck")),
+        packs: vec![],
+        settings: Some(settings.clone()),
+    });
+    assert!(h.state().error.as_ref().unwrap().contains("settings"));
+    h.state_mut()
+        .settings
+        .add_recent(Path::new("/maps/a.mappie"));
+    h.state_mut().save_settings();
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "not settings");
+    std::fs::remove_file(settings).unwrap();
+}
+
+#[test]
+fn without_dungeondraft_a_map_can_still_be_started() {
+    let mut h = build(crate::Args {
+        map: None,
+        dd: None,
+        packs: vec![],
+        settings: None,
+    });
+    assert!(h.query_by_label_contains("aren't set up yet").is_some());
+    button(&mut h, "New Map…");
+    assert!(h.query_by_label("Ground").is_none());
+    button(&mut h, "Create");
+    let open = h.state().doc.as_ref().unwrap();
+    assert!(open.doc.levels[0].terrain.is_none());
+    h.run_steps(2);
 }

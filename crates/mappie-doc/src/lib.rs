@@ -16,6 +16,7 @@ pub mod rooms;
 pub mod terrain;
 mod tiles;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use glam::Vec2;
@@ -27,6 +28,9 @@ pub use import::import_dungeondraft;
 pub const FORMAT_NAME: &str = "mappie";
 /// 2: floor tiles became elements (were a cell grid clipped to room outlines).
 pub const FORMAT_VERSION: u32 = 2;
+
+/// World units per grid cell, the same as Dungeondraft.
+pub const CELL_SIZE: f32 = 256.0;
 
 /// Unique within a document. Imported elements keep Dungeondraft's node id.
 pub type ElementId = u64;
@@ -357,7 +361,84 @@ pub struct Light {
     pub shadows: bool,
 }
 
+/// The layers a new level starts with: the ones Dungeondraft gives its maps.
+const STARTING_LAYERS: [(i32, &str); 8] = [
+    (-400, "Below Ground"),
+    (-100, "Below Water"),
+    (100, "User Layer 1"),
+    (200, "User Layer 2"),
+    (300, "User Layer 3"),
+    (400, "User Layer 4"),
+    (700, "Above Walls"),
+    (900, "Above Roofs"),
+];
+
+impl Level {
+    /// Every asset the level draws with. Assets can appear more than once.
+    pub fn assets(&self) -> impl Iterator<Item = &str> {
+        let terrain = self.terrain.iter().flat_map(|t| t.slots.iter().flatten());
+        terrain
+            .chain(self.cave.iter().flat_map(|c| &c.texture))
+            .chain(self.tiles.iter().map(|t| &t.tileset))
+            .chain(self.patterns.iter().map(|p| &p.texture))
+            .chain(self.walls.iter().map(|w| &w.texture))
+            .chain(self.portals.iter().map(|p| &p.texture))
+            .chain(self.paths.iter().map(|p| &p.texture))
+            .chain(self.objects.iter().map(|o| &o.texture))
+            .chain(self.lights.iter().map(|l| &l.texture))
+            .map(String::as_str)
+    }
+}
+
 impl Document {
+    /// An empty map of `width` by `height` cells with one level.
+    pub fn new(width: u32, height: u32) -> Self {
+        let layers = STARTING_LAYERS.map(|(z, name)| Layer {
+            z,
+            name: name.to_owned(),
+        });
+        Self {
+            format: FORMAT_NAME.into(),
+            version: FORMAT_VERSION,
+            grid: Grid {
+                cell_size: CELL_SIZE,
+                width,
+                height,
+                color: Color::rgba(0, 0, 0, 127),
+                texture: None,
+            },
+            packs: Vec::new(),
+            uses_default_assets: true,
+            next_id: 1,
+            object_shadows: DropShadow::default(),
+            lighting: Lighting::default(),
+            levels: vec![Level {
+                name: "Ground".to_owned(),
+                layers: layers.into(),
+                ..Level::default()
+            }],
+            imported_from: None,
+        }
+    }
+
+    /// Adds the packs the map has come to use to `packs`, so that if one
+    /// goes missing it can still be named. `describe` gives a pack's details
+    /// from its id, if it's loaded.
+    pub fn note_packs(&mut self, describe: impl Fn(&str) -> Option<PackRef>) {
+        let used: BTreeSet<&str> = self
+            .levels
+            .iter()
+            .flat_map(Level::assets)
+            .filter_map(dd_format::map::pack_id)
+            .collect();
+        let new: Vec<PackRef> = used
+            .into_iter()
+            .filter(|id| !self.packs.iter().any(|p| p.id == *id))
+            .filter_map(describe)
+            .collect();
+        self.packs.extend(new);
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
         #[derive(Deserialize)]
         struct Probe {
@@ -409,5 +490,60 @@ mod base64_bytes {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(d)?;
         STANDARD.decode(s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(texture: &str) -> Object {
+        Object {
+            id: 1,
+            transform: Transform::default(),
+            mirror: false,
+            texture: texture.to_owned(),
+            layer: 100,
+            shadow: false,
+            block_light: false,
+            custom_color: None,
+        }
+    }
+
+    #[test]
+    fn a_new_map_is_empty_and_survives_saving() {
+        let doc = Document::new(30, 20);
+        assert_eq!(doc.grid.world_size(), Vec2::new(7680.0, 5120.0));
+        assert_eq!(doc.levels.len(), 1);
+        assert_eq!(doc.levels[0].ambient_light, Color::WHITE);
+        assert!(doc.levels[0].layers.iter().any(|l| l.z == 100));
+        assert_eq!(doc.levels[0].assets().count(), 0);
+
+        let back = Document::from_json(&doc.to_json().unwrap()).unwrap();
+        assert_eq!((back.grid.width, back.grid.height), (30, 20));
+        assert_eq!(back.levels[0].name, "Ground");
+    }
+
+    #[test]
+    fn saving_notes_the_packs_in_use() {
+        let mut doc = Document::new(4, 4);
+        doc.levels[0].objects = vec![
+            object("res://packs/AAA/textures/objects/a.png"),
+            object("res://packs/AAA/textures/objects/b.png"),
+            object("res://packs/NOTLOADED/textures/objects/c.png"),
+            object("res://textures/objects/built_in.png"),
+        ];
+        let describe = |id: &str| {
+            (id == "AAA").then(|| PackRef {
+                id: id.to_owned(),
+                name: "Pack A".to_owned(),
+                version: "1".to_owned(),
+                author: String::new(),
+            })
+        };
+        doc.note_packs(describe);
+        doc.note_packs(describe);
+        assert_eq!(doc.packs.len(), 1);
+        assert_eq!(doc.packs[0].name, "Pack A");
     }
 }

@@ -90,10 +90,19 @@ impl AssetLibrary {
     }
 
     /// Adds `Dungeondraft.pck` or a `.dungeondraft_pack`. When two packs
-    /// provide the same path, the first one added wins.
+    /// provide the same path, the first one added wins, and a second copy
+    /// of a pack (the same id) is left out.
     pub fn add_pack(&mut self, path: impl AsRef<Path>) -> Result<&Pack, Error> {
         let pck = Pck::open(path)?;
         let meta = read_meta(&pck);
+        if let Some(id) = meta.as_ref().map(|m| &m.id)
+            && let Some(copy) = self
+                .packs
+                .iter()
+                .position(|p| p.meta.as_ref().is_some_and(|m| m.id == *id))
+        {
+            return Ok(&self.packs[copy]);
+        }
         let idx = self.packs.len();
         for tex in texture::texture_paths(&pck) {
             self.textures.entry(tex.to_owned()).or_insert(idx);
@@ -102,16 +111,11 @@ impl AssetLibrary {
         Ok(&self.packs[idx])
     }
 
-    /// Adds every `.dungeondraft_pack` in `dir` (not recursive). Packs that
-    /// fail to open are returned rather than aborting the whole scan.
+    /// Adds every `.dungeondraft_pack` under `dir`. Packs that fail to open
+    /// are returned rather than aborting the whole scan.
     pub fn add_pack_dir(&mut self, dir: impl AsRef<Path>) -> Result<Vec<(PathBuf, Error)>, Error> {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "dungeondraft_pack"))
-            .collect();
-        paths.sort();
         let mut failures = Vec::new();
-        for path in paths {
+        for path in find_packs(dir)? {
             if let Err(e) = self.add_pack(&path) {
                 failures.push((path, e));
             }
@@ -216,6 +220,25 @@ impl AssetLibrary {
         tags.retain(|_, paths| !paths.is_empty());
         tags.into_iter().collect()
     }
+}
+
+/// Every `.dungeondraft_pack` in `dir` and the folders inside it, sorted.
+/// Only trouble reading `dir` itself is an error.
+pub fn find_packs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, Error> {
+    let mut packs = Vec::new();
+    let mut folders = vec![std::fs::read_dir(dir)?];
+    while let Some(folder) = folders.pop() {
+        for entry in folder.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.extend(std::fs::read_dir(&path));
+            } else if path.extension().is_some_and(|e| e == "dungeondraft_pack") {
+                packs.push(path);
+            }
+        }
+    }
+    packs.sort();
+    Ok(packs)
 }
 
 /// `res://packs/<id>/` for a pack asset.
@@ -337,6 +360,41 @@ mod tests {
     fn samples() -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
         dir.is_dir().then_some(dir)
+    }
+
+    #[test]
+    fn packs_are_found_in_nested_folders() {
+        let dir = std::env::temp_dir().join(format!("mappie-find-packs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("vendor/set")).unwrap();
+        for file in [
+            "b.dungeondraft_pack",
+            "vendor/set/a.dungeondraft_pack",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let found = find_packs(&dir).unwrap();
+        assert_eq!(
+            found,
+            [
+                dir.join("b.dungeondraft_pack"),
+                dir.join("vendor/set/a.dungeondraft_pack"),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(find_packs(std::env::temp_dir().join("mappie-no-such-folder")).is_err());
+    }
+
+    #[test]
+    fn a_second_copy_of_a_pack_is_left_out() {
+        let Some(dir) = samples() else { return };
+        let Some(pack) = find_packs(dir).unwrap().into_iter().next() else {
+            return;
+        };
+        let mut lib = AssetLibrary::new();
+        lib.add_pack(&pack).unwrap();
+        lib.add_pack(&pack).unwrap();
+        assert_eq!(lib.packs().len(), 1);
     }
 
     #[test]

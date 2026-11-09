@@ -14,7 +14,7 @@ use crate::viewport::View;
 
 /// What a level starts with when terrain is first turned on: Dungeondraft's
 /// built-ins, so they're always there.
-const STARTING_TEXTURES: [&str; 4] = [
+pub const STARTING_TEXTURES: [&str; 4] = [
     "res://textures/terrain/terrain_grass.png",
     "res://textures/terrain/terrain_dirt.png",
     "res://textures/terrain/terrain_gravel.png",
@@ -57,6 +57,11 @@ impl TerrainTool {
     /// Whether a stroke is being painted.
     pub fn is_busy(&self) -> bool {
         self.stroke.is_some()
+    }
+
+    /// The asset packs changed.
+    pub fn assets_changed(&mut self) {
+        self.browser.forget_results();
     }
 
     /// Forgets the stroke, because the map it was on has gone.

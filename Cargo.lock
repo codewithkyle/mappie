@@ -1871,6 +1871,8 @@ dependencies = [
  "mappie-doc",
  "mappie-render",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

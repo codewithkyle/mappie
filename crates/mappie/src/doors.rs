@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec2;
+use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{EditBuilder, Element, Kind};
 use mappie_doc::portals::{self, Search, Spot};
 use mappie_doc::{AssetPath, Portal, Transform};
@@ -49,6 +50,12 @@ fn usually_closed(path: &str) -> bool {
 }
 
 impl DoorTool {
+    /// The asset packs changed; what was chosen may be gone.
+    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+        self.browser.forget_results();
+        self.chosen.take_if(|p| !assets.contains(p));
+    }
+
     /// The doors and windows to choose from.
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
         let before = self.chosen.clone();

@@ -1,0 +1,115 @@
+//! What Mappie remembers between runs: where the assets are and which maps
+//! were open lately.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// How many maps the recent list holds.
+const RECENT_KEPT: usize = 10;
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Dungeondraft's built-in assets (`Dungeondraft.pck`).
+    pub dungeondraft: Option<PathBuf>,
+    /// Folders of packs and single pack files.
+    pub packs: Vec<PathBuf>,
+    /// Maps opened or saved lately, latest first.
+    pub recent: Vec<PathBuf>,
+}
+
+impl Settings {
+    /// Where settings are kept. Tests never touch the real ones.
+    pub fn default_path() -> Option<PathBuf> {
+        if cfg!(test) {
+            return None;
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+        Some(config.join("mappie/settings.json"))
+    }
+
+    /// Reads `path`. It not being there yet is fine: nothing's been saved.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Writes via a temp file + rename so a crash never leaves half a file.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Puts `path` at the top of the recent list.
+    pub fn add_recent(&mut self, path: &Path) {
+        let path = absolute(path);
+        self.recent.retain(|p| *p != path);
+        self.recent.insert(0, path);
+        self.recent.truncate(RECENT_KEPT);
+    }
+
+    pub fn forget_recent(&mut self, path: &Path) {
+        let path = absolute(path);
+        self.recent.retain(|p| *p != path);
+    }
+}
+
+/// `path` the same way however it was reached, where that can be found out.
+pub fn absolute(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_maps_are_latest_first_without_repeats() {
+        let mut settings = Settings::default();
+        for i in 0..14 {
+            settings.add_recent(Path::new(&format!("/maps/{i}.mappie")));
+        }
+        assert_eq!(settings.recent.len(), RECENT_KEPT);
+        assert_eq!(settings.recent[0], Path::new("/maps/13.mappie"));
+
+        settings.add_recent(Path::new("/maps/8.mappie"));
+        assert_eq!(settings.recent[0], Path::new("/maps/8.mappie"));
+        assert_eq!(settings.recent.len(), RECENT_KEPT);
+
+        settings.forget_recent(Path::new("/maps/8.mappie"));
+        assert!(!settings.recent.contains(&PathBuf::from("/maps/8.mappie")));
+    }
+
+    #[test]
+    fn settings_come_back_as_they_were_saved() {
+        let dir = std::env::temp_dir().join(format!("mappie-settings-{}", std::process::id()));
+        let path = dir.join("nested/settings.json");
+        assert_eq!(Settings::load(&path), Ok(Settings::default()));
+
+        let settings = Settings {
+            dungeondraft: Some("/opt/dd.pck".into()),
+            packs: vec!["/packs".into()],
+            recent: vec!["/maps/a.mappie".into()],
+        };
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), Ok(settings));
+
+        std::fs::write(&path, "not json").unwrap();
+        assert!(Settings::load(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

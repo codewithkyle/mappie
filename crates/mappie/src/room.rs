@@ -102,6 +102,15 @@ impl RoomTool {
 
     /// Picks what to build with when nothing's chosen yet: more of the
     /// level's last room, or else the first of each.
+    /// The asset packs changed; defaults replace anything that's gone.
+    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+        for path in [&mut self.tileset, &mut self.wall] {
+            if !assets.contains(path) {
+                path.clear();
+            }
+        }
+    }
+
     pub fn choose_defaults(&mut self, level: &Level, tilesets: &[Asset], walls: &[Asset]) {
         let last = rooms::last_style(level);
         if self.tileset.is_empty() {

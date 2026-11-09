@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec2;
+use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{EditBuilder, Element};
 use mappie_doc::{AssetPath, Color, Light};
 
@@ -56,6 +57,16 @@ impl Default for LightTool {
 }
 
 impl LightTool {
+    /// The asset packs changed; what was chosen may be gone.
+    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+        self.browser.forget_results();
+        if !self.chosen.as_ref().is_some_and(|p| assets.contains(p)) {
+            self.chosen = assets
+                .contains(DEFAULT_TEXTURE)
+                .then(|| DEFAULT_TEXTURE.to_owned());
+        }
+    }
+
     pub fn cancel(&mut self) {
         self.drag = None;
     }

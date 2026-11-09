@@ -5,12 +5,15 @@ mod export;
 mod help;
 mod inspector;
 mod lights;
+mod new_map;
 mod objects;
+mod packs;
 mod panels;
 mod pick;
 mod room;
 mod scatter;
 mod select;
+mod settings;
 mod terrain;
 mod theme;
 mod thumbs;
@@ -27,12 +30,16 @@ use clap::Parser;
 pub struct Args {
     /// Map to open (.mappie or .dungeondraft_map).
     pub map: Option<PathBuf>,
-    /// Dungeondraft's built-in assets.
-    #[arg(long, default_value = "dd/Dungeondraft.pck")]
-    pub dd: PathBuf,
-    /// Folders containing .dungeondraft_pack files.
-    #[arg(long, default_value = "samples")]
+    /// Dungeondraft's built-in assets, instead of the ones chosen in the app.
+    #[arg(long)]
+    pub dd: Option<PathBuf>,
+    /// Folders of .dungeondraft_pack files to use this run, as well as the
+    /// ones added in the app.
+    #[arg(long)]
     pub packs: Vec<PathBuf>,
+    /// Where to keep settings, instead of the usual place.
+    #[arg(long)]
+    pub settings: Option<PathBuf>,
 }
 
 fn main() -> eframe::Result {

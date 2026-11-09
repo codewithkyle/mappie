@@ -434,6 +434,12 @@ impl Renderer {
         }
     }
 
+    /// Lets go of every loaded texture because the asset packs changed.
+    /// Load a level again afterwards.
+    pub fn forget_textures(&mut self) {
+        self.textures.clear();
+    }
+
     /// Loads the textures a level needs and builds its geometry.
     pub fn load_level(
         &mut self,

@@ -2,6 +2,7 @@
 //! panel and status bar.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use eframe::egui::{self, Align, Layout, RichText};
 use mappie_doc::edit::{Element, History};
@@ -48,9 +49,27 @@ impl App {
                 .clicked()
         };
         ui.menu_button("File", |ui| {
+            if item(ui, true, "New Map…", "Ctrl+N") {
+                self.open_new_map();
+            }
             if item(ui, true, "Open…", "Ctrl+O") {
                 self.request(ui.ctx(), Pending::Open);
             }
+            let recent = self.settings.recent.clone();
+            ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                ui.menu_button("Open Recent", |ui| {
+                    for path in recent {
+                        let (name, folder) = names(&path);
+                        if ui
+                            .add(egui::Button::new(name).shortcut_text(folder))
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            self.request(ui.ctx(), Pending::OpenPath(path));
+                        }
+                    }
+                });
+            });
             if item(ui, has_doc, "Save", "Ctrl+S") {
                 self.save();
             }
@@ -65,6 +84,10 @@ impl App {
                 "Ctrl+E",
             ) {
                 self.open_export();
+            }
+            ui.separator();
+            if item(ui, true, "Asset Packs…", "") {
+                self.open_packs();
             }
             ui.separator();
             if ui.button("Quit").clicked() {
@@ -615,19 +638,25 @@ impl App {
         }
     }
 
-    fn packs_section(&self, ui: &mut egui::Ui) {
+    fn packs_section(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "Assets");
-        egui::CollapsingHeader::new(format!("Asset packs ({})", self.assets.packs().len()))
-            .id_salt("packs")
-            .show(ui, |ui| {
-                for pack in self.assets.packs() {
-                    ui.small(pack.name());
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.label(self.packs_loaded());
+            if ui.button("Manage…").clicked() {
+                self.open_packs();
+            }
+        });
         self.asset_errors_ui(ui);
     }
 
-    fn asset_errors_ui(&self, ui: &mut egui::Ui) {
+    fn packs_loaded(&self) -> String {
+        match self.assets.packs().len() {
+            1 => "1 asset pack".to_owned(),
+            n => format!("{n} asset packs"),
+        }
+    }
+
+    pub(crate) fn asset_errors_ui(&self, ui: &mut egui::Ui) {
         for e in &self.asset_errors {
             ui.colored_label(ui.visuals().warn_fg_color, e);
         }
@@ -637,21 +666,56 @@ impl App {
     pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
         let fill = ui.visuals().extreme_bg_color;
         ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+        let recent = self.settings.recent.clone();
+        let list = recent.len() as f32 * 31.0;
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.5 - 90.0).max(0.0));
+            ui.add_space((ui.available_height() * 0.5 - 110.0 - list * 0.5).max(0.0));
             ui.heading(RichText::new("Mappie").size(30.0));
             ui.add_space(4.0);
-            ui.weak("Open a Dungeondraft map or a Mappie file to get started.");
+            ui.weak("Start a new map, or open a Dungeondraft map or a Mappie file.");
             ui.add_space(14.0);
-            if ui
-                .add(egui::Button::new("Open Map…").min_size(egui::vec2(140.0, 32.0)))
-                .on_hover_text("Ctrl+O")
-                .clicked()
-            {
-                self.request(ui.ctx(), Pending::Open);
+            ui.horizontal(|ui| {
+                let spare = ui.available_width() - WELCOME_WIDTH;
+                ui.add_space(spare.max(0.0) * 0.5);
+                let size = egui::vec2((WELCOME_WIDTH - ui.spacing().item_spacing.x) * 0.5, 32.0);
+                if ui
+                    .add(egui::Button::new("New Map…").min_size(size))
+                    .on_hover_text("Ctrl+N")
+                    .clicked()
+                {
+                    self.open_new_map();
+                }
+                if ui
+                    .add(egui::Button::new("Open Map…").min_size(size))
+                    .on_hover_text("Ctrl+O")
+                    .clicked()
+                {
+                    self.request(ui.ctx(), Pending::Open);
+                }
+            });
+            if !recent.is_empty() {
+                ui.add_space(14.0);
+                ui.weak("Recent");
+                ui.add_space(2.0);
+            }
+            for path in recent {
+                let (name, folder) = names(&path);
+                let row = egui::Button::new(name)
+                    .shortcut_text(folder)
+                    .min_size(egui::vec2(WELCOME_WIDTH, 26.0));
+                if ui
+                    .add(row)
+                    .on_hover_text(path.display().to_string())
+                    .clicked()
+                {
+                    self.request(ui.ctx(), Pending::OpenPath(path));
+                }
             }
             ui.add_space(14.0);
-            ui.weak(format!("{} asset packs loaded", self.assets.packs().len()));
+            ui.weak(format!("{} loaded", self.packs_loaded()));
+            if ui.button("Manage Packs…").clicked() {
+                self.open_packs();
+            }
             self.asset_errors_ui(ui);
         });
     }
@@ -678,6 +742,11 @@ impl App {
                 {
                     self.side_tab = SideTab::Map;
                 }
+            }
+            if self.packs_job.is_some() {
+                ui.separator();
+                ui.label("Loading packs…");
+                ui.spinner();
             }
             if self.export_job.is_some() {
                 ui.separator();
@@ -752,6 +821,20 @@ impl App {
             }
         }
     }
+}
+
+/// How wide the welcome screen's buttons and list are.
+const WELCOME_WIDTH: f32 = 420.0;
+
+/// A map's file name and the folder it's in.
+fn names(path: &Path) -> (String, String) {
+    let name = |p: Option<&std::ffi::OsStr>| {
+        p.map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    };
+    (
+        name(path.file_name()),
+        name(path.parent().and_then(Path::file_name)),
+    )
 }
 
 /// How much one press of a zoom button zooms by.

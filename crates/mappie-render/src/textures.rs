@@ -178,6 +178,11 @@ impl TextureCache {
 
     /// Loads every path not already cached. Decoding runs on all cores.
     /// Returns the paths that failed, with the reason.
+    /// Lets go of every loaded texture, so the next load reads them afresh.
+    pub fn clear(&mut self) {
+        self.textures.clear();
+    }
+
     pub fn load_all<'a>(
         &mut self,
         device: &wgpu::Device,
