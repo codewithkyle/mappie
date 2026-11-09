@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: object scatter (item 19).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: image export (item 20).
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 119 tests; includes naga validation of every WGSL shader
+cargo test                       # 130 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -169,6 +169,14 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Each object's dice (`Roll`) are rolled ahead and kept in the tool, so the preview shows exactly what lands next. Variation is applied on top of the panel's Scale, Rotation and Flipped.
    - `Trail` marks even steps along the drag whatever the frame rate. Each lands up to Spread from the drag, is dropped if off the map or within 0.7 spacings of another from this stroke (so scribbling doesn't pile them up), and snaps if Snap is on.
    - One drag is one undo step (`Edit::extend` builds it up across frames) and selects what it placed. Esc mid-drag takes it back (`Edit::undo`). `App::is_busy` blocks undo and tool changes during a drag.
+
+20. **Export to an image.** File → Export Image… (Ctrl+E); `mappie/src/export.rs`.
+   - Dialog: pixels per cell (16-512, presets 70/100/128/200/256, default 128 like the DD samples), PNG or WebP (both lossless), Grid (off by default), Lighting. It shows the resulting size and refuses over 500 MP or WebP over 16384 px a side. An extension typed in the file dialog overrides the format; a name without one gets it added. The level showing is what's exported; maps with several levels get the level's name in the suggested file name.
+   - `Renderer::render_image` (in `headless.rs`, also behind `ddtool render`) draws pieces of at most 4096 px and joins them, because eframe's device stops at 8192 px. Tiling is pixel-identical to one big render (checked on Outpost at 5120 wide). The app and `ddtool` differ by at most 3/255 per channel, from the display format's sRGB encoding. BGRA display formats are swapped on readback.
+   - Drawing happens on the UI thread (162 ms for 10240×5120). Encoding runs on a thread, and the status bar shows a spinner, then "Exported name". Saves go through `<name>.tmp` plus rename. `on_exit` waits for an unfinished export.
+   - `ViewOptions.show_lighting` leaves lighting out without touching the map. Selection boxes and light icons are egui overlays, so they're never in an export.
+   - Grid lines are about 1 px at any export size.
+   - Tools now ignore keys while `panning` is set, which is also true under a dialog, so Delete can't reach the map behind one.
 
 ## Format knowledge (learned the hard way)
 
@@ -291,7 +299,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 ## Next up
 
-The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17) terrain tool (item 18) and object scatter (item 19) are done. Candidate next steps (ask): export to an image; scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
+The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. Candidate next steps (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
 
 ## Original editor plan (kept for reference)
 
@@ -319,8 +327,8 @@ Ask the user which tools matter most before going deep. The original plan was "e
 ## Roadmap after that
 
 - Fidelity: smart tilesets (work out the sheet layout from pack assets and DD behaviour), caves, water, 8-slot terrain, wall end caps, `normalize_uv` phase, `wall_shadow`.
-- Lighting extras: per-light softness, multiple bounces, lit export.
-- Export: PNG/WebP at chosen px-per-cell. Universal VTT export is probably wanted; ask first.
+- Lighting extras: per-light softness, multiple bounces.
+- Export: Universal VTT is probably wanted; ask first.
 - Performance on big maps: more objects, lazy texture loading, texture memory limits.
 
 ## API gotchas (egui 0.37, eframe 0.37, wgpu 30, glam 0.34)

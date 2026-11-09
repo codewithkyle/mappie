@@ -534,7 +534,7 @@ impl SelectTool {
         };
 
         // Keyboard.
-        if !ui.ctx().egui_wants_keyboard_input() {
+        if !panning && !ui.ctx().egui_wants_keyboard_input() {
             if self.gesture.is_some() {
                 if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                     changed.merge(self.cancel(t));

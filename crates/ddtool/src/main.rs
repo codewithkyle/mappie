@@ -351,7 +351,11 @@ fn render(
         report.failed.len(),
         report.elapsed
     );
-    let img = headless.render(&camera, px, &mappie_render::ViewOptions { show_grid: grid });
+    let options = mappie_render::ViewOptions {
+        show_grid: grid,
+        show_lighting: true,
+    };
+    let img = headless.render(&camera, px, &options);
     img.save(out)
         .with_context(|| format!("writing {}", out.display()))?;
     println!("{}x{} -> {}", img.width(), img.height(), out.display());

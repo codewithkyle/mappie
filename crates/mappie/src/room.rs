@@ -198,7 +198,7 @@ impl RoomTool {
                 && p.is_some_and(|p| view.to_screen(corners[0]).distance(p) <= HANDLE_GRAB)
         };
 
-        if !ui.ctx().egui_wants_keyboard_input() {
+        if !panning && !ui.ctx().egui_wants_keyboard_input() {
             let key = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
             if self.is_busy() && key(Key::Escape) {
                 self.cancel();

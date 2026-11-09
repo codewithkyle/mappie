@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -12,6 +14,7 @@ use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
 use crate::doors::DoorTool;
+use crate::export;
 use crate::inspector;
 use crate::lights::LightTool;
 use crate::objects::{Catalog, ObjectTool};
@@ -46,14 +49,21 @@ pub struct App {
     pub(crate) door_catalog: Option<Catalog>,
     pub(crate) light_catalog: Option<Catalog>,
     pub(crate) terrain_catalog: Option<Catalog>,
-    catalog_job: Option<std::thread::JoinHandle<(Catalog, Catalog, Catalog, Catalog)>>,
+    catalog_job: Option<JoinHandle<(Catalog, Catalog, Catalog, Catalog)>>,
     pub(crate) thumbs: Thumbnails,
     /// Waiting on the unsaved-changes prompt before doing this.
     confirm: Option<Pending>,
+    /// The export dialog is showing.
+    export_open: bool,
+    pub(crate) export: export::Settings,
+    /// An image being written to disk; gives where it went.
+    pub(crate) export_job: Option<JoinHandle<Result<PathBuf, String>>>,
+    /// The last image exported and when, to say so for a while.
+    exported: Option<(PathBuf, Instant)>,
     /// Unsaved changes were dealt with; let the window close.
     allow_close: bool,
     title: String,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 pub(crate) struct OpenDoc {
@@ -167,6 +177,10 @@ impl App {
             catalog_job: Some(catalog_job),
             thumbs,
             confirm: None,
+            export_open: false,
+            export: export::Settings::default(),
+            export_job: None,
+            exported: None,
             allow_close: false,
             title: String::new(),
             error: None,
@@ -309,6 +323,11 @@ impl App {
         self.select.is_busy() || self.terrain.is_busy() || self.objects.is_busy()
     }
 
+    /// A dialog is waiting for an answer, so the map shouldn't react.
+    fn is_modal(&self) -> bool {
+        self.confirm.is_some() || self.export_open
+    }
+
     fn is_dirty(&self) -> bool {
         self.doc.as_ref().is_some_and(OpenDoc::is_dirty)
     }
@@ -355,6 +374,122 @@ impl App {
                 self.error = Some(format!("Saving {}: {e}", path.display()));
                 false
             }
+        }
+    }
+
+    fn open_export(&mut self) {
+        if self.doc.is_some() && self.export_job.is_none() && !self.is_busy() {
+            self.export_open = true;
+        }
+    }
+
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        if !self.export_open {
+            return;
+        }
+        let Some(open) = &self.doc else {
+            self.export_open = false;
+            return;
+        };
+        let doc = &open.doc;
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Export Image");
+            if doc.levels.len() > 1 {
+                ui.label(format!("Level: {}", doc.levels[self.level].name));
+            }
+            ui.add_space(4.0);
+            self.export.ui(ui, &doc.grid, doc.lighting.enabled);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let allowed = self.export.problem(&doc.grid).is_none();
+                if ui
+                    .add_enabled(allowed, egui::Button::new("Export…"))
+                    .clicked()
+                {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    choice = Some(false);
+                }
+            });
+        });
+        if let Some(export) = choice {
+            self.export_open = false;
+            if export {
+                self.export_as();
+            }
+        }
+    }
+
+    /// Asks where to put the image, then exports it.
+    fn export_as(&mut self) {
+        let Some(open) = &self.doc else { return };
+        let stem = open
+            .path
+            .file_stem()
+            .map_or("map".into(), |s| s.to_string_lossy().into_owned());
+        let name = match open.doc.levels.len() {
+            0 | 1 => stem,
+            _ => format!("{stem} - {}", open.doc.levels[self.level].name),
+        };
+        let extension = self.export.format.extension();
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Image", &[extension])
+            .set_file_name(format!("{name}.{extension}"))
+            .save_file()
+        {
+            self.export_to(path);
+        }
+    }
+
+    /// Draws the current level, then writes it to `path` in the background.
+    pub(crate) fn export_to(&mut self, path: PathBuf) {
+        let Some(open) = &self.doc else { return };
+        if self.export_job.is_some() {
+            return;
+        }
+        let (path, format) = self.export.destination(path);
+        let settings = export::Settings {
+            format,
+            ..self.export
+        };
+        let grid = &open.doc.grid;
+        if let Some(problem) = settings.problem(grid) {
+            self.error = Some(problem);
+            return;
+        }
+        let rs = &self.render_state;
+        let mut renderer = rs.renderer.write();
+        let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        let drawn = r.render_image(
+            &rs.device,
+            &rs.queue,
+            &settings.camera(grid),
+            settings.size(grid),
+            &settings.view(),
+        );
+        match drawn {
+            Ok(image) => {
+                self.error = None;
+                self.exported = None;
+                self.export_job = Some(std::thread::spawn(move || {
+                    export::save(&image, &path, format).map(|()| path)
+                }));
+            }
+            Err(e) => self.error = Some(format!("Exporting: {e}")),
+        }
+    }
+
+    fn finish_export(&mut self) {
+        let Some(job) = self.export_job.take_if(|j| j.is_finished()) else {
+            return;
+        };
+        match job.join() {
+            Ok(Ok(path)) => self.exported = Some((path, Instant::now())),
+            Ok(Err(e)) => self.error = Some(e),
+            Err(_) => self.error = Some("Exporting failed unexpectedly.".to_owned()),
         }
     }
 
@@ -444,6 +579,16 @@ impl App {
                     .clicked()
                 {
                     self.save_as();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        has_doc && self.export_job.is_none(),
+                        egui::Button::new("Export Image…").shortcut_text("Ctrl+E"),
+                    )
+                    .clicked()
+                {
+                    self.open_export();
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
@@ -918,6 +1063,18 @@ impl App {
                     w.x, w.y, cell.x, cell.y
                 ));
             }
+            if self.export_job.is_some() {
+                ui.separator();
+                ui.spinner();
+                ui.label("Exporting…");
+            } else if let Some((path, when)) = &self.exported
+                && when.elapsed() < EXPORTED_NOTICE
+                && let Some(name) = path.file_name()
+            {
+                ui.separator();
+                ui.label(format!("Exported {}", name.to_string_lossy()))
+                    .on_hover_text(path.display().to_string());
+            }
             if let Some(e) = &self.error {
                 ui.separator();
                 ui.colored_label(ui.visuals().error_fg_color, e);
@@ -947,7 +1104,8 @@ impl eframe::App for App {
         }
 
         self.thumbs.begin_frame();
-        if self.confirm.is_none() {
+        self.finish_export();
+        if !self.is_modal() {
             self.shortcuts(&ctx);
         }
 
@@ -959,6 +1117,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
             });
+        let modal = self.is_modal();
         let changed = egui::CentralPanel::no_frame()
             .show(ui, |ui| {
                 let Some(open) = &mut self.doc else {
@@ -985,7 +1144,7 @@ impl eframe::App for App {
                     history: &mut open.history,
                     selection: &mut open.selection,
                 };
-                let panning = self.viewport.panning || self.confirm.is_some();
+                let panning = self.viewport.panning || modal;
                 match self.tool {
                     Tool::Select => {
                         self.select
@@ -1020,7 +1179,7 @@ impl eframe::App for App {
             .inner;
         // Esc with nothing left to cancel goes back to selecting.
         if self.tool != Tool::Select
-            && self.confirm.is_none()
+            && !modal
             && !ctx.egui_wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -1028,7 +1187,15 @@ impl eframe::App for App {
         }
         self.refresh(changed);
         self.confirm_dialog(&ctx);
+        self.export_dialog(&ctx);
         self.thumbs.end_frame();
+    }
+
+    /// An export still being written gets to finish.
+    fn on_exit(&mut self) {
+        if let Some(job) = self.export_job.take() {
+            let _ = job.join();
+        }
     }
 }
 
@@ -1054,6 +1221,9 @@ impl App {
         } else if key(Modifiers::COMMAND, Key::Z) {
             self.undo(false);
         }
+        if key(Modifiers::COMMAND, Key::E) {
+            self.open_export();
+        }
         if key(Modifiers::NONE, Key::Home) {
             self.viewport.fit_pending = true;
         }
@@ -1077,6 +1247,9 @@ fn gathering(ui: &mut egui::Ui) {
         ui.weak("Gathering assets from the packs…");
     });
 }
+
+/// How long the status bar says an export finished.
+const EXPORTED_NOTICE: Duration = Duration::from_secs(10);
 
 /// Shown under Help.
 const CONTROLS: &[(&str, &str)] = &[
@@ -1145,6 +1318,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Middle-drag, Space+drag", "Pan"),
     ("Wheel", "Zoom"),
     ("Home", "Fit map"),
+    ("Ctrl+E", "Export the map as an image"),
     ("G", "Toggle grid"),
 ];
 

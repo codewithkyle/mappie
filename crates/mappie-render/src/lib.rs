@@ -83,11 +83,16 @@ impl Camera {
 #[derive(Debug, Clone, Copy)]
 pub struct ViewOptions {
     pub show_grid: bool,
+    /// Whether the map's lighting, if it has any, is drawn.
+    pub show_lighting: bool,
 }
 
 impl Default for ViewOptions {
     fn default() -> Self {
-        Self { show_grid: true }
+        Self {
+            show_grid: true,
+            show_lighting: true,
+        }
     }
 }
 
@@ -204,6 +209,7 @@ pub struct Renderer {
     blit_sampler: wgpu::Sampler,
     blit_params: wgpu::Buffer,
     blit_bind_group: Option<wgpu::BindGroup>,
+    target_format: wgpu::TextureFormat,
     encode_srgb: bool,
     textures: TextureCache,
     baker: LightBaker,
@@ -418,6 +424,7 @@ impl Renderer {
             blit_sampler,
             blit_params,
             blit_bind_group: None,
+            target_format,
             encode_srgb: !target_format.is_srgb(),
             textures,
             baker: LightBaker::new(device),
@@ -723,7 +730,7 @@ impl Renderer {
         let globals = self.globals_for(camera, viewport);
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
-        let light = self.light.as_ref();
+        let light = self.light.as_ref().filter(|_| options.show_lighting);
         let params = BlitParams {
             encode_srgb: u32::from(self.encode_srgb),
             lit: u32::from(light.is_some()),

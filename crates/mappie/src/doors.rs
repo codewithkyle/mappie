@@ -99,7 +99,8 @@ impl DoorTool {
     ) -> Changed {
         let mut changed = Changed::default();
         let modifiers = ui.input(|i| i.modifiers);
-        if !ui.ctx().egui_wants_keyboard_input()
+        if !panning
+            && !ui.ctx().egui_wants_keyboard_input()
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F))
         {
             self.flipped ^= true;

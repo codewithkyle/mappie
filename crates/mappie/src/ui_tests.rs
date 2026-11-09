@@ -1220,3 +1220,89 @@ fn object_tool_scatters_along_a_drag() {
     let one = objects(&h).last().unwrap().clone();
     assert!((0.59..=1.41).contains(&one.transform.scale.x));
 }
+
+fn wait_for_export(h: &mut Harness<App>) {
+    while h.state().export_job.is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
+    assert_eq!(h.state().error, None);
+}
+
+#[test]
+fn export_dialog_shows_the_size_and_keeps_keys_from_the_map() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    let selected = selection(&h).len();
+    assert!(selected > 0);
+
+    key(&mut h, Modifiers::COMMAND, Key::E);
+    assert!(
+        h.query_by_label_contains("makes 5120 × 2560 pixels")
+            .is_some()
+    );
+    key(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(selection(&h).len(), selected, "Delete reached the map");
+
+    h.get_by_label("256").click();
+    h.step();
+    h.step();
+    assert!(
+        h.query_by_label_contains("makes 10240 × 5120 pixels")
+            .is_some()
+    );
+    shot(&mut h, "export_dialog");
+
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.query_by_label("Export…").is_none());
+    assert_eq!(selection(&h).len(), selected, "Esc reached the map");
+}
+
+#[test]
+fn export_writes_the_whole_map_to_a_file() {
+    let Some(mut h) = harness() else { return };
+    let dir = std::env::temp_dir().join(format!("mappie-ui-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("map.webp");
+
+    // Bigger than one tile, so the pieces have to join up.
+    h.state_mut().export_to(path.clone());
+    wait_for_export(&mut h);
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Exported map.webp").is_some());
+    assert_eq!(h.state().export.format, crate::export::Format::Png);
+    let lit = image::open(&path).unwrap().to_rgba8();
+    assert_eq!(lit.dimensions(), (5120, 2560));
+    assert!(lit.pixels().all(|p| p[3] == 255), "should be opaque");
+    if let Ok(shots) = std::env::var("MAPPIE_SHOT_DIR") {
+        lit.save(Path::new(&shots).join("export.png")).unwrap();
+    }
+    // The view of the map comes back after drawing at another size.
+    shot(&mut h, "after_export");
+
+    let settings = crate::export::Settings {
+        pixels_per_cell: 16,
+        lighting: false,
+        ..Default::default()
+    };
+    h.state_mut().export = settings;
+    let path = dir.join("small");
+    h.state_mut().export_to(path);
+    wait_for_export(&mut h);
+    let plain = image::open(dir.join("small.png")).unwrap().to_rgba8();
+    assert_eq!(plain.dimensions(), (640, 320));
+
+    h.state_mut().export = crate::export::Settings {
+        lighting: true,
+        ..settings
+    };
+    h.state_mut().export_to(dir.join("small lit.png"));
+    wait_for_export(&mut h);
+    let small_lit = image::open(dir.join("small lit.png")).unwrap().to_rgba8();
+    assert_ne!(plain, small_lit, "lighting option made no difference");
+
+    let open = h.state().doc.as_ref().unwrap();
+    assert!(open.doc.lighting.enabled, "exporting changed the map");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

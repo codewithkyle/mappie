@@ -1,4 +1,5 @@
-//! Rendering without a window, for the CLI and visual tests.
+//! Rendering to images instead of a window, for export, the CLI and visual
+//! tests.
 
 use glam::UVec2;
 use image::RgbaImage;
@@ -8,6 +9,9 @@ use mappie_doc::Document;
 use crate::{Camera, LoadReport, Renderer, ViewOptions};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The most drawn at once. Bigger images are made of pieces, so their size
+/// isn't limited by the GPU and they don't need one huge render target.
+const TILE_SIZE: u32 = 4096;
 
 pub struct Headless {
     device: wgpu::Device,
@@ -49,8 +53,63 @@ impl Headless {
     }
 
     pub fn render(&mut self, camera: &Camera, size: UVec2, options: &ViewOptions) -> RgbaImage {
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("headless target"),
+        self.renderer
+            .render_image(&self.device, &self.queue, camera, size, options)
+            .expect("the headless format can be read back")
+    }
+}
+
+impl Renderer {
+    /// Draws what `camera` sees into a new image of any size. Whatever is
+    /// using the renderer for a window redraws as usual on its next frame.
+    pub fn render_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        size: UVec2,
+        options: &ViewOptions,
+    ) -> Result<RgbaImage, String> {
+        let swap_red_blue = match self.target_format {
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => false,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => true,
+            other => return Err(format!("can't read back {other:?} images")),
+        };
+        let mut image = RgbaImage::new(size.x, size.y);
+        let side = device.limits().max_texture_dimension_2d.min(TILE_SIZE);
+        for (corner, part) in tiles(size, side) {
+            let middle = corner.as_vec2() + part.as_vec2() * 0.5 - size.as_vec2() * 0.5;
+            let tile_camera = Camera {
+                center: camera.center + middle / camera.zoom,
+                zoom: camera.zoom,
+            };
+            let mut pixels = self.render_tile(device, queue, &tile_camera, part, options);
+            if swap_red_blue {
+                pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            }
+            let row_bytes = part.x as usize * 4;
+            let stride = size.x as usize * 4;
+            let first = corner.y as usize * stride + corner.x as usize * 4;
+            let whole: &mut [u8] = &mut image;
+            let rows = whole[first..].chunks_mut(stride);
+            for (to, from) in rows.zip(pixels.chunks_exact(row_bytes)) {
+                to[..row_bytes].copy_from_slice(from);
+            }
+        }
+        Ok(image)
+    }
+
+    /// Draws one piece and waits for its pixels, row by row from the top.
+    fn render_tile(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        size: UVec2,
+        options: &ViewOptions,
+    ) -> Vec<u8> {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image target"),
             size: wgpu::Extent3d {
                 width: size.x,
                 height: size.y,
@@ -59,23 +118,16 @@ impl Headless {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
+            format: self.target_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.renderer.render(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            camera,
-            size,
-            options,
-        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.render(device, queue, &mut encoder, camera, size, options);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("headless blit"),
+                label: Some("image blit"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -87,12 +139,12 @@ impl Headless {
                 })],
                 ..Default::default()
             });
-            self.renderer.blit(&mut pass);
+            self.blit(&mut pass);
         }
 
         let row_bytes = size.x * 4;
         let padded_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size: (padded_row * size.y) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -110,10 +162,10 @@ impl Headless {
             },
             target.size(),
         );
-        self.queue.submit([encoder.finish()]);
+        queue.submit([encoder.finish()]);
 
         readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map readback"));
-        self.device
+        device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll");
         let data = readback.get_mapped_range(..).expect("mapped range");
@@ -121,6 +173,46 @@ impl Headless {
         for row in data.chunks_exact(padded_row as usize) {
             pixels.extend_from_slice(&row[..row_bytes as usize]);
         }
-        RgbaImage::from_raw(size.x, size.y, pixels).expect("image size")
+        pixels
+    }
+}
+
+/// Cuts an image of `size` into pieces at most `side` across, as (top-left
+/// corner, size).
+fn tiles(size: UVec2, side: u32) -> Vec<(UVec2, UVec2)> {
+    let starts = |length: u32| (0..length).step_by(side as usize);
+    let mut pieces = Vec::new();
+    for y in starts(size.y) {
+        for x in starts(size.x) {
+            let corner = UVec2::new(x, y);
+            pieces.push((corner, (size - corner).min(UVec2::splat(side))));
+        }
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_cover_the_image_once() {
+        let size = UVec2::new(10, 7);
+        let mut covered = [[0; 10]; 7];
+        for (corner, part) in tiles(size, 4) {
+            assert!(part.x <= 4 && part.y <= 4);
+            for y in corner.y..corner.y + part.y {
+                for x in corner.x..corner.x + part.x {
+                    covered[y as usize][x as usize] += 1;
+                }
+            }
+        }
+        assert_eq!(covered, [[1; 10]; 7]);
+    }
+
+    #[test]
+    fn an_image_that_fits_is_one_tile() {
+        let size = UVec2::new(4096, 2048);
+        assert_eq!(tiles(size, 4096), [(UVec2::ZERO, size)]);
     }
 }

@@ -179,7 +179,7 @@ impl TerrainTool {
         t: &mut Target,
     ) -> Changed {
         let mut changed = Changed::default();
-        if !ui.ctx().egui_wants_keyboard_input() {
+        if !panning && !ui.ctx().egui_wants_keyboard_input() {
             changed.merge(self.keyboard(ui, t));
         }
         let (alt, pressed, down) = ui.input(|i| {
