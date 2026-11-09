@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: light tool (item 17).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: terrain tool (item 18).
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 100 tests; includes naga validation of every WGSL shader
+cargo test                       # 111 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -155,6 +155,14 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Click places at the cursor; drag places at the press point with the range set by how far you drag (a drag under 0.5 cell keeps the range). Snap is off by default (Ctrl inverts), since the samples' lights aren't on the grid. R / Shift+R turn it; Alt+click on a light's icon picks up its settings. Light icons are drawn in this tool too (`select::paint_light_icons`).
    - Defaults: DD's `point.png`, range 5 cells, intensity 1, warm `#ffad58` (the samples' commonest colour), shadows on.
    - Preview: range circle plus the light's own texture tinted by its colour. Drawn with vertex alpha 0 so egui adds it instead of painting a black square. It's only an approximation; the real lighting updates on placing.
+
+18. **Terrain tool.** Tools now include Terrain (T). `mappie/src/terrain.rs` (tool) and `mappie-doc/src/terrain.rs` (brush, undo).
+   - Panel: the level's textures as rows (click or keys 1-4 chooses which to paint), Smooth blending, then Radius (cells), Strength, Softness, then a browser (`Catalog::new(lib, "terrain")`, 2,381 with the samples). Clicking in the browser replaces the chosen slot's texture everywhere it's painted, unless that texture is already in a slot, which just selects that slot. "Terrain on" turns terrain off, or adds it to a level without any (built-in grass, dirt, gravel, sand).
+   - Painting: press paints at once (not after a drag threshold). `[` / `]` resize, Alt+click picks the strongest texture under the cursor, Esc takes back a stroke in progress. Press and drag don't work while terrain is off or the slot is empty.
+   - **`Stroke`:** each sample keeps the most coverage the brush has given it and blends from a snapshot taken when the stroke began, so overlap and frame rate don't change the result; a new stroke is what builds up. The brush runs along the segment between frames, so fast drags leave no gaps. Sample weights in the samples total about 254-255, so no normalising.
+   - **Undo:** `Edit` has an optional `TerrainChange`: `Painted` keeps only the bounding box of the stroke, `Replaced` keeps the whole terrain (for the rare settings/texture changes).
+   - **Renderer:** `Changed.painted` uploads just the touched samples each frame (`paint_terrain`), `Changed.terrain` rebuilds (`update_terrain`). Bounce light depends on the terrain, so lighting recomputes at the end of a stroke, not during.
+   - `Form::Swatch`: a pack's own thumbnail with alpha forced opaque, because terrain alpha is height. `AssetBrowser::showing` picks the form. New searches now start at the top of the results.
 
 ## Format knowledge (learned the hard way)
 
@@ -272,11 +280,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - One bounce only.
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
+- **Terrain limits:** only the first 4 slots of an 8-slot map can be seen or chosen. The brush is limited by the 4-samples-per-cell weights, as in DD.
 - **Editing limits:** no tool yet for freestanding walls or for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). The object tool places one at a time (no scatter/random rotation). Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
 
 ## Next up
 
-The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16) and light tool (item 17) are done. Candidate next steps, in the user's order of use (ask): terrain painting, scatter options for objects (random turn/scale/flip). Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
+The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17) and terrain tool (item 18) are done. Candidate next steps, in the user's order of use (ask): scatter options for objects (random turn/scale/flip), export to an image. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
 
 ## Original editor plan (kept for reference)
 

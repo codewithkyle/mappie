@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use glam::{Mat4, UVec2, Vec2};
 use mappie_assets::AssetLibrary;
+use mappie_doc::terrain::Region;
 use mappie_doc::{Document, Level, Tiles};
 use wgpu::util::DeviceExt;
 
@@ -166,11 +167,17 @@ struct LightMap {
     world_size: Vec2,
 }
 
+struct TerrainGpu {
+    bind_group: wgpu::BindGroup,
+    /// The weights, kept to update as they're painted.
+    splat: wgpu::Texture,
+}
+
 struct Scene {
     mesh: GpuMesh,
     /// What blocks light, for the lighting's occluder mask.
     occluders: GpuMesh,
-    terrain: Option<wgpu::BindGroup>,
+    terrain: Option<TerrainGpu>,
     map_size: Vec2,
     cell_size: f32,
     grid_color: [f32; 4],
@@ -436,23 +443,8 @@ impl Renderer {
             return LoadReport::default();
         };
 
-        let terrain_slots: BTreeSet<&str> = level
-            .terrain
-            .iter()
-            .flat_map(|t| t.slots.iter().flatten().map(String::as_str))
-            .collect();
-        let mut failed = self.textures.load_all(
-            device,
-            queue,
-            assets,
-            TextureKind::Data,
-            terrain_slots.iter().copied(),
-        );
-        let terrain = level
-            .terrain
-            .as_ref()
-            .filter(|t| t.enabled)
-            .map(|t| self.terrain_bind_group(device, queue, doc, t));
+        let terrain_slots = terrain_slots(level).len();
+        let (terrain, mut failed) = self.load_terrain(device, queue, doc, level, assets);
 
         let grid = &doc.grid;
         let [r, g, b, a] = grid.color.to_f32();
@@ -468,7 +460,7 @@ impl Renderer {
         failed.extend(sprite_failures);
         self.relight(device, queue, doc, level_index, assets);
         LoadReport {
-            textures: sprites + terrain_slots.len(),
+            textures: sprites + terrain_slots,
             failed,
             elapsed: start.elapsed(),
         }
@@ -495,6 +487,89 @@ impl Renderer {
                     .failed
             }
         }
+    }
+
+    /// Rebuilds the loaded level's terrain after its textures or settings
+    /// change, loading any new textures. Returns textures that failed to load.
+    pub fn update_terrain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level_index: usize,
+        assets: &AssetLibrary,
+    ) -> Vec<(String, String)> {
+        let Some(level) = doc.levels.get(level_index) else {
+            return Vec::new();
+        };
+        let (terrain, failed) = self.load_terrain(device, queue, doc, level, assets);
+        if let Some(scene) = &mut self.scene {
+            scene.terrain = terrain;
+        }
+        failed
+    }
+
+    /// Shows newly painted terrain weights in `region`.
+    pub fn paint_terrain(
+        &self,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level_index: usize,
+        region: Region,
+    ) {
+        let terrain = doc.levels.get(level_index).and_then(|l| l.terrain.as_ref());
+        let gpu = self.scene.as_ref().and_then(|s| s.terrain.as_ref());
+        let (Some(terrain), Some(gpu)) = (terrain, gpu) else {
+            return;
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu.splat,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: region.x,
+                    y: region.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &terrain.rgba(&doc.grid, region),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(region.width * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: region.width,
+                height: region.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Loads a level's terrain textures and makes what draws it. Also
+    /// returns textures that failed to load.
+    fn load_terrain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level: &Level,
+        assets: &AssetLibrary,
+    ) -> (Option<TerrainGpu>, Vec<(String, String)>) {
+        let failed = self.textures.load_all(
+            device,
+            queue,
+            assets,
+            TextureKind::Data,
+            terrain_slots(level),
+        );
+        let terrain = level
+            .terrain
+            .as_ref()
+            .filter(|t| t.enabled)
+            .map(|t| self.terrain_gpu(device, queue, doc, t));
+        (terrain, failed)
     }
 
     /// Loads sprite textures and rebuilds the scene's meshes. Returns the
@@ -543,22 +618,17 @@ impl Renderer {
         self.textures.get(TextureKind::Color, path)
     }
 
-    fn terrain_bind_group(
+    fn terrain_gpu(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         doc: &Document,
         terrain: &mappie_doc::Terrain,
-    ) -> wgpu::BindGroup {
+    ) -> TerrainGpu {
         let spc = terrain.samples_per_cell;
         let (w, h) = (doc.grid.width * spc, doc.grid.height * spc);
-        let channels = terrain.slots.len().max(1);
         // The shader blends 4 slots; extra slots (8-slot maps) are not drawn yet.
-        let rgba: Vec<u8> = terrain
-            .weights
-            .chunks_exact(channels)
-            .flat_map(|px| std::array::from_fn::<u8, 4, _>(|i| px.get(i).copied().unwrap_or(0)))
-            .collect();
+        let rgba = terrain.rgba(&doc.grid, terrain.whole(&doc.grid));
         let splat = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -572,7 +642,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -588,7 +658,7 @@ impl Renderer {
             Some(path) => &self.textures.get_or_missing(TextureKind::Data, path).view,
             None => &self.textures.neutral.view,
         };
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
             layout: &self.terrain_layout,
             entries: &[
@@ -625,7 +695,8 @@ impl Renderer {
                     resource: params.as_entire_binding(),
                 },
             ],
-        })
+        });
+        TerrainGpu { bind_group, splat }
     }
 
     /// Draws the map into the offscreen target. Call before [`Renderer::blit`].
@@ -737,7 +808,7 @@ impl Renderer {
         pass.set_bind_group(0, globals, &[]);
         if let Some(terrain) = &scene.terrain {
             pass.set_pipeline(&self.terrain_pipeline);
-            pass.set_bind_group(1, terrain, &[]);
+            pass.set_bind_group(1, &terrain.bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
 
@@ -892,6 +963,15 @@ impl Renderer {
             view: texture.create_view(&Default::default()),
         }
     }
+}
+
+/// The textures a level's terrain blends.
+fn terrain_slots(level: &Level) -> BTreeSet<&str> {
+    level
+        .terrain
+        .iter()
+        .flat_map(|t| t.slots.iter().flatten().map(String::as_str))
+        .collect()
 }
 
 /// Every texture a level draws as a sprite (everything but terrain).

@@ -1,0 +1,511 @@
+//! Painting terrain: a brush blends one texture into the weights.
+
+use glam::{UVec2, Vec2};
+
+use crate::{AssetPath, Grid, Level, Terrain};
+
+/// Weight samples per cell along each axis of new terrain, as in Dungeondraft.
+const SAMPLES_PER_CELL: u32 = 4;
+/// A sample that's all one texture has this weight for it.
+const FULL: u8 = 255;
+
+/// A rectangle of weight samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Region {
+    fn spanning(low: UVec2, high: UVec2) -> Self {
+        Self {
+            x: low.x,
+            y: low.y,
+            width: high.x - low.x + 1,
+            height: high.y - low.y + 1,
+        }
+    }
+
+    /// The smallest region holding both.
+    pub fn union(self, other: Region) -> Region {
+        let low = UVec2::new(self.x.min(other.x), self.y.min(other.y));
+        let high = UVec2::new(
+            (self.x + self.width).max(other.x + other.width),
+            (self.y + self.height).max(other.y + other.height),
+        );
+        Region::spanning(low, high - UVec2::ONE)
+    }
+}
+
+impl Terrain {
+    /// Terrain that's all the first slot's texture.
+    pub fn new(grid: &Grid, slots: Vec<Option<AssetPath>>) -> Self {
+        let channels = slots.len().max(1);
+        let samples = (grid.width * grid.height * SAMPLES_PER_CELL * SAMPLES_PER_CELL) as usize;
+        let mut weights = vec![0; samples * channels];
+        for sample in weights.chunks_exact_mut(channels) {
+            sample[0] = FULL;
+        }
+        Self {
+            enabled: true,
+            smooth_blending: false,
+            slots,
+            samples_per_cell: SAMPLES_PER_CELL,
+            weights,
+        }
+    }
+
+    /// How many samples it has across and down.
+    pub fn size(&self, grid: &Grid) -> UVec2 {
+        UVec2::new(grid.width, grid.height) * self.samples_per_cell
+    }
+
+    /// All of its samples.
+    pub fn whole(&self, grid: &Grid) -> Region {
+        let size = self.size(grid);
+        Region {
+            x: 0,
+            y: 0,
+            width: size.x,
+            height: size.y,
+        }
+    }
+
+    fn channels(&self) -> usize {
+        self.slots.len().max(1)
+    }
+
+    /// Where each row of `region` is in the weights.
+    fn rows(&self, stride: u32, region: Region) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let channels = self.channels();
+        (region.y..region.y + region.height).map(move |y| {
+            let start = (y * stride + region.x) as usize * channels;
+            start..start + region.width as usize * channels
+        })
+    }
+
+    /// The weights of `region`, one row after another.
+    fn read(&self, stride: u32, region: Region) -> Vec<u8> {
+        self.rows(stride, region)
+            .flat_map(|r| self.weights[r].iter().copied())
+            .collect()
+    }
+
+    fn write(&mut self, stride: u32, region: Region, bytes: &[u8]) {
+        let mut from = 0;
+        for row in self.rows(stride, region).collect::<Vec<_>>() {
+            let to = from + row.len();
+            self.weights[row].copy_from_slice(&bytes[from..to]);
+            from = to;
+        }
+    }
+
+    /// The first four weights of each sample in `region`, for a texture.
+    /// Slots past the fourth aren't drawn yet.
+    pub fn rgba(&self, grid: &Grid, region: Region) -> Vec<u8> {
+        self.rows(self.size(grid).x, region)
+            .flat_map(|r| self.weights[r].chunks_exact(self.channels()))
+            .flat_map(|px| std::array::from_fn::<u8, 4, _>(|i| px.get(i).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// The slot with the most weight at `p`, of the first `limit`.
+    pub fn strongest_slot(&self, grid: &Grid, p: Vec2, limit: usize) -> Option<usize> {
+        let size = self.size(grid);
+        let at = (p / sample_spacing(self, grid)).floor();
+        if at.min_element() < 0.0 || at.x >= size.x as f32 || at.y >= size.y as f32 {
+            return None;
+        }
+        let start = (at.y as usize * size.x as usize + at.x as usize) * self.channels();
+        let sample = self.weights.get(start..start + self.channels())?;
+        let strongest = (0..sample.len().min(limit)).max_by_key(|&i| sample[i])?;
+        (sample[strongest] > 0).then_some(strongest)
+    }
+}
+
+/// World units between weight samples.
+fn sample_spacing(terrain: &Terrain, grid: &Grid) -> f32 {
+    grid.cell_size / terrain.samples_per_cell as f32
+}
+
+/// The shape and strength of a brush.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Brush {
+    /// World units.
+    pub radius: f32,
+    /// How much a stroke replaces what's under it, 0..1.
+    pub strength: f32,
+    /// How much of the radius fades out, 0..1.
+    pub softness: f32,
+}
+
+impl Brush {
+    /// How much it covers something `distance` from its center, 0..1.
+    fn coverage(&self, distance: f32) -> f32 {
+        let fade = (self.radius * self.softness).max(1e-3);
+        let t = ((self.radius - distance) / fade).clamp(0.0, 1.0);
+        self.strength * t * t * (3.0 - 2.0 * t)
+    }
+}
+
+fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = (p - a).dot(ab) / ab.length_squared().max(1e-6);
+    p.distance(a + ab * t.clamp(0.0, 1.0))
+}
+
+/// A brush stroke in progress. Each sample keeps the most the brush has
+/// covered it and blends from how it looked when the stroke began, so going
+/// over a spot again, or a slower frame rate, makes no difference.
+pub struct Stroke {
+    slot: usize,
+    size: UVec2,
+    spacing: f32,
+    start: Vec<u8>,
+    coverage: Vec<f32>,
+    touched: Option<Region>,
+}
+
+impl Stroke {
+    /// Starts painting slot `slot`, or `None` if the terrain has no such
+    /// slot or its weights are the wrong size.
+    pub fn begin(terrain: &Terrain, grid: &Grid, slot: usize) -> Option<Self> {
+        let size = terrain.size(grid);
+        let samples = (size.x * size.y) as usize;
+        if slot >= terrain.slots.len() || terrain.weights.len() != samples * terrain.channels() {
+            return None;
+        }
+        Some(Self {
+            slot,
+            size,
+            spacing: sample_spacing(terrain, grid),
+            start: terrain.weights.clone(),
+            coverage: vec![0.0; samples],
+            touched: None,
+        })
+    }
+
+    /// Runs the brush from `from` to `to`, returning the samples it changed.
+    pub fn paint(
+        &mut self,
+        terrain: &mut Terrain,
+        from: Vec2,
+        to: Vec2,
+        brush: &Brush,
+    ) -> Option<Region> {
+        let last = self.size - UVec2::ONE;
+        let reach = Vec2::splat(brush.radius);
+        let low = ((from.min(to) - reach) / self.spacing - 0.5).floor();
+        let high = ((from.max(to) + reach) / self.spacing - 0.5).ceil();
+        let low = low.max(Vec2::ZERO).as_uvec2();
+        let high = high.max(Vec2::ZERO).as_uvec2().min(last);
+
+        let channels = terrain.channels();
+        let mut changed: Option<Region> = None;
+        for y in low.y..=high.y {
+            for x in low.x..=high.x {
+                let center = (UVec2::new(x, y).as_vec2() + 0.5) * self.spacing;
+                let coverage = brush.coverage(distance_to_segment(center, from, to));
+                let index = (y * self.size.x + x) as usize;
+                if coverage <= self.coverage[index] {
+                    continue;
+                }
+                self.coverage[index] = coverage;
+                for c in 0..channels {
+                    let at = index * channels + c;
+                    let start = self.start[at] as f32;
+                    let target = if c == self.slot { FULL as f32 } else { 0.0 };
+                    terrain.weights[at] = (start + (target - start) * coverage).round() as u8;
+                }
+                let sample = Region::spanning(UVec2::new(x, y), UVec2::new(x, y));
+                changed = Some(changed.map_or(sample, |r| r.union(sample)));
+            }
+        }
+        if let Some(r) = changed {
+            self.touched = Some(self.touched.map_or(r, |t| t.union(r)));
+        }
+        changed
+    }
+
+    fn start_of(&self, terrain: &Terrain, region: Region) -> Vec<u8> {
+        terrain
+            .rows(self.size.x, region)
+            .flat_map(|r| self.start[r].iter().copied())
+            .collect()
+    }
+
+    /// Ends the stroke, returning what it did, if anything.
+    pub fn finish(self, terrain: &Terrain) -> Option<TerrainChange> {
+        let region = self.touched?;
+        let before = self.start_of(terrain, region);
+        let after = terrain.read(self.size.x, region);
+        (before != after).then_some(TerrainChange::Painted {
+            region,
+            before,
+            after,
+        })
+    }
+
+    /// Puts back what the stroke changed, returning where.
+    pub fn cancel(self, terrain: &mut Terrain) -> Option<Region> {
+        let region = self.touched?;
+        let before = self.start_of(terrain, region);
+        terrain.write(self.size.x, region, &before);
+        Some(region)
+    }
+}
+
+/// A change to a level's terrain, for undo.
+#[derive(Debug, Clone)]
+pub enum TerrainChange {
+    /// Its settings or textures changed, so keep all of it.
+    Replaced {
+        before: Option<Terrain>,
+        after: Option<Terrain>,
+    },
+    /// A stroke, keeping only the samples it reached.
+    Painted {
+        region: Region,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    },
+}
+
+impl TerrainChange {
+    /// Puts the terrain as it was before the change, or after it.
+    pub(crate) fn apply(&self, level: &mut Level, grid: &Grid, undo: bool) {
+        match self {
+            Self::Replaced { before, after } => {
+                level.terrain = if undo { before } else { after }.clone();
+            }
+            Self::Painted {
+                region,
+                before,
+                after,
+            } => {
+                if let Some(terrain) = &mut level.terrain {
+                    let stride = terrain.size(grid).x;
+                    terrain.write(stride, *region, if undo { before } else { after });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Color;
+    use crate::edit::{Edit, History};
+    use crate::{Document, Level};
+
+    fn document(level: Level) -> Document {
+        Document {
+            format: crate::FORMAT_NAME.into(),
+            version: crate::FORMAT_VERSION,
+            grid: grid(),
+            packs: Vec::new(),
+            uses_default_assets: true,
+            next_id: 1,
+            object_shadows: Default::default(),
+            lighting: Default::default(),
+            levels: vec![level],
+            imported_from: None,
+        }
+    }
+
+    const CELL: f32 = 256.0;
+    const SPACING: f32 = CELL / SAMPLES_PER_CELL as f32;
+
+    fn grid() -> Grid {
+        Grid {
+            cell_size: CELL,
+            width: 4,
+            height: 3,
+            color: Color::WHITE,
+            texture: None,
+        }
+    }
+
+    fn terrain() -> Terrain {
+        let slots = ["a", "b", "c", "d"].map(|s| Some(s.to_owned())).to_vec();
+        Terrain::new(&grid(), slots)
+    }
+
+    fn brush(radius: f32) -> Brush {
+        Brush {
+            radius,
+            strength: 1.0,
+            softness: 0.0,
+        }
+    }
+
+    /// The weights of the sample at column `x`, row `y`.
+    fn at(t: &Terrain, x: usize, y: usize) -> [u8; 4] {
+        let start = (y * 16 + x) * 4;
+        t.weights[start..start + 4].try_into().unwrap()
+    }
+
+    /// Where the sample at column `x`, row `y` is.
+    fn center(x: u32, y: u32) -> Vec2 {
+        (UVec2::new(x, y).as_vec2() + 0.5) * SPACING
+    }
+
+    #[test]
+    fn new_terrain_is_all_the_first_texture() {
+        let t = terrain();
+        assert_eq!(t.weights.len(), 16 * 12 * 4);
+        assert_eq!(at(&t, 15, 11), [255, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_dab_changes_only_what_it_reaches() {
+        let mut t = terrain();
+        let mut stroke = Stroke::begin(&t, &grid(), 2).unwrap();
+        let p = center(5, 5);
+        let changed = stroke.paint(&mut t, p, p, &brush(SPACING * 1.1)).unwrap();
+        assert_eq!(at(&t, 5, 5), [0, 0, 255, 0]);
+        assert_eq!(at(&t, 6, 5), [0, 0, 255, 0]);
+        assert_eq!(at(&t, 7, 5), [255, 0, 0, 0]);
+        assert_eq!(
+            changed,
+            Region {
+                x: 4,
+                y: 4,
+                width: 3,
+                height: 3
+            }
+        );
+    }
+
+    #[test]
+    fn going_over_a_spot_doesnt_build_up() {
+        let mut t = terrain();
+        let mut stroke = Stroke::begin(&t, &grid(), 1).unwrap();
+        let weak = Brush {
+            strength: 0.5,
+            ..brush(SPACING)
+        };
+        let p = center(3, 3);
+        stroke.paint(&mut t, p, p, &weak);
+        let once = at(&t, 3, 3);
+        assert_eq!(once, [128, 128, 0, 0]);
+        // Nothing more to do, so it reports no change.
+        assert_eq!(stroke.paint(&mut t, p, p, &weak), None);
+        assert_eq!(at(&t, 3, 3), once);
+        // A new stroke goes further.
+        let mut second = Stroke::begin(&t, &grid(), 1).unwrap();
+        second.paint(&mut t, p, p, &weak);
+        assert_eq!(at(&t, 3, 3), [64, 192, 0, 0]);
+    }
+
+    #[test]
+    fn soft_brushes_fade_towards_the_edge() {
+        let mut t = terrain();
+        let mut stroke = Stroke::begin(&t, &grid(), 1).unwrap();
+        let soft = Brush {
+            softness: 1.0,
+            ..brush(SPACING * 4.0)
+        };
+        let p = center(8, 6);
+        stroke.paint(&mut t, p, p, &soft);
+        let b = |x| at(&t, x, 6)[1];
+        assert_eq!(b(8), 255);
+        assert!(b(8) > b(10) && b(10) > b(11) && b(11) > b(12));
+        assert_eq!(b(12), 0);
+    }
+
+    #[test]
+    fn fast_strokes_leave_no_gaps() {
+        let mut t = terrain();
+        let mut stroke = Stroke::begin(&t, &grid(), 3).unwrap();
+        stroke.paint(&mut t, center(0, 4), center(15, 4), &brush(SPACING));
+        assert!((0..16).all(|x| at(&t, x, 4) == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn brushes_stop_at_the_map_edge() {
+        let mut t = terrain();
+        let mut stroke = Stroke::begin(&t, &grid(), 1).unwrap();
+        let outside = Vec2::new(-200.0, 5000.0);
+        assert_eq!(stroke.paint(&mut t, outside, outside, &brush(10.0)), None);
+        let corner = Vec2::new(-1.0, -1.0);
+        let changed = stroke.paint(&mut t, corner, corner, &brush(SPACING));
+        assert_eq!(
+            changed,
+            Some(Region {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1
+            })
+        );
+    }
+
+    #[test]
+    fn strokes_undo_and_can_be_abandoned() {
+        let original = terrain();
+        let mut level = Level {
+            terrain: Some(original.clone()),
+            ..Level::default()
+        };
+        let t = level.terrain.as_mut().unwrap();
+        let mut stroke = Stroke::begin(t, &grid(), 1).unwrap();
+        stroke.paint(t, center(2, 2), center(9, 7), &brush(SPACING * 2.0));
+        let painted = t.weights.clone();
+        assert_ne!(painted, original.weights);
+        let change = stroke.finish(t).unwrap();
+
+        let mut doc = document(level);
+        let mut history = History::default();
+        history.push(Edit::terrain("Paint", 0, change));
+        let weights = |doc: &Document| doc.levels[0].terrain.as_ref().unwrap().weights.clone();
+        history.undo(&mut doc).unwrap();
+        assert_eq!(weights(&doc), original.weights);
+        history.redo(&mut doc).unwrap();
+        assert_eq!(weights(&doc), painted);
+
+        // Abandoning leaves no trace.
+        let t = doc.levels[0].terrain.as_mut().unwrap();
+        let mut stroke = Stroke::begin(t, &grid(), 3).unwrap();
+        stroke.paint(t, center(0, 0), center(15, 11), &brush(SPACING));
+        stroke.cancel(t).unwrap();
+        assert_eq!(weights(&doc), painted);
+    }
+
+    #[test]
+    fn strokes_that_change_nothing_arent_recorded() {
+        let mut t = terrain();
+        let mut stroke = Stroke::begin(&t, &grid(), 0).unwrap();
+        let p = center(4, 4);
+        stroke.paint(&mut t, p, p, &brush(SPACING));
+        assert!(stroke.finish(&t).is_none());
+    }
+
+    #[test]
+    fn finds_the_strongest_slot() {
+        let mut t = terrain();
+        let mut stroke = Stroke::begin(&t, &grid(), 2).unwrap();
+        let p = center(6, 6);
+        stroke.paint(&mut t, p, p, &brush(SPACING));
+        assert_eq!(t.strongest_slot(&grid(), p, 4), Some(2));
+        assert_eq!(t.strongest_slot(&grid(), center(12, 1), 4), Some(0));
+        assert_eq!(t.strongest_slot(&grid(), Vec2::new(-1.0, 0.0), 4), None);
+    }
+
+    #[test]
+    fn hands_the_renderer_four_weights_per_sample() {
+        let grid = Grid {
+            width: 1,
+            height: 1,
+            ..grid()
+        };
+        let slots = vec![Some("a".to_owned()); 8];
+        let eight = Terrain::new(&grid, slots);
+        let rgba = eight.rgba(&grid, eight.whole(&grid));
+        assert_eq!(rgba.len(), 16 * 4);
+        assert_eq!(rgba[..4], [255, 0, 0, 0]);
+    }
+}

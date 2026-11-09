@@ -18,6 +18,7 @@ use crate::objects::{Catalog, ObjectTool};
 use crate::pick::Sprite;
 use crate::room::{Asset, RoomTool, room_assets};
 use crate::select::{Changed, SelectTool, Selection, Target};
+use crate::terrain::TerrainTool;
 use crate::thumbs::Thumbnails;
 use crate::viewport::Viewport;
 
@@ -36,14 +37,16 @@ pub struct App {
     pub(crate) objects: ObjectTool,
     pub(crate) doors: DoorTool,
     pub(crate) lights: LightTool,
+    pub(crate) terrain: TerrainTool,
     /// Floor tilesets and wall textures the room tool offers.
     pub(crate) tilesets: Vec<Asset>,
     pub(crate) wall_textures: Vec<Asset>,
-    /// Object, door and light assets, gathered in the background at startup.
+    /// Object, door, light and terrain assets, gathered in the background at startup.
     pub(crate) catalog: Option<Catalog>,
     pub(crate) door_catalog: Option<Catalog>,
     pub(crate) light_catalog: Option<Catalog>,
-    catalog_job: Option<std::thread::JoinHandle<(Catalog, Catalog, Catalog)>>,
+    pub(crate) terrain_catalog: Option<Catalog>,
+    catalog_job: Option<std::thread::JoinHandle<(Catalog, Catalog, Catalog, Catalog)>>,
     pub(crate) thumbs: Thumbnails,
     /// Waiting on the unsaved-changes prompt before doing this.
     confirm: Option<Pending>,
@@ -86,15 +89,17 @@ pub(crate) enum Tool {
     Object,
     Door,
     Light,
+    Terrain,
 }
 
 /// Each tool with its name and shortcut key.
-const TOOLS: [(Tool, &str, &str); 5] = [
+const TOOLS: [(Tool, &str, &str); 6] = [
     (Tool::Select, "Select", "V"),
     (Tool::Room, "Room", "B"),
     (Tool::Object, "Object", "O"),
     (Tool::Door, "Door", "D"),
     (Tool::Light, "Light", "L"),
+    (Tool::Terrain, "Terrain", "T"),
 ];
 
 /// Something that discards the open document once unsaved changes are
@@ -134,6 +139,7 @@ impl App {
                     Catalog::new(&assets, "objects"),
                     Catalog::new(&assets, "portals"),
                     Catalog::new(&assets, "lights"),
+                    Catalog::new(&assets, "terrain"),
                 )
             })
         };
@@ -151,11 +157,13 @@ impl App {
             objects: ObjectTool::default(),
             doors: DoorTool::default(),
             lights: LightTool::default(),
+            terrain: TerrainTool::default(),
             tilesets,
             wall_textures,
             catalog: None,
             door_catalog: None,
             light_catalog: None,
+            terrain_catalog: None,
             catalog_job: Some(catalog_job),
             thumbs,
             confirm: None,
@@ -193,6 +201,7 @@ impl App {
     fn load_level(&mut self, index: usize) {
         self.room.cancel();
         self.lights.cancel();
+        self.terrain.forget();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
             open.selection.clear();
@@ -207,26 +216,38 @@ impl App {
     /// Recomputes lighting after lights or lighting settings change.
     fn relight(&mut self) {
         self.refresh(Changed {
-            geometry: false,
             lighting: true,
+            ..Changed::default()
         });
     }
 
     /// Brings the renderer up to date after the level's elements change.
     fn refresh(&mut self, changed: Changed) {
         let Some(open) = &mut self.doc else { return };
-        if !changed.geometry && !changed.lighting {
+        if !changed.geometry && !changed.lighting && !changed.terrain && changed.painted.is_none() {
             return;
         }
         let rs = &self.render_state;
         let mut renderer = rs.renderer.write();
         let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        let mut failed = Vec::new();
+        if changed.terrain {
+            failed = r.update_terrain(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+        } else if let Some(region) = changed.painted {
+            r.paint_terrain(&rs.queue, &open.doc, self.level, region);
+        }
         if changed.geometry {
-            let failed = r.update_level(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
-            for f in failed {
-                if !open.report.failed.contains(&f) {
-                    open.report.failed.push(f);
-                }
+            failed.extend(r.update_level(
+                &rs.device,
+                &rs.queue,
+                &open.doc,
+                self.level,
+                &self.assets,
+            ));
+        }
+        for f in failed {
+            if !open.report.failed.contains(&f) {
+                open.report.failed.push(f);
             }
         }
         if changed.lighting {
@@ -237,7 +258,7 @@ impl App {
     /// Runs `f` on the open document's current level and redraws what it changed.
     fn edit(&mut self, f: impl FnOnce(&mut Target) -> Changed) {
         let Some(open) = &mut self.doc else { return };
-        if self.select.is_busy() {
+        if self.select.is_busy() || self.terrain.is_busy() {
             return;
         }
         let changed = f(&mut Target {
@@ -251,7 +272,7 @@ impl App {
 
     fn undo(&mut self, redo: bool) {
         let Some(open) = &mut self.doc else { return };
-        if self.select.is_busy() {
+        if self.select.is_busy() || self.terrain.is_busy() {
             return;
         }
         let edit = if redo {
@@ -261,11 +282,13 @@ impl App {
         };
         let Some(edit) = edit else { return };
         // Select what the step touched, so it's visible what changed.
-        let (level, touched) = (edit.level, edit.touched(redo));
+        let (level, touched, terrain) = (edit.level, edit.touched(redo), edit.changes_terrain());
         if level == self.level {
             self.refresh(Changed {
                 geometry: true,
                 lighting: true,
+                terrain,
+                painted: None,
             });
         } else {
             self.load_level(level);
@@ -647,6 +670,25 @@ impl App {
                 self.lights
                     .options_ui(ui, catalog, &mut self.thumbs, lighting_on);
             }
+            Tool::Terrain => {
+                ui.strong("Terrain");
+                self.collect_catalogs();
+                let Some(catalog) = &self.terrain_catalog else {
+                    gathering(ui);
+                    return;
+                };
+                let Some(open) = &self.doc else { return };
+                let edited = self.terrain.options_ui(
+                    ui,
+                    catalog,
+                    &mut self.thumbs,
+                    open.doc.levels[self.level].terrain.as_ref(),
+                    &open.doc.grid,
+                );
+                if let Some((terrain, label)) = edited {
+                    self.edit(|t| t.set_terrain(terrain, label));
+                }
+            }
         }
         self.lighting_section(ui);
         self.shadow_section(ui);
@@ -656,11 +698,12 @@ impl App {
     /// Takes in the catalogs once the background job has made them.
     fn collect_catalogs(&mut self) {
         if let Some(job) = self.catalog_job.take_if(|j| j.is_finished())
-            && let Ok((objects, doors, lights)) = job.join()
+            && let Ok((objects, doors, lights, terrain)) = job.join()
         {
             self.catalog = Some(objects);
             self.door_catalog = Some(doors);
             self.light_catalog = Some(lights);
+            self.terrain_catalog = Some(terrain);
         }
     }
 
@@ -772,7 +815,7 @@ impl App {
     }
 
     fn set_tool(&mut self, tool: Tool) {
-        if self.select.is_busy() {
+        if self.select.is_busy() || self.terrain.is_busy() {
             return;
         }
         self.room.cancel();
@@ -835,6 +878,7 @@ impl App {
             self.refresh(Changed {
                 geometry: true,
                 lighting: true,
+                ..Changed::default()
             });
         }
     }
@@ -963,6 +1007,7 @@ impl eframe::App for App {
                         self.lights
                             .ui(ui, &response, &view, panning, &mut target, &mut self.thumbs)
                     }
+                    Tool::Terrain => self.terrain.ui(ui, &response, &view, panning, &mut target),
                 }
             })
             .inner;
@@ -1029,8 +1074,8 @@ fn gathering(ui: &mut egui::Ui) {
 /// Shown under Help.
 const CONTROLS: &[(&str, &str)] = &[
     (
-        "V / B / O / D / L",
-        "Select / Room / Object / Door / Light tool",
+        "V / B / O / D / L / T",
+        "Select / Room / Object / Door / Light / Terrain tool",
     ),
     ("Room: drag", "Draw a rectangular room"),
     (
@@ -1059,6 +1104,11 @@ const CONTROLS: &[(&str, &str)] = &[
         "Pick up a light's settings from the map",
     ),
     ("Light: Esc", "Drop the drag, or back to Select"),
+    ("Terrain: drag", "Paint the chosen texture"),
+    ("Terrain: 1-4", "Choose which texture to paint"),
+    ("Terrain: [ / ]", "Smaller / bigger brush"),
+    ("Terrain: Alt+click", "Pick the texture under the cursor"),
+    ("Terrain: Esc", "Take back the stroke, or back to Select"),
     ("Click", "Select"),
     ("Shift+click", "Add to / remove from selection"),
     ("Alt+click", "Select the next thing down"),

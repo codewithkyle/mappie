@@ -6,6 +6,7 @@
 
 use glam::Vec2;
 
+use crate::terrain::TerrainChange;
 use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Tiles, Wall};
 
 /// The element types that can be selected and edited as a unit. Ordered
@@ -330,11 +331,26 @@ pub struct Edit {
     pub label: String,
     pub level: usize,
     changes: Vec<Change>,
+    terrain: Option<TerrainChange>,
 }
 
 impl Edit {
+    /// A step that changed only the terrain, which has already been applied.
+    pub fn terrain(label: impl Into<String>, level: usize, change: TerrainChange) -> Self {
+        Self {
+            label: label.into(),
+            level,
+            changes: Vec::new(),
+            terrain: Some(change),
+        }
+    }
+
+    pub fn changes_terrain(&self) -> bool {
+        self.terrain.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        self.changes.is_empty() && self.terrain.is_none()
     }
 
     fn redo(&self, doc: &mut Document) {
@@ -342,12 +358,18 @@ impl Edit {
         for c in &self.changes {
             Change::apply(level, c.index, &c.before, &c.after);
         }
+        if let Some(t) = &self.terrain {
+            t.apply(level, &doc.grid, false);
+        }
     }
 
     fn undo(&self, doc: &mut Document) {
         let level = &mut doc.levels[self.level];
         for c in self.changes.iter().rev() {
             Change::apply(level, c.index, &c.after, &c.before);
+        }
+        if let Some(t) = &self.terrain {
+            t.apply(level, &doc.grid, true);
         }
     }
 
@@ -379,6 +401,7 @@ impl<'a> EditBuilder<'a> {
                 label: label.into(),
                 level,
                 changes: Vec::new(),
+                terrain: None,
             },
         }
     }

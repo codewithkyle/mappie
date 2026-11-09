@@ -13,6 +13,7 @@ mod import;
 pub mod points;
 pub mod portals;
 pub mod rooms;
+pub mod terrain;
 mod tiles;
 
 use std::path::Path;

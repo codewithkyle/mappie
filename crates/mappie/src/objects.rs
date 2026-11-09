@@ -12,7 +12,7 @@ use mappie_doc::{AssetPath, Level, Object, Transform};
 use crate::browser::{self, CELL, GAP};
 use crate::pick::{self, Filter, Sprites};
 use crate::select::{ACCENT, Changed, Target};
-use crate::thumbs::Thumbnails;
+use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
 /// Where new objects go unless another layer is picked (DD's "User Layer 1").
@@ -127,11 +127,14 @@ pub struct AssetBrowser {
     id: &'static str,
     /// What the catalog holds, for the count.
     noun: &'static str,
+    form: Form,
     query: String,
     tag: Option<usize>,
     /// Search results and what they were for.
     matches: Vec<u32>,
     searched: Option<(String, Option<usize>)>,
+    /// The results just changed, so show them from the top.
+    fresh: bool,
     /// Scroll to the chosen asset next frame.
     reveal: bool,
 }
@@ -141,12 +144,20 @@ impl AssetBrowser {
         Self {
             id,
             noun,
+            form: Form::Thumb,
             query: String::new(),
             tag: None,
             matches: Vec::new(),
             searched: None,
+            fresh: false,
             reveal: false,
         }
+    }
+
+    /// Shows the assets as `form` instead of thumbnails.
+    pub fn showing(mut self, form: Form) -> Self {
+        self.form = form;
+        self
     }
 
     #[cfg(test)]
@@ -165,6 +176,7 @@ impl AssetBrowser {
         if self.searched.as_ref() != Some(&key) {
             self.matches = catalog.search(&self.query, self.tag);
             self.searched = Some(key);
+            self.fresh = true;
         }
         &self.matches
     }
@@ -225,6 +237,7 @@ impl AssetBrowser {
         chosen: &mut Option<AssetPath>,
     ) {
         let matches = std::mem::take(&mut self.matches);
+        let fresh = std::mem::take(&mut self.fresh);
         let columns = browser::columns(ui);
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(self.id)
@@ -238,12 +251,15 @@ impl AssetBrowser {
             })
         {
             scroll = scroll.vertical_scroll_offset((at / columns) as f32 * (CELL + GAP));
+        } else if fresh {
+            scroll = scroll.vertical_scroll_offset(0.0);
         }
         let mut clicked = None;
+        let form = self.form;
         browser::grid(ui, scroll, &matches, columns, |ui, &i| {
             let asset = &catalog.assets[i as usize];
             let on = chosen.as_ref() == Some(&asset.path);
-            let response = browser::cell(ui, &asset.path, &asset.name, thumbs, on);
+            let response = browser::cell(ui, &asset.path, &asset.name, form, thumbs, on);
             if response
                 .on_hover_ui(|ui| {
                     ui.strong(&asset.name);

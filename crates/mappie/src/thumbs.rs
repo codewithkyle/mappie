@@ -24,6 +24,8 @@ pub enum Form {
     Preview,
     /// The start of a long texture, such as a wall, at a readable height.
     Strip,
+    /// A terrain texture, without the height map it keeps in alpha.
+    Swatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -255,6 +257,11 @@ fn work(shared: &Shared, assets: &AssetLibrary, send: &mpsc::Sender<Loaded>, ctx
 
 fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
     let full = || assets.load_image(&key.path).map_err(|e| e.to_string());
+    let thumbnail = || {
+        assets
+            .thumbnail(&key.path, THUMB)
+            .map_err(|e| e.to_string())
+    };
     let (image, size) = match key.form {
         Form::Preview => {
             let full = full()?;
@@ -263,12 +270,14 @@ fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
         }
         // Packs' own thumbnails of long textures are too thin to see.
         Form::Strip => (mappie_assets::strip(full()?, STRIP_ASPECT, THUMB), None),
-        Form::Thumb => {
-            let thumb = assets
-                .thumbnail(&key.path, THUMB)
-                .map_err(|e| e.to_string())?;
-            (thumb, None)
+        Form::Swatch => {
+            let mut swatch = thumbnail()?;
+            for px in swatch.pixels_mut() {
+                px[3] = 255;
+            }
+            (swatch, None)
         }
+        Form::Thumb => (thumbnail()?, None),
     };
     let image = ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],

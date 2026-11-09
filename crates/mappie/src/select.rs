@@ -18,7 +18,8 @@ use glam::Vec2;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
 use mappie_doc::points::{self, Vertex};
 use mappie_doc::portals::{self, Search};
-use mappie_doc::{Document, ElementId, Level, Light};
+use mappie_doc::terrain::{Region, TerrainChange};
+use mappie_doc::{Document, ElementId, Level, Light, Terrain};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
 use crate::viewport::View;
@@ -42,17 +43,28 @@ pub struct Changed {
     pub geometry: bool,
     /// Lighting should be recomputed.
     pub lighting: bool,
+    /// The terrain's settings or textures changed: rebuild it.
+    pub terrain: bool,
+    /// These terrain samples were painted.
+    pub painted: Option<Region>,
 }
 
 impl Changed {
     const EDIT: Changed = Changed {
         geometry: true,
         lighting: true,
+        terrain: false,
+        painted: None,
     };
 
     pub fn merge(&mut self, other: Changed) {
         self.geometry |= other.geometry;
         self.lighting |= other.lighting;
+        self.terrain |= other.terrain;
+        self.painted = match (self.painted, other.painted) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        };
     }
 }
 
@@ -167,6 +179,30 @@ impl Target<'_> {
         }
         self.history.push(edit);
         Changed::EDIT
+    }
+
+    /// Records a brush stroke that has already been applied.
+    pub(crate) fn commit_terrain(&mut self, label: &str, change: TerrainChange) -> Changed {
+        self.history.push(Edit::terrain(label, self.level, change));
+        Changed {
+            lighting: true,
+            ..Changed::default()
+        }
+    }
+
+    /// Replaces the level's terrain as one undo step.
+    pub fn set_terrain(&mut self, terrain: Terrain, label: &str) -> Changed {
+        let before = self.doc.levels[self.level].terrain.replace(terrain.clone());
+        let change = TerrainChange::Replaced {
+            before,
+            after: Some(terrain),
+        };
+        self.commit_terrain(label, change);
+        Changed {
+            lighting: true,
+            terrain: true,
+            ..Changed::default()
+        }
     }
 
     pub fn delete(&mut self) -> Changed {
@@ -751,7 +787,7 @@ impl SelectTool {
                 }
                 return Changed {
                     geometry: true,
-                    lighting: false,
+                    ..Changed::default()
                 };
             }
             GestureKind::Point { vertex, from } => {
@@ -771,7 +807,7 @@ impl SelectTool {
                 }
                 return Changed {
                     geometry: true,
-                    lighting: false,
+                    ..Changed::default()
                 };
             }
             GestureKind::Move { anchor, step } => {
@@ -816,6 +852,7 @@ impl SelectTool {
             geometry: true,
             // Moving lights is worth relighting live; everything else waits for release.
             lighting: g.start.iter().any(|(_, e)| e.kind() == Kind::Light),
+            ..Changed::default()
         }
     }
 

@@ -358,7 +358,7 @@ fn picker(
         let on = a.path == *selected;
         let response = match form {
             Form::Strip => browser::row(ui, &a.path, &a.name, form, thumbs, on, Sense::click()),
-            _ => browser::cell(ui, &a.path, &a.name, thumbs, on),
+            _ => browser::cell(ui, &a.path, &a.name, form, thumbs, on),
         };
         if response
             .on_hover_ui(|ui| {

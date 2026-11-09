@@ -953,3 +953,159 @@ fn object_tool_finds_places_and_picks_up() {
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(objects(&h), start);
 }
+
+#[test]
+fn terrain_tool_paints_and_undoes() {
+    let Some(mut h) = harness() else {
+        return;
+    };
+    let weights = |h: &Harness<App>| {
+        let app = h.state();
+        let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+        level.terrain.as_ref().unwrap().weights.clone()
+    };
+    let slots = |h: &Harness<App>| {
+        let app = h.state();
+        let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+        level.terrain.as_ref().unwrap().slots.clone()
+    };
+    let start = weights(&h);
+    let start_slots = slots(&h);
+    key(&mut h, Modifiers::NONE, Key::T);
+    assert_eq!(h.state().tool, crate::app::Tool::Terrain);
+    for _ in 0..500 {
+        h.step();
+        if h.state().terrain_catalog.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let catalog = h.state().terrain_catalog.as_ref().unwrap();
+    assert!(catalog.assets.len() > 13, "{}", catalog.assets.len());
+
+    // The swatches load in the background.
+    let wanted = start_slots[0].clone().unwrap();
+    for _ in 0..300 {
+        h.step();
+        if h.state_mut()
+            .thumbs
+            .picture(&wanted, Form::Swatch)
+            .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(3);
+    shot(&mut h, "21-terrain-panel");
+
+    // Key 4 chooses the snow, which shows up well on this desert map.
+    key(&mut h, Modifiers::NONE, Key::Num4);
+    assert_eq!(h.state().terrain.slot, 3);
+    let (from, to) = (Pos2::new(650.0, 300.0), Pos2::new(1000.0, 500.0));
+    let view = h.state().viewport.last_view.unwrap();
+    drag(&mut h, from, to);
+    let painted = weights(&h);
+    assert_ne!(painted, start);
+    let app = h.state();
+    let doc = &app.doc.as_ref().unwrap().doc;
+    let terrain = doc.levels[app.level].terrain.as_ref().unwrap();
+    let mid = view.to_world(from + (to - from) * 0.5);
+    assert_eq!(terrain.strongest_slot(&doc.grid, mid, 4), Some(3));
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "22-terrain-painted");
+
+    // One stroke, one undo; the picture goes back too.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(weights(&h), start);
+    h.run_steps(3);
+    shot(&mut h, "23-terrain-undone");
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(weights(&h), painted);
+
+    // Esc in the middle of a stroke takes it back and stays in the tool.
+    h.hover_at(from);
+    h.step();
+    press(&h, from, true, Modifiers::NONE);
+    h.step();
+    h.hover_at(Pos2::new(700.0, 600.0));
+    h.step();
+    assert_ne!(weights(&h), painted);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(weights(&h), painted);
+    assert_eq!(h.state().tool, crate::app::Tool::Terrain);
+    press(&h, Pos2::new(700.0, 600.0), false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(weights(&h), painted);
+
+    // Alt+click picks up what's on the map.
+    click(&mut h, from + (to - from) * 0.5, Modifiers::ALT);
+    assert_eq!(h.state().terrain.slot, 3);
+    assert_eq!(weights(&h), painted);
+
+    // Clicking a texture in the browser swaps the chosen slot's, as one undo.
+    h.state_mut().terrain.browser.set_query("grass terrain");
+    h.run_steps(3);
+    let app = h.state_mut();
+    let catalog = app.terrain_catalog.as_ref().unwrap();
+    let first = app.terrain.browser.matches(catalog)[0] as usize;
+    let grass = (
+        catalog.assets[first].path.clone(),
+        catalog.assets[first].name.clone(),
+    );
+    // Swatches come from the packs' own small thumbnails, so they're quick.
+    let started = std::time::Instant::now();
+    while h
+        .state_mut()
+        .thumbs
+        .picture(&grass.0, Form::Swatch)
+        .is_none()
+    {
+        assert!(started.elapsed().as_secs() < 3, "swatch too slow");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.get_by_label(&grass.1).click();
+    h.run_steps(3);
+    assert_eq!(slots(&h)[3].as_deref(), Some(grass.0.as_str()));
+    assert_eq!(weights(&h), painted);
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "24-terrain-swapped");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(slots(&h), start_slots);
+
+    // Terrain can be switched off, and painting then does nothing.
+    h.get_by_label("Terrain on").click();
+    h.run_steps(3);
+    let enabled = |h: &Harness<App>| {
+        let app = h.state();
+        let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+        level.terrain.as_ref().map(|t| t.enabled)
+    };
+    assert_eq!(enabled(&h), Some(false));
+    drag(&mut h, from, to);
+    assert_eq!(weights(&h), painted);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(enabled(&h), Some(true));
+
+    // A level with no terrain gets the built-in textures when it's turned on.
+    let app = h.state_mut();
+    let level = app.level;
+    app.doc.as_mut().unwrap().doc.levels[level].terrain = None;
+    h.run_steps(2);
+    h.get_by_label("Terrain on").click();
+    h.run_steps(3);
+    assert_eq!(enabled(&h), Some(true));
+    assert_eq!(
+        slots(&h)[0].as_deref(),
+        Some("res://textures/terrain/terrain_grass.png")
+    );
+    let blank = weights(&h);
+    drag(&mut h, from, to);
+    assert_ne!(weights(&h), blank);
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "25-terrain-new");
+}

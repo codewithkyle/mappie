@@ -7,6 +7,7 @@ mod objects;
 mod pick;
 mod room;
 mod select;
+mod terrain;
 mod thumbs;
 #[cfg(test)]
 mod ui_tests;

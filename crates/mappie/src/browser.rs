@@ -59,12 +59,19 @@ fn nothing_matches<T>(ui: &mut Ui, items: &[T]) {
 }
 
 /// One thumbnail in a grid.
-pub fn cell(ui: &mut Ui, path: &str, name: &str, thumbs: &mut Thumbnails, on: bool) -> Response {
+pub fn cell(
+    ui: &mut Ui,
+    path: &str,
+    name: &str,
+    form: Form,
+    thumbs: &mut Thumbnails,
+    on: bool,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), Sense::click());
     describe(&response, name, on);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, fill(ui, &response, on));
-    picture(ui, rect.shrink(4.0), path, Form::Thumb, thumbs);
+    picture(ui, rect.shrink(4.0), path, form, thumbs);
     response
 }
 
