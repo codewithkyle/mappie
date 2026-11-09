@@ -13,7 +13,7 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Everywhere",
             &[
-                ("V B O D L T", "Switch tools"),
+                ("V B W D P O L T", "Switch tools"),
                 ("Ctrl+N", "New map"),
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
@@ -57,7 +57,7 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Round handle", "Rotate (Shift: 15° steps)"),
                 ("Arrows", "Nudge ⅛ cell (Shift: 1 cell)"),
                 ("R / Shift+R", "Rotate 90° / −90°"),
-                ("F", "Flip objects, turn doors around"),
+                ("F", "Flip objects and paths, turn portals around"),
                 ("Ctrl+D", "Duplicate"),
                 ("Del", "Delete"),
                 ("Ctrl+A", "Select all"),
@@ -75,6 +75,18 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Esc", "Drop the shape"),
             ],
         ),
+        (
+            "Wall and Path",
+            &[
+                ("Drag", "Draw a straight run"),
+                ("Click points", "Draw any shape"),
+                ("Enter, double-click", "Finish the line"),
+                ("Click the first point", "Close it into a loop"),
+                ("F", "Swap a path's sides"),
+                ("Backspace", "Remove the last point"),
+                ("Esc", "Drop the line"),
+            ],
+        ),
     ],
     &[
         (
@@ -89,11 +101,11 @@ const COLUMNS: [&[Group]; 3] = [
             ],
         ),
         (
-            "Door",
+            "Portal",
             &[
                 ("Click a wall", "Set the chosen door or window there"),
                 ("F", "Face it the other way"),
-                ("Alt+click", "Pick up a door from the map"),
+                ("Alt+click", "Pick up a portal from the map"),
             ],
         ),
         (

@@ -5,10 +5,12 @@ mod export;
 mod help;
 mod inspector;
 mod lights;
+mod line;
 mod new_map;
 mod objects;
 mod packs;
 mod panels;
+mod paths;
 mod pick;
 mod resize;
 mod room;
@@ -21,6 +23,7 @@ mod thumbs;
 #[cfg(test)]
 mod ui_tests;
 mod viewport;
+mod walls;
 
 use std::path::PathBuf;
 

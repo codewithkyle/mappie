@@ -19,7 +19,7 @@ use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
 /// Where new objects go unless another layer is picked (DD's "User Layer 1").
-const DEFAULT_LAYER: i32 = 100;
+pub const DEFAULT_LAYER: i32 = 100;
 /// Scattered objects stay this many spacings apart, at least.
 const MIN_GAP: f32 = 0.7;
 

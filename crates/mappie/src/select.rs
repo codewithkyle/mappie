@@ -285,8 +285,8 @@ impl Target<'_> {
         self.commit(edit)
     }
 
-    /// Mirrors selected objects left to right and turns selected doors to
-    /// face the other way.
+    /// Mirrors selected objects left to right, swaps the sides of selected
+    /// paths and turns selected doors to face the other way.
     pub fn flip(&mut self) -> Changed {
         let selected = self.selected();
         let mut b = EditBuilder::new(self.doc, self.level, "Flip");
@@ -294,6 +294,7 @@ impl Target<'_> {
             let picked = self.selection.contains(&e.reference());
             match &mut e {
                 Element::Object(o) => o.mirror = !o.mirror,
+                Element::Path(p) => p.points.reverse(),
                 Element::Portal(p) if picked => p.turn_around(),
                 _ => continue,
             }
@@ -464,7 +465,7 @@ impl SelectTool {
                     Kind::Path => "Paths",
                     Kind::Object => "Objects",
                     Kind::Wall => "Walls",
-                    Kind::Portal => "Doors",
+                    Kind::Portal => "Portals",
                     Kind::Light => "Lights",
                 };
                 let r = ui.toggle_value(&mut on, label);

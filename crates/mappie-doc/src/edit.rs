@@ -41,7 +41,7 @@ impl Kind {
             Kind::Path => "path",
             Kind::Object => "object",
             Kind::Wall => "wall",
-            Kind::Portal => "door",
+            Kind::Portal => "portal",
             Kind::Light => "light",
         }
     }

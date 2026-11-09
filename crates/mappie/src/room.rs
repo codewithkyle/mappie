@@ -28,9 +28,10 @@ pub struct Asset {
     pub pack: String,
 }
 
-/// The floor tilesets and wall textures the loaded packs provide, by name.
-pub fn room_assets(lib: &AssetLibrary) -> (Vec<Asset>, Vec<Asset>) {
-    let (mut tilesets, mut walls) = (Vec::new(), Vec::new());
+/// The floor tilesets, wall textures and path textures the loaded packs
+/// provide, by name.
+pub fn line_assets(lib: &AssetLibrary) -> (Vec<Asset>, Vec<Asset>, Vec<Asset>) {
+    let (mut tilesets, mut walls, mut paths) = (Vec::new(), Vec::new(), Vec::new());
     for (path, pack) in lib.textures() {
         let pack = &lib.packs()[pack];
         let file = path.rsplit('/').next().unwrap_or(path);
@@ -45,12 +46,14 @@ pub fn room_assets(lib: &AssetLibrary) -> (Vec<Asset>, Vec<Asset>) {
             tilesets.push(asset());
         } else if path.contains("/textures/walls/") && !stem.to_lowercase().ends_with("_end") {
             walls.push(asset());
+        } else if path.contains("/textures/paths/") {
+            paths.push(asset());
         }
     }
-    for list in [&mut tilesets, &mut walls] {
+    for list in [&mut tilesets, &mut walls, &mut paths] {
         list.sort_by(|a, b| (&a.name, &a.pack).cmp(&(&b.name, &b.pack)));
     }
-    (tilesets, walls)
+    (tilesets, walls, paths)
 }
 
 pub struct RoomTool {
@@ -338,7 +341,7 @@ impl RoomTool {
 /// A searchable browser of `assets` shown as `form`, choosing `selected`:
 /// a grid of thumbnails, or a list of strips for textures too long for one.
 #[allow(clippy::too_many_arguments)]
-fn picker(
+pub fn picker(
     ui: &mut egui::Ui,
     id: &str,
     query: &mut String,

@@ -194,7 +194,7 @@ impl DoorTool {
             wall: None,
         };
         spot.seat(&mut door, self.flipped);
-        let mut b = EditBuilder::new(t.doc, t.level, "Place door");
+        let mut b = EditBuilder::new(t.doc, t.level, "Place portal");
         let placed = b.add(Element::Portal(door));
         let edit = b.finish();
         *t.selection = [placed].into_iter().collect();

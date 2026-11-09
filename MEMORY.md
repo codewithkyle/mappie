@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: Windows build workflow.
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: wall and path tools (item 24).
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 169 tests; includes naga validation of every WGSL shader
+cargo test                       # 175 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -208,6 +208,10 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **New terrain** is all the one texture most of the old edge was, so a repainted or imported base carries on. Painted ground running off the old edge meets it with a hard line.
    - **Undo:** `Edit.resize` keeps every level whole (a resize touches everything) and redo recomputes it. `App::undo` does a full `load_level` and re-fits the view.
    - Not moved: cave bitmaps and `unmodeled` DD data (roofs, water, text), which aren't drawn yet. When those get implemented, resized maps will need handling.
+24. **Wall and path tools; "Doors" became "Portals" in the UI** (doors and windows; the code still says `Tool::Door`/`DoorTool`). `mappie/src/line.rs` is the point-by-point drawing they share (drag = a finished straight run, clicks = any shape, Enter or double-click on the last point finishes, click the first point closes; a sloppy drag mid-line counts as a click). `walls.rs` (W, snaps to half cells, walls not owned by a room) and `paths.rs` (P, no snapping by default).
+   - **Path defaults:** width is the art's own height until changed (matches the sample maps: 256 and 1024 wide on art that tall), smoothness 1.0 as DD's paths have, layer 100 like objects. Choosing another texture resets the width.
+   - **Sides matter** (a cliff has a top and a bottom): the v = 0 edge is on the left of the drawing direction, so left to right puts the art's top up. F flips while drawing, and F in Select swaps a finished path's sides, both by reversing the points. The preview is a see-through ribbon of the real art, cut at each repeat because egui previews clamp.
+   - A path's `transform.position` is its first point, with the points relative to it, so the inspector shows something sensible.
 
 ## Format knowledge (learned the hard way)
 
@@ -326,7 +330,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
 - **Terrain limits:** only the first 4 slots of an 8-slot map can be seen or chosen. The brush is limited by the 4-samples-per-cell weights, as in DD.
-- **Editing limits:** no tool yet for freestanding walls or for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). Object scatter uses one asset at a time. Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
+- **Editing limits:** no tool yet for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). Object scatter uses one asset at a time. Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
 
 ## Next up
 

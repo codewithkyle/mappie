@@ -22,6 +22,7 @@ use crate::new_map::NewMap;
 use crate::objects::{Catalog, ObjectTool};
 use crate::packs::{self, Available, Catalogs, Library, Wanted};
 use crate::panels::{self, SideTab};
+use crate::paths::PathTool;
 use crate::pick::Sprite;
 use crate::room::{Asset, RoomTool};
 use crate::select::{Changed, SelectTool, Selection, Target};
@@ -30,6 +31,7 @@ use crate::terrain::TerrainTool;
 use crate::theme::{self, icon};
 use crate::thumbs::Thumbnails;
 use crate::viewport::Viewport;
+use crate::walls::WallTool;
 
 pub struct App {
     pub(crate) render_state: RenderState,
@@ -64,13 +66,16 @@ pub struct App {
     pub(crate) tool: Tool,
     pub(crate) select: SelectTool,
     pub(crate) room: RoomTool,
+    pub(crate) walls: WallTool,
+    pub(crate) paths: PathTool,
     pub(crate) objects: ObjectTool,
     pub(crate) doors: DoorTool,
     pub(crate) lights: LightTool,
     pub(crate) terrain: TerrainTool,
-    /// Floor tilesets and wall textures the room tool offers.
+    /// Floor tilesets, wall textures and path textures the tools offer.
     pub(crate) tilesets: Vec<Asset>,
     pub(crate) wall_textures: Vec<Asset>,
+    pub(crate) path_textures: Vec<Asset>,
     /// Object, door, light and terrain assets, gathered in the background at startup.
     pub(crate) catalog: Option<Catalog>,
     pub(crate) door_catalog: Option<Catalog>,
@@ -141,8 +146,10 @@ impl OpenDoc {
 pub(crate) enum Tool {
     Select,
     Room,
-    Object,
+    Wall,
     Door,
+    Path,
+    Object,
     Light,
     Terrain,
 }
@@ -172,7 +179,7 @@ const fn info(
     }
 }
 
-pub(crate) const TOOLS: [ToolInfo; 6] = [
+pub(crate) const TOOLS: [ToolInfo; 8] = [
     info(
         Tool::Select,
         "Select",
@@ -188,18 +195,32 @@ pub(crate) const TOOLS: [ToolInfo; 6] = [
         "Draw rooms with floors and walls",
     ),
     info(
+        Tool::Wall,
+        "Wall",
+        "W",
+        icon::WALL,
+        "Draw walls that aren't part of a room",
+    ),
+    info(
+        Tool::Door,
+        "Portal",
+        "D",
+        icon::DOOR,
+        "Set doors and windows into walls",
+    ),
+    info(
+        Tool::Path,
+        "Path",
+        "P",
+        icon::PATH,
+        "Draw cliffs, fences, roads and more along a line",
+    ),
+    info(
         Tool::Object,
         "Object",
         "O",
         icon::ARMCHAIR,
         "Place and scatter objects",
-    ),
-    info(
-        Tool::Door,
-        "Door",
-        "D",
-        icon::DOOR,
-        "Set doors and windows into walls",
     ),
     info(Tool::Light, "Light", "L", icon::LIGHTBULB, "Place lights"),
     info(
@@ -285,6 +306,7 @@ impl App {
             available: packs_available,
             tilesets,
             walls: wall_textures,
+            paths: path_textures,
         } = packs::load(&wanted);
         let thumbs = Thumbnails::new(assets.clone(), cc.egui_ctx.clone());
         let catalog_job = {
@@ -313,12 +335,15 @@ impl App {
             tool: Tool::Select,
             select: SelectTool::default(),
             room: RoomTool::default(),
+            walls: WallTool::default(),
+            paths: PathTool::default(),
             objects: ObjectTool::default(),
             doors: DoorTool::default(),
             lights: LightTool::default(),
             terrain: TerrainTool::default(),
             tilesets,
             wall_textures,
+            path_textures,
             catalog: None,
             door_catalog: None,
             light_catalog: None,
@@ -400,6 +425,8 @@ impl App {
 
     pub(crate) fn load_level(&mut self, index: usize) {
         self.room.cancel();
+        self.walls.cancel();
+        self.paths.cancel();
         self.lights.cancel();
         self.terrain.forget();
         self.objects.forget();
@@ -815,11 +842,14 @@ impl App {
         self.packs_available = library.available;
         self.tilesets = library.tilesets;
         self.wall_textures = library.walls;
+        self.path_textures = library.paths;
         self.thumbs = Thumbnails::new(self.assets.clone(), ctx.clone());
         // Still working from the old packs, if it's not done.
         self.catalog_job = None;
         self.set_catalogs(catalogs);
         self.room.assets_changed(&self.assets);
+        self.walls.assets_changed(&self.assets);
+        self.paths.assets_changed(&self.assets);
         self.objects.assets_changed(&self.assets);
         self.doors.assets_changed(&self.assets);
         self.lights.assets_changed(&self.assets);
@@ -910,6 +940,10 @@ impl eframe::App for App {
                     self.room
                         .choose_defaults(level, &self.tilesets, &self.wall_textures);
                 }
+                if self.tool == Tool::Wall {
+                    let level = &open.doc.levels[self.level];
+                    self.walls.choose_defaults(level, &self.wall_textures);
+                }
                 let guard = self.render_state.renderer.read();
                 let r = guard.callback_resources.get::<Renderer>().unwrap();
                 let sprites = |p: &str| {
@@ -931,6 +965,11 @@ impl eframe::App for App {
                             .ui(ui, &response, &view, panning, &mut target, &sprites)
                     }
                     Tool::Room => self.room.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Wall => self.walls.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Path => {
+                        self.paths
+                            .ui(ui, &response, &view, panning, &mut target, &mut self.thumbs)
+                    }
                     Tool::Object => self.objects.ui(
                         ui,
                         &response,

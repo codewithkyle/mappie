@@ -289,6 +289,14 @@ impl App {
                 self.room
                     .assets_ui(ui, &self.tilesets, &self.wall_textures, &mut self.thumbs);
             }
+            Tool::Wall => {
+                self.walls
+                    .assets_ui(ui, &self.wall_textures, &mut self.thumbs);
+            }
+            Tool::Path => {
+                self.paths
+                    .assets_ui(ui, &self.path_textures, &mut self.thumbs);
+            }
             Tool::Object => match &self.catalog {
                 Some(catalog) => self.objects.assets_ui(ui, catalog, &mut self.thumbs),
                 None => gathering(ui),
@@ -337,6 +345,13 @@ impl App {
         match self.tool {
             Tool::Select => self.select.options_ui(ui),
             Tool::Room => self.room.options_ui(ui),
+            Tool::Wall => self.walls.options_ui(ui),
+            Tool::Path => {
+                let Some(open) = &self.doc else { return };
+                let level = &open.doc.levels[self.level];
+                self.paths
+                    .options_ui(ui, level, open.doc.grid.cell_size, &mut self.thumbs);
+            }
             Tool::Object => match (&self.catalog, &self.doc) {
                 (Some(catalog), Some(open)) => {
                     let level = &open.doc.levels[self.level];
@@ -483,7 +498,7 @@ impl App {
                     for (name, n) in [
                         ("Objects", level.objects.len()),
                         ("Walls", level.walls.len()),
-                        ("Doors", level.portals.len()),
+                        ("Portals", level.portals.len()),
                         ("Paths", level.paths.len()),
                         ("Patterns", level.patterns.len()),
                         ("Floors", level.tiles.len()),
@@ -831,6 +846,17 @@ impl App {
                 "Drag for a rectangle  ·  Click corners for any shape  ·  Draw over a room to \
                  join it"
             }
+            Tool::Wall if self.walls.is_drawing() => {
+                "Click the next point  ·  Enter or double-click finishes  ·  Click the first \
+                 point to close it  ·  Backspace undoes a point"
+            }
+            Tool::Wall => "Drag for a straight wall  ·  Click points for any shape",
+            Tool::Path if self.paths.texture.is_empty() => "Choose a path from the list",
+            Tool::Path if self.paths.is_drawing() => {
+                "Click the next point  ·  Enter or double-click finishes  ·  Click the first \
+                 point to close it  ·  F swap sides  ·  Backspace undoes a point"
+            }
+            Tool::Path => "Drag for a straight path  ·  Click points for a curve  ·  F swap sides",
             Tool::Object if self.objects.chosen.is_none() => "Choose an object from the list",
             Tool::Object => {
                 "Click to place  ·  Drag to scatter  ·  R turn  ·  F flip  ·  Alt+click to pick \

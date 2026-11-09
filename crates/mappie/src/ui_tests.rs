@@ -1913,3 +1913,198 @@ fn without_dungeondraft_a_map_can_still_be_started() {
     assert!(open.doc.levels[0].terrain.is_none());
     h.run_steps(2);
 }
+
+/// Whole cells around the middle of the map, on screen. `cells` count from
+/// a spot near its center.
+fn around_middle(h: &Harness<App>, cells: Vec2) -> (Vec2, Pos2) {
+    let app = h.state();
+    let grid = &app.doc.as_ref().unwrap().doc.grid;
+    let middle = (grid.world_size() / grid.cell_size * 0.5).floor();
+    let world = (middle + cells) * grid.cell_size;
+    (world, app.viewport.last_view.unwrap().to_screen(world))
+}
+
+fn current_level(h: &Harness<App>) -> mappie_doc::Level {
+    let app = h.state();
+    app.doc.as_ref().unwrap().doc.levels[app.level].clone()
+}
+
+#[test]
+fn the_portals_are_called_portals() {
+    let Some(mut h) = harness() else { return };
+    h.run_steps(2);
+    assert!(h.query_by_label("Portal").is_some(), "the tool");
+    assert!(h.query_by_label("Portals").is_some(), "the select filter");
+    assert!(h.query_by_label("Doors").is_none());
+    assert!(h.query_by_label("Door").is_none());
+}
+
+#[test]
+fn the_wall_tool_draws_walls_that_portals_go_in() {
+    let Some(mut h) = harness() else { return };
+    let start = current_level(&h);
+    key(&mut h, Modifiers::NONE, Key::W);
+    assert_eq!(h.state().tool, crate::app::Tool::Wall);
+    h.run_steps(2);
+    assert!(!h.state().walls.texture.is_empty(), "something's chosen");
+
+    // Click by click, finishing with Enter.
+    let (a, at_a) = around_middle(&h, Vec2::new(0.0, 0.0));
+    let (b, at_b) = around_middle(&h, Vec2::new(4.0, 0.0));
+    let (c, at_c) = around_middle(&h, Vec2::new(4.0, 3.0));
+    click(&mut h, at_a, Modifiers::NONE);
+    click(&mut h, at_b, Modifiers::NONE);
+    h.hover_at(at_c);
+    h.run_steps(2);
+    shot(&mut h, "wall-drawing");
+    click(&mut h, at_c, Modifiers::NONE);
+    assert!(h.state().walls.is_drawing());
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(!h.state().walls.is_drawing());
+    let level = current_level(&h);
+    assert_eq!(level.walls.len(), start.walls.len() + 1);
+    let wall = level.walls.last().unwrap().clone();
+    assert_eq!(wall.points, [a, b, c]);
+    assert!(!wall.closed);
+    assert_eq!(wall.texture, h.state().walls.texture);
+    assert_eq!(selection(&h).len(), 1, "the new wall is selected");
+
+    // A door goes in it like any other wall.
+    let spot = mappie_doc::portals::find_spot(
+        &level,
+        a.lerp(b, 0.5),
+        mappie_doc::portals::Search {
+            reach: 256.0,
+            radius: 128.0,
+            snap: None,
+            ignore: None,
+        },
+    );
+    assert!(spot.is_some_and(|s| s.fits));
+
+    // Clicking the first point closes it.
+    let (d, at_d) = around_middle(&h, Vec2::new(0.0, 3.0));
+    click(&mut h, at_a, Modifiers::NONE);
+    click(&mut h, at_b, Modifiers::NONE);
+    click(&mut h, at_d, Modifiers::NONE);
+    click(&mut h, at_a, Modifiers::NONE);
+    let closed = current_level(&h).walls.last().unwrap().clone();
+    assert_eq!(closed.points, [a, b, d]);
+    assert!(closed.closed);
+
+    // A drag is one straight run.
+    drag(&mut h, at_b, at_c);
+    let straight = current_level(&h).walls.last().unwrap().clone();
+    assert_eq!(straight.points, [b, c]);
+    assert!(!straight.closed);
+
+    // So is a double-click on the last point, leaving it open.
+    click(&mut h, at_a, Modifiers::NONE);
+    click(&mut h, at_b, Modifiers::NONE);
+    click(&mut h, at_c, Modifiers::NONE);
+    click(&mut h, at_c, Modifiers::NONE);
+    assert!(!h.state().walls.is_drawing());
+    let finished = current_level(&h).walls.last().unwrap().clone();
+    assert_eq!(finished.points, [a, b, c]);
+    assert!(!finished.closed);
+
+    // Backspace takes a point back; Esc drops the rest, then leaves the tool.
+    click(&mut h, at_a, Modifiers::NONE);
+    click(&mut h, at_b, Modifiers::NONE);
+    key(&mut h, Modifiers::NONE, Key::Backspace);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(h.state().walls.is_drawing(), "one point isn't a wall");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().walls.is_drawing());
+    assert_eq!(h.state().tool, crate::app::Tool::Wall);
+    assert_eq!(current_level(&h).walls.len(), start.walls.len() + 4);
+
+    for _ in 0..4 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    assert_eq!(current_level(&h).walls, start.walls);
+}
+
+#[test]
+fn the_path_tool_draws_a_cliff_edge() {
+    let Some(mut h) = harness() else { return };
+    let start = current_level(&h);
+    key(&mut h, Modifiers::NONE, Key::P);
+    assert_eq!(h.state().tool, crate::app::Tool::Path);
+    h.run_steps(2);
+    let (a, at_a) = around_middle(&h, Vec2::new(-3.0, 0.0));
+    let (b, at_b) = around_middle(&h, Vec2::new(0.0, -1.0));
+    let (c, at_c) = around_middle(&h, Vec2::new(3.0, 0.0));
+
+    // Nothing happens until a path is chosen.
+    click(&mut h, at_a, Modifiers::NONE);
+    assert!(!h.state().paths.is_drawing());
+
+    const NAME: &str = "Desert Cliff Stone Volcanic Path B 15x2";
+    h.state_mut().paths.set_query(NAME);
+    h.run_steps(2);
+    let cliff = h
+        .state()
+        .path_textures
+        .iter()
+        .find(|a| a.name == NAME)
+        .unwrap()
+        .path
+        .clone();
+    h.get_by_label(NAME).click();
+    h.run_steps(2);
+    assert_eq!(h.state().paths.texture, cliff);
+    wait_until(&mut h, |app| app.thumbs.preview(&cliff).is_some());
+    h.state_mut().paths.set_query("");
+
+    click(&mut h, at_a, Modifiers::NONE);
+    click(&mut h, at_b, Modifiers::NONE);
+    h.hover_at(at_c);
+    h.run_steps(3);
+    shot(&mut h, "path-preview");
+    key(&mut h, Modifiers::NONE, Key::F);
+    h.hover_at(at_c);
+    h.run_steps(3);
+    shot(&mut h, "path-preview-flipped");
+    key(&mut h, Modifiers::NONE, Key::F);
+    click(&mut h, at_c, Modifiers::NONE);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+
+    let level = current_level(&h);
+    assert_eq!(level.paths.len(), start.paths.len() + 1);
+    let path = level.paths.last().unwrap().clone();
+    let world = |p: &mappie_doc::PathElement| -> Vec<Vec2> {
+        p.points.iter().map(|&v| p.transform.position + v).collect()
+    };
+    // Paths don't snap unless asked to, so these are only as exact as a click.
+    let same = |got: Vec<Vec2>, want: [Vec2; 3]| {
+        assert!(
+            got.iter().zip(want).all(|(g, w)| g.abs_diff_eq(w, 0.01)),
+            "{got:?} {want:?}"
+        );
+    };
+    same(world(&path), [a, b, c]);
+    assert_eq!(path.width, 512.0, "the art's own height");
+    assert_eq!(path.smoothness, 1.0);
+    assert_eq!(path.texture, cliff);
+    assert_eq!(
+        selection(&h),
+        [ElementRef {
+            kind: Kind::Path,
+            id: path.id
+        }]
+    );
+    h.run_steps(3);
+    shot(&mut h, "path-drawn");
+
+    // F in the select tool swaps the finished path's sides.
+    key(&mut h, Modifiers::NONE, Key::V);
+    key(&mut h, Modifiers::NONE, Key::F);
+    let flipped = current_level(&h).paths.last().unwrap().clone();
+    same(world(&flipped), [c, b, a]);
+    shot(&mut h, "path-flipped");
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).paths, start.paths);
+}

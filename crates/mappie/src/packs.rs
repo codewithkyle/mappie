@@ -9,7 +9,7 @@ use mappie_assets::AssetLibrary;
 
 use crate::app::App;
 use crate::objects::Catalog;
-use crate::room::{Asset, room_assets};
+use crate::room::{Asset, line_assets};
 use crate::settings;
 use crate::theme::{self, icon};
 
@@ -80,6 +80,7 @@ pub struct Library {
     pub available: Vec<Available>,
     pub tilesets: Vec<Asset>,
     pub walls: Vec<Asset>,
+    pub paths: Vec<Asset>,
 }
 
 /// Looks through every folder for packs, then reads Dungeondraft's own assets
@@ -138,7 +139,7 @@ pub fn load(wanted: &Wanted) -> Library {
             errors.push(format!("{}: {e}", pack.path.display()));
         }
     }
-    let (tilesets, walls) = room_assets(&lib);
+    let (tilesets, walls, paths) = line_assets(&lib);
     Library {
         assets: Arc::new(lib),
         errors,
@@ -146,6 +147,7 @@ pub fn load(wanted: &Wanted) -> Library {
         available,
         tilesets,
         walls,
+        paths,
     }
 }
 
