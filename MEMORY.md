@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: New Map, recent maps and adding packs (item 22).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: opt-in asset packs and a simpler New Map (item 22).
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 153 tests; includes naga validation of every WGSL shader
+cargo test                       # 156 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -189,10 +189,11 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - `browser::grid` must set its spacing *before* `show_rows`, which works out the visible rows from it; otherwise jumping to an asset far down a long list misses.
 
 22. **New Map, recent maps, adding packs in the app.**
-   - **New Map** (`mappie/src/new_map.rs`, Ctrl+N, File menu, welcome screen): size in cells (4-256, Small/Medium/Large presets) and a starting ground (DD's grass, dirt, gravel, sand, or none). `Document::new` gives one "Ground" level with DD's eight named layers and white ambient. The map is "Untitled" (`OpenDoc.path` is `None`) and not dirty until edited; the first save asks where.
+   - **New Map** (`mappie/src/new_map.rs`, Ctrl+N, File menu, welcome screen): size in cells (default 20×20, typed in, 1-1000 a side, no presets by the user's request) and a starting ground (DD's grass, dirt, gravel, sand, or none). `Document::new` gives one "Ground" level with DD's eight named layers and white ambient. The map is "Untitled" (`OpenDoc.path` is `None`) and not dirty until edited; the first save asks where.
    - **Settings** (`mappie/src/settings.rs`): `~/.config/mappie/settings.json` (`$XDG_CONFIG_HOME` honoured) holds the DD path, pack folders/files and the last 10 maps. A file that can't be read is left alone and nothing is saved over it that run. Under `cfg!(test)` there's no default path, so tests can't touch the real settings.
    - **Recent maps:** File > Open Recent and the welcome screen. Opening or saving puts a map on top. One that's gone is dropped from the list when clicked.
-   - **Asset Packs window** (`mappie/src/packs.rs`; File menu, Map tab "Manage…", welcome screen): add folders (searched through subfolders, `find_packs`) or single packs, remove them (no files touched), set where DD's own assets are. Each folder says how many packs it held. Packs from `--packs` show as "this run only" and can't be removed.
+   - **Asset Packs window** (`mappie/src/packs.rs`; File menu, Map tab "Manage…", welcome screen): add folders (searched through subfolders, `find_packs`) or single packs, remove them (no files touched), set where DD's own assets are. Each folder says how many packs it held. Packs from `--packs` show as "this run only", are always on, and can't be removed.
+   - **Packs are opt-in** (the user's requirement: never load every pack). The window is a searchable list of every pack found, one line each (tick, name, author, version), with Turn All On/Off and folder paths tucked under a collapsed "Locations". `settings.turned_on` holds pack ids; only those load, plus DD's own assets. `packs::load(&Wanted)` scans folders with `pack_meta` (header only), then loads what's on. A tick applies straight away in the background; changes made during a load set `packs_stale` and the load is redone, so the window never locks. Opening a map whose packs are found but off asks once ("Turn on this map's packs?", `map_packs`, `Document::used_packs`). Run from the repo with no `--packs`, `samples` is added as a location but its packs still start off.
    - **No restart:** `App::reload_packs` reads everything on a thread (`packs_job`), then `use_library` swaps library, catalogs, thumbnails, and clears the renderer's textures before reloading the level, so newly found textures appear and removed ones show as missing. It waits for any drag on the map to end. Tools drop chosen assets that are gone (`assets_changed`), and browsers forget index-based results (`forget_results`).
    - **Same pack twice:** `add_pack` leaves out a second copy with the same id.
    - **`Document::note_packs`** on save records the packs a map uses, so a missing one can still be named under Problems.

@@ -222,6 +222,11 @@ impl AssetLibrary {
     }
 }
 
+/// What the pack at `path` says about itself, without adding it to anything.
+pub fn pack_meta(path: impl AsRef<Path>) -> Result<Option<PackMeta>, Error> {
+    Ok(read_meta(&Pck::open(path)?))
+}
+
 /// Every `.dungeondraft_pack` in `dir` and the folders inside it, sorted.
 /// Only trouble reading `dir` itself is an error.
 pub fn find_packs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, Error> {

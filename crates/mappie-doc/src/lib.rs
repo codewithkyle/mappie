@@ -425,18 +425,22 @@ impl Document {
     /// goes missing it can still be named. `describe` gives a pack's details
     /// from its id, if it's loaded.
     pub fn note_packs(&mut self, describe: impl Fn(&str) -> Option<PackRef>) {
-        let used: BTreeSet<&str> = self
-            .levels
-            .iter()
-            .flat_map(Level::assets)
-            .filter_map(dd_format::map::pack_id)
-            .collect();
-        let new: Vec<PackRef> = used
+        let new: Vec<PackRef> = self
+            .used_packs()
             .into_iter()
             .filter(|id| !self.packs.iter().any(|p| p.id == *id))
             .filter_map(describe)
             .collect();
         self.packs.extend(new);
+    }
+
+    /// The ids of the packs the map's assets come from.
+    pub fn used_packs(&self) -> BTreeSet<&str> {
+        self.levels
+            .iter()
+            .flat_map(Level::assets)
+            .filter_map(dd_format::map::pack_id)
+            .collect()
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {

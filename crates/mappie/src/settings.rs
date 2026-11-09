@@ -15,6 +15,8 @@ pub struct Settings {
     pub dungeondraft: Option<PathBuf>,
     /// Folders of packs and single pack files.
     pub packs: Vec<PathBuf>,
+    /// The ids of the packs that have been turned on. Packs start off.
+    pub turned_on: Vec<String>,
     /// Maps opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
 }
@@ -103,6 +105,7 @@ mod tests {
         let settings = Settings {
             dungeondraft: Some("/opt/dd.pck".into()),
             packs: vec!["/packs".into()],
+            turned_on: vec!["ABC123".into()],
             recent: vec!["/maps/a.mappie".into()],
         };
         settings.save(&path).unwrap();

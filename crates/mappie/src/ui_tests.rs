@@ -1438,7 +1438,7 @@ fn a_new_map_starts_untitled_and_clean() {
     let app = h.state();
     let open = app.doc.as_ref().unwrap();
     assert_eq!(open.name(), "Untitled");
-    assert_eq!((open.doc.grid.width, open.doc.grid.height), (40, 30));
+    assert_eq!((open.doc.grid.width, open.doc.grid.height), (20, 20));
     let terrain = open.doc.levels[0].terrain.as_ref().unwrap();
     assert_eq!(
         terrain.slots[0].as_deref(),
@@ -1466,8 +1466,8 @@ fn a_map_can_start_with_no_ground() {
 #[test]
 fn the_biggest_new_map_works() {
     let Some(mut h) = bare_app() else { return };
-    h.state_mut().new_map.width = 256;
-    h.state_mut().new_map.height = 256;
+    h.state_mut().new_map.width = 1000;
+    h.state_mut().new_map.height = 1000;
     h.state_mut().open_new_map();
     h.run_steps(3);
     button(&mut h, "Create");
@@ -1502,7 +1502,7 @@ fn saving_a_new_map_names_it_and_remembers_it() {
     assert_eq!(app.doc.as_ref().unwrap().name(), "saved-new.mappie");
     assert_eq!(app.settings.recent[0], path.canonicalize().unwrap());
     let back = mappie_doc::Document::open(&path).unwrap();
-    assert_eq!(back.grid.width, 40);
+    assert_eq!(back.grid.width, 20);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -1531,8 +1531,28 @@ fn recent_maps_open_from_the_welcome_screen() {
     assert_eq!(h.state().settings.recent[0], map);
 }
 
+/// Ids of every pack that can be turned on.
+fn all_packs(h: &Harness<App>) -> Vec<String> {
+    let app = h.state();
+    app.packs_available.iter().map(|p| p.id.clone()).collect()
+}
+
 #[test]
-fn adding_and_removing_packs_needs_no_restart() {
+fn a_new_maps_size_can_be_typed() {
+    let Some(mut h) = bare_app() else { return };
+    button(&mut h, "New Map…");
+    assert!(h.query_by_label("Small").is_none());
+    h.get_all_by_role(Role::SpinButton).next().unwrap().click();
+    h.run_steps(3);
+    h.event(egui::Event::Text("137".to_owned()));
+    h.run_steps(2);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(h.state().new_map.width, 137);
+    assert_eq!(h.state().new_map.height, 20);
+}
+
+#[test]
+fn packs_stay_off_until_they_are_ticked() {
     let Some(mut h) = bare_app() else { return };
     let map = root().join("samples/Dune Reavers Outpost - 328.dungeondraft_map");
     if !map.exists() {
@@ -1543,28 +1563,48 @@ fn adding_and_removing_packs_needs_no_restart() {
     h.run_steps(3);
     let missing = h.state().doc.as_ref().unwrap().report.failed.len();
     assert!(missing > 0, "without packs this map should lack textures");
-    assert_eq!(h.state().assets.packs().len(), 1);
 
     let samples = root().join("samples");
     h.state_mut().set_tool(crate::app::Tool::Object);
     h.state_mut().open_packs();
     h.run_steps(3);
+    shot(&mut h, "packs-window-empty");
     h.state_mut().add_pack_sources(vec![samples.clone()]);
     h.state_mut().add_pack_sources(vec![samples.clone()]);
     wait_for_packs(&mut h);
     shot(&mut h, "packs-window");
 
+    // Finding packs doesn't load them.
     let app = h.state();
     assert_eq!(app.settings.packs.len(), 1, "adding it twice keeps one");
-    assert!(app.assets.packs().len() > 1);
+    assert_eq!(app.assets.packs().len(), 1);
+    assert!(app.packs_available.len() > 1);
     assert!(app.packs_found[&app.settings.packs[0]] > 0);
+    assert_eq!(app.doc.as_ref().unwrap().report.failed.len(), missing);
+
+    // Ticking one loads just that one, and the window stays usable.
+    let name = app.packs_available[0].name.clone();
+    h.get_by_role_and_label(Role::CheckBox, &name).click();
+    h.run_steps(2);
+    assert_eq!(h.state().settings.turned_on.len(), 1);
+    assert!(h.state().packs_job.is_some());
+    wait_for_packs(&mut h);
+    assert_eq!(h.state().assets.packs().len(), 2);
+    assert_eq!(h.state().assets.packs()[1].name(), name);
+    shot(&mut h, "packs-window-ticked");
+
+    // A change made while packs are loading isn't lost.
+    let ids = all_packs(&h);
+    h.state_mut().turn_packs(&ids[..2], true);
+    h.state_mut().turn_packs(&ids, true);
+    wait_for_packs(&mut h);
+    let app = h.state();
+    assert_eq!(app.assets.packs().len(), ids.len() + 1);
     assert!(app.doc.as_ref().unwrap().report.failed.is_empty());
     assert!(app.catalog.as_ref().unwrap().assets.len() > 1000);
 
     // What's chosen from a pack goes when the pack does.
-    let source = h.state().settings.packs[0].clone();
-    let asset = h
-        .state()
+    let asset = app
         .catalog
         .as_ref()
         .unwrap()
@@ -1575,14 +1615,86 @@ fn adding_and_removing_packs_needs_no_restart() {
         .path
         .clone();
     h.state_mut().objects.chosen = Some(asset);
-    h.state_mut().remove_pack_source(&source);
+    h.state_mut().turn_packs(&ids, false);
     wait_for_packs(&mut h);
-
     let app = h.state();
     assert_eq!(app.assets.packs().len(), 1);
     assert_eq!(app.doc.as_ref().unwrap().report.failed.len(), missing);
     assert!(app.objects.chosen.is_none());
-    assert!(app.settings.packs.is_empty());
+    assert_eq!(app.packs_available.len(), ids.len());
+
+    // Removing the folder takes its packs out of the list.
+    let source = h.state().settings.packs[0].clone();
+    h.state_mut().remove_pack_source(&source);
+    wait_for_packs(&mut h);
+    assert!(h.state().settings.packs.is_empty());
+    assert!(h.state().packs_available.is_empty());
+}
+
+#[test]
+fn the_pack_list_can_be_searched_and_turned_on_together() {
+    let Some(mut h) = bare_app() else { return };
+    let samples = root().join("samples");
+    if !samples.exists() {
+        return;
+    }
+    h.state_mut().add_pack_sources(vec![samples]);
+    wait_for_packs(&mut h);
+    h.state_mut().open_packs();
+    h.state_mut().packs_search = h.state().packs_available[0].name.to_uppercase();
+    h.run_steps(3);
+    assert_eq!(h.get_all_by_role(Role::CheckBox).count(), 1);
+    button(&mut h, "Turn All On");
+    assert_eq!(h.state().settings.turned_on.len(), 1);
+    wait_for_packs(&mut h);
+
+    h.state_mut().packs_search = "nothing is called this".to_owned();
+    h.run_steps(3);
+    assert!(h.query_by_label("No packs match that search.").is_some());
+    h.state_mut().packs_search.clear();
+    h.run_steps(3);
+    button(&mut h, "Turn All Off");
+    assert!(h.state().settings.turned_on.is_empty());
+    wait_for_packs(&mut h);
+    button(&mut h, "Done");
+    assert!(!h.state().packs_open);
+}
+
+#[test]
+fn a_map_asks_for_the_packs_it_needs() {
+    let Some(mut h) = bare_app() else { return };
+    let samples = root().join("samples");
+    let map = samples.join("Dune Reavers Outpost - 328.dungeondraft_map");
+    if !map.exists() {
+        return;
+    }
+    h.state_mut().add_pack_sources(vec![samples]);
+    wait_for_packs(&mut h);
+
+    h.state_mut().open(&map);
+    h.run_steps(3);
+    assert!(h.query_by_label("Turn on this map's packs?").is_some());
+    let asked = h.state().map_packs.len();
+    assert!(asked > 0);
+    shot(&mut h, "map-packs");
+    button(&mut h, "Leave Off");
+    assert!(h.state().settings.turned_on.is_empty());
+    assert!(h.state().packs_job.is_none());
+    assert!(!h.state().doc.as_ref().unwrap().report.failed.is_empty());
+
+    h.state_mut().open(&map);
+    h.run_steps(3);
+    button(&mut h, "Turn On");
+    wait_for_packs(&mut h);
+    let app = h.state();
+    assert_eq!(app.settings.turned_on.len(), asked);
+    assert_eq!(app.assets.packs().len(), asked + 1);
+    assert!(app.doc.as_ref().unwrap().report.failed.is_empty());
+
+    // Now they're on, it doesn't ask again.
+    h.state_mut().open(&map);
+    h.run_steps(3);
+    assert!(h.state().map_packs.is_empty());
 }
 
 #[test]
@@ -1618,12 +1730,16 @@ fn packs_and_recent_maps_are_there_next_time() {
     first
         .state_mut()
         .add_pack_sources(vec![root().join("samples")]);
+    wait_for_packs(&mut first);
+    let id = all_packs(&first)[0].clone();
+    first.state_mut().turn_packs(&[id], true);
     first.state_mut().open(&map);
     wait_for_packs(&mut first);
     drop(first);
 
     let mut second = build(args());
-    assert!(second.state().assets.packs().len() > 1);
+    assert_eq!(second.state().assets.packs().len(), 2);
+    assert!(second.state().packs_available.len() > 1);
     assert_eq!(
         second.state().settings.recent[0],
         map.canonicalize().unwrap()

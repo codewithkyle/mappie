@@ -650,9 +650,14 @@ impl App {
     }
 
     fn packs_loaded(&self) -> String {
-        match self.assets.packs().len() {
-            1 => "1 asset pack".to_owned(),
-            n => format!("{n} asset packs"),
+        let on = self
+            .packs_available
+            .iter()
+            .filter(|p| self.is_on(p))
+            .count();
+        match self.packs_available.len() {
+            0 => "No packs added yet".to_owned(),
+            n => format!("{on} of {n} packs on"),
         }
     }
 
@@ -712,7 +717,7 @@ impl App {
                 }
             }
             ui.add_space(14.0);
-            ui.weak(format!("{} loaded", self.packs_loaded()));
+            ui.weak(self.packs_loaded());
             if ui.button("Manage Packs…").clicked() {
                 self.open_packs();
             }

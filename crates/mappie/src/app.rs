@@ -19,12 +19,12 @@ use crate::help;
 use crate::lights::LightTool;
 use crate::new_map::NewMap;
 use crate::objects::{Catalog, ObjectTool};
-use crate::packs::{self, Catalogs, Library};
+use crate::packs::{self, Available, Catalogs, Library, Wanted};
 use crate::panels::{self, SideTab};
 use crate::pick::Sprite;
 use crate::room::{Asset, RoomTool};
 use crate::select::{Changed, SelectTool, Selection, Target};
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use crate::terrain::TerrainTool;
 use crate::theme::{self, icon};
 use crate::thumbs::Thumbnails;
@@ -44,10 +44,18 @@ pub struct App {
     pub(crate) command_line_packs: Vec<PathBuf>,
     /// How many packs each folder or file held.
     pub(crate) packs_found: HashMap<PathBuf, usize>,
+    /// Every pack that can be turned on, by name.
+    pub(crate) packs_available: Vec<Available>,
     /// The packs being read again after a change.
     pub(crate) packs_job: Option<JoinHandle<(Library, Catalogs)>>,
+    /// Something changed while `packs_job` was running, so it's out of date.
+    pub(crate) packs_stale: bool,
     /// The asset packs window is showing.
     pub(crate) packs_open: bool,
+    /// What's typed into the asset packs window's search box.
+    pub(crate) packs_search: String,
+    /// The ids of packs that are off and the map just opened needs.
+    pub(crate) map_packs: Vec<String>,
     pub(crate) doc: Option<OpenDoc>,
     pub(crate) level: usize,
     pub(crate) viewport: Viewport,
@@ -237,7 +245,7 @@ impl App {
             .insert(renderer);
 
         let mut settings_path = args.settings.clone().or_else(Settings::default_path);
-        let (settings, settings_error) = match settings_path.as_deref().map(Settings::load) {
+        let (mut settings, settings_error) = match settings_path.as_deref().map(Settings::load) {
             Some(Ok(settings)) => (settings, None),
             Some(Err(e)) => {
                 // Leave a file we can't read alone rather than replace it.
@@ -254,22 +262,27 @@ impl App {
             .clone()
             .or_else(|| settings.dungeondraft.clone())
             .or_else(|| found("dd/Dungeondraft.pck"));
-        let command_line_packs = match args.packs.is_empty() {
-            true => found("samples").into_iter().collect(),
-            false => args.packs.clone(),
+        let command_line_packs = args.packs.clone();
+        if command_line_packs.is_empty()
+            && let Some(samples) = found("samples").map(|p| settings::absolute(&p))
+            && !settings.packs.contains(&samples)
+        {
+            settings.packs.push(samples);
+        }
+        let wanted = Wanted {
+            dungeondraft: dungeondraft.clone(),
+            always: command_line_packs.clone(),
+            offered: settings.packs.clone(),
+            turned_on: settings.turned_on.clone(),
         };
-        let sources: Vec<PathBuf> = command_line_packs
-            .iter()
-            .chain(&settings.packs)
-            .cloned()
-            .collect();
         let Library {
             assets,
             errors: asset_errors,
             found: packs_found,
+            available: packs_available,
             tilesets,
             walls: wall_textures,
-        } = packs::load(dungeondraft.as_deref(), &sources);
+        } = packs::load(&wanted);
         let thumbs = Thumbnails::new(assets.clone(), cc.egui_ctx.clone());
         let catalog_job = {
             let assets = assets.clone();
@@ -284,8 +297,12 @@ impl App {
             dungeondraft,
             command_line_packs,
             packs_found,
+            packs_available,
             packs_job: None,
+            packs_stale: false,
             packs_open: false,
+            packs_search: String::new(),
+            map_packs: Vec::new(),
             doc: None,
             level: 0,
             viewport: Viewport::default(),
@@ -364,6 +381,7 @@ impl App {
         self.load_level(0);
         self.viewport.fit_pending = true;
         self.error = None;
+        self.ask_about_map_packs();
     }
 
     /// Keeps the settings for next time, if there's somewhere to.
@@ -493,6 +511,7 @@ impl App {
             || self.new_map_open
             || self.export_open
             || self.packs_open
+            || !self.map_packs.is_empty()
             || self.shortcuts_open
     }
 
@@ -769,7 +788,12 @@ impl App {
         let Some(job) = self.packs_job.take_if(|j| j.is_finished()) else {
             return;
         };
-        match job.join() {
+        let result = job.join();
+        if std::mem::take(&mut self.packs_stale) {
+            self.reload_packs();
+            return;
+        }
+        match result {
             Ok((library, catalogs)) => self.use_library(ctx, library, catalogs),
             Err(_) => self.error = Some("Loading the asset packs failed unexpectedly.".to_owned()),
         }
@@ -780,6 +804,7 @@ impl App {
         self.assets = library.assets;
         self.asset_errors = library.errors;
         self.packs_found = library.found;
+        self.packs_available = library.available;
         self.tilesets = library.tilesets;
         self.wall_textures = library.walls;
         self.thumbs = Thumbnails::new(self.assets.clone(), ctx.clone());
@@ -937,6 +962,7 @@ impl eframe::App for App {
         self.new_map_dialog(&ctx);
         self.export_dialog(&ctx);
         self.packs_dialog(&ctx);
+        self.map_packs_dialog(&ctx);
         if self.shortcuts_open {
             self.shortcuts_open = help::shortcuts(&ctx);
         }

@@ -11,10 +11,8 @@ use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
 
 /// Limits on a side of the map, in cells.
-const MIN_SIDE: u32 = 4;
-const MAX_SIDE: u32 = 256;
-/// Common sizes to start from: name, width, height.
-const PRESETS: [(&str, u32, u32); 3] = [("Small", 20, 15), ("Medium", 40, 30), ("Large", 70, 50)];
+const MIN_SIDE: u32 = 1;
+const MAX_SIDE: u32 = 1000;
 /// What each of [`STARTING_TEXTURES`] is called.
 const GROUND_NAMES: [&str; 4] = ["Grass", "Dirt", "Gravel", "Sand"];
 
@@ -30,8 +28,8 @@ pub struct NewMap {
 impl Default for NewMap {
     fn default() -> Self {
         Self {
-            width: 40,
-            height: 30,
+            width: 20,
+            height: 20,
             ground: Some(0),
         }
     }
@@ -48,18 +46,6 @@ impl NewMap {
                         .suffix(" cells"),
                 );
                 ui.end_row();
-            }
-        });
-        ui.horizontal(|ui| {
-            for (name, width, height) in PRESETS {
-                let on = (self.width, self.height) == (width, height);
-                if ui
-                    .selectable_label(on, name)
-                    .on_hover_text(format!("{width} × {height} cells"))
-                    .clicked()
-                {
-                    (self.width, self.height) = (width, height);
-                }
             }
         });
         if !has_ground(assets) {
