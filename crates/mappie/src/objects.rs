@@ -1,22 +1,26 @@
 //! The object tool: find an asset in the browser, then click the map to
-//! place it. Search matches names, folders, packs and tags.
+//! place it or drag to scatter it. Search matches names, folders, packs and
+//! tags.
 
 use std::collections::HashMap;
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
-use mappie_doc::edit::{EditBuilder, Element, Kind};
+use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, Kind};
 use mappie_doc::{AssetPath, Level, Object, Transform};
 
 use crate::browser::{self, CELL, GAP};
 use crate::pick::{self, Filter, Sprites};
+use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
 use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
 /// Where new objects go unless another layer is picked (DD's "User Layer 1").
 const DEFAULT_LAYER: i32 = 100;
+/// Scattered objects stay this many spacings apart, at least.
+const MIN_GAP: f32 = 0.7;
 
 /// An asset the browser offers.
 pub struct ObjectAsset {
@@ -290,6 +294,22 @@ pub struct ObjectTool {
     pub shadow: bool,
     /// Snap to half cells. Ctrl inverts it.
     pub snap: bool,
+    pub variation: Variation,
+    /// How far apart a drag scatters objects, in cells.
+    pub spacing: f32,
+    /// How far from the drag they can land, in cells.
+    pub spread: f32,
+    /// The next object's dice.
+    roll: Roll,
+    stroke: Option<Stroke>,
+}
+
+/// A drag scattering objects.
+struct Stroke {
+    trail: Trail,
+    placed: Vec<(ElementRef, Vec2)>,
+    /// Everything it has added, as one undo step.
+    edit: Option<Edit>,
 }
 
 impl Default for ObjectTool {
@@ -303,11 +323,26 @@ impl Default for ObjectTool {
             layer: DEFAULT_LAYER,
             shadow: true,
             snap: false,
+            variation: Variation::default(),
+            spacing: 1.0,
+            spread: 0.5,
+            roll: Roll::new(),
+            stroke: None,
         }
     }
 }
 
 impl ObjectTool {
+    /// Whether a drag is scattering objects.
+    pub fn is_busy(&self) -> bool {
+        self.stroke.is_some()
+    }
+
+    /// Forgets the drag, because the map it was on has gone.
+    pub fn forget(&mut self) {
+        self.stroke = None;
+    }
+
     pub fn options_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -316,8 +351,9 @@ impl ObjectTool {
         level: &Level,
     ) {
         ui.weak(
-            "Pick an object, then click the map to place it. R / Shift+R turn it, \
-             F flips it, Alt+click an object on the map to pick it up.",
+            "Pick an object, then click the map to place it or drag to scatter it. \
+             R / Shift+R turn it, F flips it, Alt+click an object on the map to pick \
+             it up.",
         );
         self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
 
@@ -364,6 +400,58 @@ impl ObjectTool {
             ui.checkbox(&mut self.snap, "Snap")
                 .on_hover_text("Snap to half grid cells. Hold Ctrl to invert.");
         });
+        self.scatter_ui(ui);
+    }
+
+    fn scatter_ui(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.strong("Variation");
+        let v = &mut self.variation;
+        egui::Grid::new("object variation")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Turn");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut v.turn, Turn::Off, "Off");
+                    ui.selectable_value(&mut v.turn, Turn::Steps, "90° steps");
+                    ui.selectable_value(&mut v.turn, Turn::Any, "Any");
+                });
+                ui.end_row();
+                ui.label("Size")
+                    .on_hover_text("How much bigger or smaller than Scale each object can be");
+                ui.add(
+                    egui::Slider::new(&mut v.size, 0.0..=90.0)
+                        .integer()
+                        .prefix("±")
+                        .suffix("%"),
+                );
+                ui.end_row();
+                ui.label("Flip");
+                ui.checkbox(&mut v.flip, "Random");
+                ui.end_row();
+            });
+        ui.strong("Scatter");
+        egui::Grid::new("object scatter")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Spacing")
+                    .on_hover_text("How far apart a drag drops objects, in cells");
+                ui.add(
+                    egui::Slider::new(&mut self.spacing, 0.1..=20.0)
+                        .logarithmic(true)
+                        .max_decimals(2),
+                );
+                ui.end_row();
+                ui.label("Spread")
+                    .on_hover_text("How far from the drag objects can land, in cells");
+                ui.add(
+                    egui::Slider::new(&mut self.spread, 0.0..=20.0)
+                        .logarithmic(true)
+                        .smallest_positive(0.1)
+                        .max_decimals(2),
+                );
+                ui.end_row();
+            });
     }
 
     /// Handles input over the map and shows what's about to be placed.
@@ -390,9 +478,13 @@ impl ObjectTool {
             if key(Modifiers::NONE, Key::F) {
                 self.mirror ^= true;
             }
+            if self.is_busy() && key(Modifiers::NONE, Key::Escape) {
+                changed.merge(self.abandon(t));
+            }
         }
 
-        let step = t.doc.grid.cell_size * 0.5;
+        let cell = t.doc.grid.cell_size;
+        let step = cell * 0.5;
         let snapping = self.snap != modifiers.command;
         let snap = |p: Vec2| {
             if snapping {
@@ -401,10 +493,31 @@ impl ObjectTool {
                 p
             }
         };
-        let at = ui
+        let world = ui
             .input(|i| i.pointer.latest_pos())
-            .map(|p| snap(view.to_world(p)));
+            .map(|p| view.to_world(p));
+        let at = world.map(snap);
         let picking = modifiers.alt;
+
+        if !panning
+            && !picking
+            && self.chosen.is_some()
+            && response.drag_started_by(PointerButton::Primary)
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        {
+            let origin = view.to_world(origin);
+            self.stroke = Some(Stroke {
+                trail: Trail::new(origin, self.spacing * cell),
+                placed: Vec::new(),
+                edit: None,
+            });
+        }
+        if let Some(p) = world.filter(|_| self.is_busy()) {
+            changed.merge(self.spray(t, p, &snap));
+        }
+        if self.is_busy() && !response.dragged_by(PointerButton::Primary) {
+            changed.merge(self.finish(t));
+        }
 
         if !panning
             && response.clicked_by(PointerButton::Primary)
@@ -425,54 +538,132 @@ impl ObjectTool {
                 CursorIcon::Crosshair
             });
         }
-        if let (Some(at), Some(path), true, false) = (at, &self.chosen, hovered, picking)
+        let look = self.look();
+        let previewing = hovered && !picking && !self.is_busy();
+        if let (Some(at), Some(path), true) = (at, &self.chosen, previewing)
             && let Some((texture, size)) = thumbs.preview(path)
         {
             // The object as it will land, see-through.
-            let half = size * self.scale * 0.5 / view.world_per_point();
+            let half = size * look.scale * 0.5 / view.world_per_point();
             let center = view.to_screen(at);
             let rect = Rect::from_center_size(center, egui::vec2(half.x, half.y) * 2.0);
-            let uv = if self.mirror {
+            let uv = if look.mirror {
                 Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0))
             } else {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
             };
             let mut mesh = egui::Mesh::with_texture(texture.id());
             mesh.add_rect_with_uv(rect, uv, Color32::from_white_alpha(170));
-            mesh.rotate(egui::emath::Rot2::from_angle(self.rotation), center);
+            mesh.rotate(egui::emath::Rot2::from_angle(look.rotation), center);
             ui.painter_at(view.rect).add(mesh);
         }
         if let (Some(at), true) = (at, hovered) {
-            ui.painter_at(view.rect).circle_stroke(
-                view.to_screen(at),
-                3.0,
-                egui::Stroke::new(1.5, ACCENT),
-            );
+            let painter = ui.painter_at(view.rect);
+            let stroke = egui::Stroke::new(1.5, ACCENT);
+            painter.circle_stroke(view.to_screen(at), 3.0, stroke);
+            if self.is_busy() {
+                let radius = self.spread * cell / view.world_per_point();
+                painter.circle_stroke(view.to_screen(at), radius, stroke);
+            }
         }
         changed
+    }
+
+    /// How the next object will look.
+    fn look(&self) -> Look {
+        let base = Look {
+            rotation: self.rotation,
+            scale: self.scale,
+            mirror: self.mirror,
+        };
+        self.variation.apply(base, self.roll)
+    }
+
+    /// The next object, at `position`.
+    fn object(&self, texture: AssetPath, position: Vec2) -> Object {
+        let look = self.look();
+        Object {
+            id: 0,
+            transform: Transform {
+                position,
+                rotation: look.rotation,
+                scale: Vec2::splat(look.scale),
+            },
+            mirror: look.mirror,
+            texture,
+            layer: self.layer,
+            shadow: self.shadow,
+            block_light: false,
+            custom_color: None,
+        }
+    }
+
+    /// Carries the scattering drag on to `to`.
+    fn spray(&mut self, t: &mut Target, to: Vec2, snap: &impl Fn(Vec2) -> Vec2) -> Changed {
+        let (Some(mut stroke), Some(texture)) = (self.stroke.take(), self.chosen.clone()) else {
+            return Changed::default();
+        };
+        let cell = t.doc.grid.cell_size;
+        let map = t.doc.grid.world_size();
+        let gap = self.spacing * cell * MIN_GAP;
+        let spread = self.spread * cell;
+        let mut b = EditBuilder::new(t.doc, t.level, "Scatter objects");
+        for step in stroke.trail.walk(to) {
+            let p = snap(step + scatter::offset_within(spread));
+            let on_map = p.cmpge(Vec2::ZERO).all() && p.cmple(map).all();
+            let crowded = stroke.placed.iter().any(|(_, q)| q.distance(p) < gap);
+            if on_map && !crowded {
+                let r = b.add(Element::Object(self.object(texture.clone(), p)));
+                stroke.placed.push((r, p));
+                self.roll = Roll::new();
+            }
+        }
+        let edit = b.finish();
+        let changed = Changed {
+            geometry: !edit.is_empty(),
+            ..Changed::default()
+        };
+        match &mut stroke.edit {
+            Some(so_far) => so_far.extend(edit),
+            None => stroke.edit = Some(edit),
+        }
+        self.stroke = Some(stroke);
+        changed
+    }
+
+    /// Ends the drag as one undo step, selecting what it scattered.
+    fn finish(&mut self, t: &mut Target) -> Changed {
+        let Some(stroke) = self.stroke.take() else {
+            return Changed::default();
+        };
+        let Some(edit) = stroke.edit.filter(|e| !e.is_empty()) else {
+            return Changed::default();
+        };
+        *t.selection = stroke.placed.iter().map(|&(r, _)| r).collect();
+        t.commit(edit)
+    }
+
+    /// Takes back everything the drag has scattered.
+    fn abandon(&mut self, t: &mut Target) -> Changed {
+        let Some(edit) = self.stroke.take().and_then(|s| s.edit) else {
+            return Changed::default();
+        };
+        edit.undo(t.doc);
+        Changed {
+            geometry: true,
+            ..Changed::default()
+        }
     }
 
     fn turn(&mut self, by: f32) {
         self.rotation = (self.rotation + by).rem_euclid(std::f32::consts::TAU);
     }
 
-    fn place(&self, t: &mut Target, texture: AssetPath, position: Vec2) -> Changed {
+    fn place(&mut self, t: &mut Target, texture: AssetPath, position: Vec2) -> Changed {
         let mut b = EditBuilder::new(t.doc, t.level, "Place object");
-        let placed = b.add(Element::Object(Object {
-            id: 0,
-            transform: Transform {
-                position,
-                rotation: self.rotation,
-                scale: Vec2::splat(self.scale),
-            },
-            mirror: self.mirror,
-            texture,
-            layer: self.layer,
-            shadow: self.shadow,
-            block_light: false,
-            custom_color: None,
-        }));
+        let placed = b.add(Element::Object(self.object(texture, position)));
         let edit = b.finish();
+        self.roll = Roll::new();
         *t.selection = [placed].into_iter().collect();
         t.commit(edit)
     }

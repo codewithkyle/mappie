@@ -14,6 +14,7 @@ use mappie_render::Renderer;
 
 use crate::app::App;
 use crate::pick::{self, Sprite};
+use crate::scatter::{Turn, Variation};
 use crate::thumbs::Form;
 
 fn root() -> PathBuf {
@@ -1108,4 +1109,114 @@ fn terrain_tool_paints_and_undoes() {
     h.hover_at(Pos2::new(1390.0, 12.0));
     h.run_steps(3);
     shot(&mut h, "25-terrain-new");
+}
+
+#[test]
+fn object_tool_scatters_along_a_drag() {
+    let Some(mut h) = harness() else {
+        return;
+    };
+    let objects = |h: &Harness<App>| {
+        let app = h.state();
+        let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+        level.objects.clone()
+    };
+    let start = objects(&h);
+    key(&mut h, Modifiers::NONE, Key::O);
+    for _ in 0..500 {
+        h.step();
+        if h.state().catalog.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let app = h.state_mut();
+    let barrel = app
+        .catalog
+        .as_ref()
+        .unwrap()
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().contains("barrel"))
+        .map(|a| a.path.clone())
+        .unwrap();
+    app.objects.chosen = Some(barrel.clone());
+    app.objects.variation = Variation {
+        turn: Turn::Any,
+        size: 40.0,
+        flip: true,
+    };
+    let (from, to) = (Pos2::new(450.0, 620.0), Pos2::new(1250.0, 650.0));
+    let view = h.state().viewport.last_view.unwrap();
+    drag(&mut h, from, to);
+
+    let after = objects(&h);
+    let added = &after[start.len()..];
+    assert!(added.len() >= 15, "{}", added.len());
+    assert!(added.iter().all(|o| o.texture == barrel));
+    let first = added[0].transform.position;
+    assert!(first.distance(view.to_world(from)) <= 0.5 * 256.0 + 0.01);
+    // They differ from each other, within the limits set.
+    let scales: Vec<f32> = added.iter().map(|o| o.transform.scale.x).collect();
+    assert!(
+        scales.iter().all(|s| (0.59..=1.41).contains(s)),
+        "{scales:?}"
+    );
+    assert!(scales.iter().any(|&s| s != scales[0]));
+    assert!(
+        added
+            .iter()
+            .any(|o| o.transform.rotation != added[0].transform.rotation)
+    );
+    assert!(added.iter().any(|o| o.mirror) && added.iter().any(|o| !o.mirror));
+    // They don't pile up.
+    for (i, a) in added.iter().enumerate() {
+        for b in &added[i + 1..] {
+            let apart = a.transform.position.distance(b.transform.position);
+            assert!(apart >= 0.7 * 256.0 - 0.01, "{apart}");
+        }
+    }
+    assert_eq!(selection(&h).len(), added.len());
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "26-scattered");
+
+    // All of it is one undo.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(objects(&h).len(), start.len());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(objects(&h).len(), after.len());
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+
+    // Esc partway takes it back and stays in the tool.
+    h.hover_at(from);
+    h.step();
+    press(&h, from, true, Modifiers::NONE);
+    h.step();
+    for x in [500.0, 700.0, 900.0] {
+        h.hover_at(Pos2::new(x, 620.0));
+        h.step();
+    }
+    assert!(objects(&h).len() > start.len());
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(objects(&h).len(), start.len());
+    assert_eq!(h.state().tool, crate::app::Tool::Object);
+    press(&h, Pos2::new(900.0, 620.0), false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(objects(&h).len(), start.len());
+    assert!(
+        h.state()
+            .doc
+            .as_ref()
+            .unwrap()
+            .history
+            .undo_label()
+            .is_none()
+    );
+
+    // A click still places just one.
+    click(&mut h, Pos2::new(800.0, 640.0), Modifiers::NONE);
+    assert_eq!(objects(&h).len(), start.len() + 1);
+    let one = objects(&h).last().unwrap().clone();
+    assert!((0.59..=1.41).contains(&one.transform.scale.x));
 }

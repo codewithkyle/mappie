@@ -1854,6 +1854,7 @@ dependencies = [
  "dd-format",
  "eframe",
  "egui_kittest",
+ "fastrand",
  "glam",
  "mappie-assets",
  "mappie-doc",

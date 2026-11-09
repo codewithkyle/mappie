@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: terrain tool (item 18).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: object scatter (item 19).
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 111 tests; includes naga validation of every WGSL shader
+cargo test                       # 119 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -163,6 +163,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Undo:** `Edit` has an optional `TerrainChange`: `Painted` keeps only the bounding box of the stroke, `Replaced` keeps the whole terrain (for the rare settings/texture changes).
    - **Renderer:** `Changed.painted` uploads just the touched samples each frame (`paint_terrain`), `Changed.terrain` rebuilds (`update_terrain`). Bounce light depends on the terrain, so lighting recomputes at the end of a stroke, not during.
    - `Form::Swatch`: a pack's own thumbnail with alpha forced opaque, because terrain alpha is height. `AssetBrowser::showing` picks the form. New searches now start at the top of the results.
+
+19. **Object scatter.** `mappie/src/scatter.rs`, used by the object tool (`objects.rs`).
+   - Click still places one; **dragging scatters** (dragging did nothing before, so there's no separate mode). The panel's Variation section (Turn Off / 90° steps / Any, Size ±%, random Flip) applies to clicks and drags; all off by default, so placing is unchanged until it's set. Scatter section: Spacing (default 1 cell) and Spread (0.5 cell).
+   - Each object's dice (`Roll`) are rolled ahead and kept in the tool, so the preview shows exactly what lands next. Variation is applied on top of the panel's Scale, Rotation and Flipped.
+   - `Trail` marks even steps along the drag whatever the frame rate. Each lands up to Spread from the drag, is dropped if off the map or within 0.7 spacings of another from this stroke (so scribbling doesn't pile them up), and snaps if Snap is on.
+   - One drag is one undo step (`Edit::extend` builds it up across frames) and selects what it placed. Esc mid-drag takes it back (`Edit::undo`). `App::is_busy` blocks undo and tool changes during a drag.
 
 ## Format knowledge (learned the hard way)
 
@@ -281,11 +287,11 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
 - **Terrain limits:** only the first 4 slots of an 8-slot map can be seen or chosen. The brush is limited by the 4-samples-per-cell weights, as in DD.
-- **Editing limits:** no tool yet for freestanding walls or for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). The object tool places one at a time (no scatter/random rotation). Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
+- **Editing limits:** no tool yet for freestanding walls or for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). Object scatter uses one asset at a time. Points of tiles and walls can be edited, but not of paths or patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
 
 ## Next up
 
-The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17) and terrain tool (item 18) are done. Candidate next steps, in the user's order of use (ask): scatter options for objects (random turn/scale/flip), export to an image. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
+The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17) terrain tool (item 18) and object scatter (item 19) are done. Candidate next steps (ask): export to an image; scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
 
 ## Original editor plan (kept for reference)
 

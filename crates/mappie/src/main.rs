@@ -6,6 +6,7 @@ mod lights;
 mod objects;
 mod pick;
 mod room;
+mod scatter;
 mod select;
 mod terrain;
 mod thumbs;

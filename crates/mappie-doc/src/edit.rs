@@ -363,7 +363,9 @@ impl Edit {
         }
     }
 
-    fn undo(&self, doc: &mut Document) {
+    /// Takes the edit back without going through a history, for one that
+    /// was never recorded.
+    pub fn undo(&self, doc: &mut Document) {
         let level = &mut doc.levels[self.level];
         for c in self.changes.iter().rev() {
             Change::apply(level, c.index, &c.after, &c.before);
@@ -371,6 +373,11 @@ impl Edit {
         if let Some(t) = &self.terrain {
             t.apply(level, &doc.grid, true);
         }
+    }
+
+    /// Adds the element changes of `later`, which followed this one.
+    pub fn extend(&mut self, later: Edit) {
+        self.changes.extend(later.changes);
     }
 
     /// Elements that exist after the edit (`after = true`) or before it.

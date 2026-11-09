@@ -202,6 +202,7 @@ impl App {
         self.room.cancel();
         self.lights.cancel();
         self.terrain.forget();
+        self.objects.forget();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
             open.selection.clear();
@@ -257,10 +258,10 @@ impl App {
 
     /// Runs `f` on the open document's current level and redraws what it changed.
     fn edit(&mut self, f: impl FnOnce(&mut Target) -> Changed) {
-        let Some(open) = &mut self.doc else { return };
-        if self.select.is_busy() || self.terrain.is_busy() {
+        if self.is_busy() {
             return;
         }
+        let Some(open) = &mut self.doc else { return };
         let changed = f(&mut Target {
             doc: &mut open.doc,
             level: self.level,
@@ -271,10 +272,10 @@ impl App {
     }
 
     fn undo(&mut self, redo: bool) {
-        let Some(open) = &mut self.doc else { return };
-        if self.select.is_busy() || self.terrain.is_busy() {
+        if self.is_busy() {
             return;
         }
+        let Some(open) = &mut self.doc else { return };
         let edit = if redo {
             open.history.redo(&mut open.doc)
         } else {
@@ -300,6 +301,12 @@ impl App {
                 .filter(|&r| level.element(r).is_some())
                 .collect();
         }
+    }
+
+    /// A tool is partway through something that undo or switching tools
+    /// would disturb.
+    fn is_busy(&self) -> bool {
+        self.select.is_busy() || self.terrain.is_busy() || self.objects.is_busy()
     }
 
     fn is_dirty(&self) -> bool {
@@ -815,7 +822,7 @@ impl App {
     }
 
     fn set_tool(&mut self, tool: Tool) {
-        if self.select.is_busy() || self.terrain.is_busy() {
+        if self.is_busy() {
             return;
         }
         self.room.cancel();
@@ -1089,6 +1096,10 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Room: Backspace", "Remove the last corner"),
     ("Room: Esc", "Drop the shape, or back to Select"),
     ("Object: click", "Place the chosen object"),
+    (
+        "Object: drag",
+        "Scatter it along the drag; Esc takes it back",
+    ),
     ("Object: R / Shift+R, F", "Turn it 90° / −90°, flip it"),
     ("Object: Alt+click", "Pick up an object's look from the map"),
     ("Object: Esc", "Back to Select"),
