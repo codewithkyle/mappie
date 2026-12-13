@@ -346,7 +346,7 @@ fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 
 /// A closed ring with points dropped wherever that moves it less than
 /// `tolerance` (Douglas-Peucker).
-fn simplify_ring(ring: &[Vec2], tolerance: f32) -> Vec<Vec2> {
+pub fn simplify_ring(ring: &[Vec2], tolerance: f32) -> Vec<Vec2> {
     let n = ring.len();
     if n < 4 {
         return ring.to_vec();

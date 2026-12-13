@@ -253,7 +253,7 @@ impl Resize {
 mod tests {
     use super::*;
     use crate::edit::History;
-    use crate::{Light, Object, Portal, Terrain, Tiles, Wall, WallAttachment};
+    use crate::{Blocks, Light, Object, Portal, Terrain, Tiles, Wall, WallAttachment};
 
     const CELL: f32 = 256.0;
 
@@ -268,7 +268,7 @@ mod tests {
             texture: "res://chair.png".into(),
             layer: 100,
             shadow: false,
-            block_light: false,
+            blocks: Blocks::None,
             custom_color: None,
         }
     }
@@ -290,7 +290,7 @@ mod tests {
             joint: 1,
             normalize_uv: true,
             shadow: false,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
         }
     }
 

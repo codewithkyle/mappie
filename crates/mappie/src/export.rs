@@ -1,4 +1,5 @@
-//! Saving the map as a picture.
+//! Saving the map as a picture, or as a Universal VTT file for tabletop
+//! apps: a picture plus what blocks sight, the doors and the lights.
 
 use std::ffi::OsString;
 use std::io::{BufWriter, Write};
@@ -10,30 +11,34 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::Grid;
+use mappie_doc::vtt::Uvtt;
+use mappie_render::vtt::{self, MAX_WEBP_SIDE};
 use mappie_render::{Camera, ViewOptions};
+use serde::{Deserialize, Serialize};
 
 /// Common sizes, which virtual tabletops tend to expect.
-const PRESETS: [u32; 5] = [70, 100, 128, 200, 256];
+const PRESETS: [u32; 6] = [70, 100, 128, 140, 200, 256];
 const MIN_PIXELS_PER_CELL: u32 = 16;
 const MAX_PIXELS_PER_CELL: u32 = 512;
 /// Beyond this an image takes over 2 GB of memory to put together.
 const MAX_PIXELS: u64 = 500_000_000;
-/// The longest side WebP can store.
-const MAX_WEBP_SIDE: u32 = 16384;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
     Png,
     WebP,
+    /// A Universal VTT file, with a WebP picture inside.
+    Vtt,
 }
 
 impl Format {
-    const ALL: [Format; 2] = [Format::Png, Format::WebP];
+    const ALL: [Format; 3] = [Format::Png, Format::WebP, Format::Vtt];
 
     fn name(self) -> &'static str {
         match self {
             Format::Png => "PNG",
             Format::WebP => "WebP",
+            Format::Vtt => "Universal VTT",
         }
     }
 
@@ -41,24 +46,76 @@ impl Format {
         match self {
             Format::Png => "png",
             Format::WebP => "webp",
+            Format::Vtt => "dd2vtt",
+        }
+    }
+
+    /// Every extension files of this format may have.
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Format::Png => &["png"],
+            Format::WebP => &["webp"],
+            Format::Vtt => &["dd2vtt", "uvtt"],
         }
     }
 
     /// The format a file's name asks for, if it does.
     fn of(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?;
-        Self::ALL
-            .into_iter()
-            .find(|f| extension.eq_ignore_ascii_case(f.extension()))
+        Self::ALL.into_iter().find(|f| {
+            f.extensions()
+                .iter()
+                .any(|e| extension.eq_ignore_ascii_case(e))
+        })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What goes in a tabletop file, besides the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tabletop {
+    /// Kept apart from pictures', as tabletop apps tend to want 140.
+    pub pixels_per_cell: u32,
+    /// Light the picture. Off, the tabletop app lights it from the lights
+    /// in the file instead of lighting it twice.
+    pub bake_lighting: bool,
+    pub walls: bool,
+    pub doors: bool,
+    pub lights: bool,
+    /// Paths and objects set to block.
+    pub blockers: bool,
+    /// What blocks only vision also goes in the lists every app reads.
+    pub vision_only_as_walls: bool,
+}
+
+impl Default for Tabletop {
+    fn default() -> Self {
+        let o = vtt::Options::default();
+        Self {
+            pixels_per_cell: o.pixels_per_grid,
+            bake_lighting: o.baked_lighting,
+            walls: o.walls,
+            doors: o.portals,
+            lights: o.lights,
+            blockers: o.paths_and_objects,
+            vision_only_as_walls: o.vision_only_as_walls,
+        }
+    }
+}
+
+/// The export dialog's choices, remembered between runs.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
+    /// For pictures.
     pub pixels_per_cell: u32,
     pub format: Format,
+    /// The picture format last chosen, to go back to from Universal VTT.
+    pub image_format: Format,
     pub grid: bool,
+    /// Light pictures.
     pub lighting: bool,
+    pub tabletop: Tabletop,
 }
 
 impl Default for Settings {
@@ -66,32 +123,74 @@ impl Default for Settings {
         Self {
             pixels_per_cell: 128,
             format: Format::Png,
+            image_format: Format::Png,
             grid: false,
             lighting: true,
+            tabletop: Tabletop::default(),
         }
     }
 }
 
 impl Settings {
+    /// Set for exporting a picture, or a tabletop file.
+    pub fn for_tabletop(&mut self, tabletop: bool) {
+        if tabletop {
+            self.format = Format::Vtt;
+        } else if self.format == Format::Vtt {
+            self.format = self.image_format;
+        }
+    }
+
+    pub fn pixels_per_cell(&self) -> u32 {
+        match self.format {
+            Format::Vtt => self.tabletop.pixels_per_cell,
+            _ => self.pixels_per_cell,
+        }
+    }
+
+    fn pixels_per_cell_mut(&mut self) -> &mut u32 {
+        match self.format {
+            Format::Vtt => &mut self.tabletop.pixels_per_cell,
+            _ => &mut self.pixels_per_cell,
+        }
+    }
+
     /// The picture's size, in pixels.
     pub fn size(&self, grid: &Grid) -> UVec2 {
-        UVec2::new(grid.width, grid.height) * self.pixels_per_cell
+        UVec2::new(grid.width, grid.height) * self.pixels_per_cell()
     }
 
     /// The camera that frames the whole map at this size.
     pub fn camera(&self, grid: &Grid) -> Camera {
         Camera {
             center: grid.world_size() * 0.5,
-            zoom: self.pixels_per_cell as f32 / grid.cell_size,
+            zoom: self.pixels_per_cell() as f32 / grid.cell_size,
         }
     }
 
     pub fn view(&self) -> ViewOptions {
         ViewOptions {
             show_grid: self.grid,
-            show_lighting: self.lighting,
+            show_lighting: match self.format {
+                Format::Vtt => self.tabletop.bake_lighting,
+                _ => self.lighting,
+            },
             // Water holds still in pictures.
             time: 0.0,
+        }
+    }
+
+    /// What a tabletop file holds.
+    pub fn vtt_options(&self) -> vtt::Options {
+        let t = &self.tabletop;
+        vtt::Options {
+            pixels_per_grid: t.pixels_per_cell,
+            baked_lighting: t.bake_lighting,
+            walls: t.walls,
+            portals: t.doors,
+            lights: t.lights,
+            paths_and_objects: t.blockers,
+            vision_only_as_walls: t.vision_only_as_walls,
         }
     }
 
@@ -101,11 +200,22 @@ impl Settings {
         if size.x as u64 * size.y as u64 > MAX_PIXELS {
             return Some("That's too big to export. Lower the pixels per cell.".to_owned());
         }
-        if self.format == Format::WebP && size.max_element() > MAX_WEBP_SIDE {
-            return Some(format!(
-                "WebP images can't be over {MAX_WEBP_SIDE} pixels across. \
-                 Use PNG, or lower the pixels per cell."
-            ));
+        if size.max_element() > MAX_WEBP_SIDE {
+            match self.format {
+                Format::Png => {}
+                Format::WebP => {
+                    return Some(format!(
+                        "WebP images can't be over {MAX_WEBP_SIDE} pixels across. \
+                         Use PNG, or lower the pixels per cell."
+                    ));
+                }
+                Format::Vtt => {
+                    return Some(format!(
+                        "The picture in a tabletop file is WebP, which can't be over \
+                         {MAX_WEBP_SIDE} pixels across. Lower the pixels per cell."
+                    ));
+                }
+            }
         }
         None
     }
@@ -128,7 +238,7 @@ impl Settings {
             ui.label("Pixels per cell");
             ui.add(
                 egui::Slider::new(
-                    &mut self.pixels_per_cell,
+                    self.pixels_per_cell_mut(),
                     MIN_PIXELS_PER_CELL..=MAX_PIXELS_PER_CELL,
                 )
                 .logarithmic(true),
@@ -137,9 +247,12 @@ impl Settings {
             ui.label("");
             ui.horizontal(|ui| {
                 for preset in PRESETS {
-                    let on = self.pixels_per_cell == preset;
-                    if ui.selectable_label(on, preset.to_string()).clicked() {
-                        self.pixels_per_cell = preset;
+                    let ppc = self.pixels_per_cell_mut();
+                    if ui
+                        .selectable_label(*ppc == preset, preset.to_string())
+                        .clicked()
+                    {
+                        *ppc = preset;
                     }
                 }
             });
@@ -147,16 +260,29 @@ impl Settings {
             ui.label("Format");
             ui.horizontal(|ui| {
                 for format in Format::ALL {
-                    ui.selectable_value(&mut self.format, format, format.name());
+                    let r = ui.selectable_value(&mut self.format, format, format.name());
+                    if format == Format::Vtt {
+                        r.on_hover_text(
+                            "For tabletop apps: the picture (WebP) with the walls, \
+                             doors and lights",
+                        );
+                    }
                 }
             });
             ui.end_row();
         });
+        if self.format != Format::Vtt {
+            self.image_format = self.format;
+        }
         ui.checkbox(&mut self.grid, "Grid");
-        let mut lighting = self.lighting && lit;
-        let lighting_box = ui.add_enabled(lit, egui::Checkbox::new(&mut lighting, "Lighting"));
-        if lighting_box.changed() {
-            self.lighting = lighting;
+        if self.format == Format::Vtt {
+            self.tabletop_ui(ui, lit);
+        } else {
+            let mut lighting = self.lighting && lit;
+            let lighting_box = ui.add_enabled(lit, egui::Checkbox::new(&mut lighting, "Lighting"));
+            if lighting_box.changed() {
+                self.lighting = lighting;
+            }
         }
         let size = self.size(grid);
         ui.add_space(4.0);
@@ -170,12 +296,84 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// The tabletop file's own settings.
+    fn tabletop_ui(&mut self, ui: &mut egui::Ui, lit: bool) {
+        let t = &mut self.tabletop;
+        let mut bake = t.bake_lighting && lit;
+        let bake_box = ui
+            .add_enabled(
+                lit,
+                egui::Checkbox::new(&mut bake, "Bake lighting into the picture"),
+            )
+            .on_hover_text(
+                "Off, the tabletop app lights the map from the lights in the file. \
+                 Turn it on for tables without dynamic lighting.",
+            );
+        if bake_box.changed() {
+            t.bake_lighting = bake;
+        }
+        ui.add_space(4.0);
+        ui.label("Include");
+        ui.indent("include", |ui| {
+            ui.checkbox(&mut t.walls, "Walls and cave rock");
+            ui.checkbox(&mut t.doors, "Doors and windows");
+            ui.checkbox(&mut t.lights, "Lights");
+            ui.checkbox(&mut t.blockers, "Blocking paths and objects");
+        });
+        ui.add_space(4.0);
+        ui.label("Vision-only blockers in other apps")
+            .on_hover_text(
+                "What blocks vision but not light is always written for apps that \
+                 understand it. Apps that don't can get it as ordinary walls, which \
+                 also stop their light, or not at all, which lets players see past it.",
+            );
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut t.vision_only_as_walls, true, "As full walls");
+            ui.radio_value(&mut t.vision_only_as_walls, false, "Leave out");
+        });
+    }
+}
+
 /// Writes `image` to `path`, leaving nothing half-written there if it fails.
 pub fn save(image: &RgbaImage, path: &Path, format: Format) -> Result<(), String> {
+    save_with(path, |to| write(image, to, format))
+}
+
+/// Puts `image` into `file` and writes it to `path`, leaving nothing
+/// half-written there if it fails.
+pub fn save_vtt(mut file: Uvtt, image: &RgbaImage, path: &Path) -> Result<(), String> {
+    save_with(path, |to| {
+        file.set_picture(&vtt::encode_webp(image)?);
+        let out = std::fs::File::create(to).map_err(|e| e.to_string())?;
+        file.write(BufWriter::new(out)).map_err(|e| e.to_string())
+    })
+}
+
+/// What's in a tabletop file, for saying so.
+pub fn summary(file: &Uvtt, options: &vtt::Options) -> String {
+    let mut lines = file.line_of_sight.len() + file.objects_line_of_sight.len();
+    if !options.vision_only_as_walls {
+        lines += file.vision_only_line_of_sight.len();
+    }
+    let plural = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    format!(
+        "{}, {}, {}",
+        plural(lines, "sight line", "sight lines"),
+        plural(file.portals.len(), "door", "doors"),
+        plural(file.lights.len(), "light", "lights")
+    )
+}
+
+/// Writes to a file beside `path` with `write`, then puts it in place.
+fn save_with(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let mut temporary = OsString::from(path);
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
-    let written = write(image, &temporary, format)
+    let written = write(&temporary)
         .and_then(|()| std::fs::rename(&temporary, path).map_err(|e| e.to_string()));
     if written.is_err() {
         // Nothing more can be done if this fails too.
@@ -197,6 +395,7 @@ fn write(image: &RgbaImage, path: &Path, format: Format) -> Result<(), String> {
         Format::WebP => {
             WebPEncoder::new_lossless(&mut out).write_image(image, width, height, color)
         }
+        Format::Vtt => unreachable!("tabletop files are written by save_vtt"),
     };
     encoded.map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())
@@ -268,6 +467,47 @@ mod tests {
         assert_eq!(dest("a/map"), ("a/map.png".into(), Format::Png));
         // Dots in a name aren't a format.
         assert_eq!(dest("a/map v1.2"), ("a/map v1.2.png".into(), Format::Png));
+        assert_eq!(dest("a/map.uvtt"), ("a/map.uvtt".into(), Format::Vtt));
+        assert_eq!(dest("a/map.dd2vtt"), ("a/map.dd2vtt".into(), Format::Vtt));
+    }
+
+    #[test]
+    fn tabletop_files_have_their_own_size_and_go_back_to_pictures() {
+        let mut s = Settings {
+            format: Format::WebP,
+            image_format: Format::WebP,
+            ..Default::default()
+        };
+        s.for_tabletop(true);
+        assert_eq!(s.format, Format::Vtt);
+        assert_eq!(s.size(&grid(40, 20)), UVec2::new(5600, 2800));
+        assert!(!s.view().show_lighting, "not lit twice by default");
+        s.for_tabletop(false);
+        assert_eq!(s.format, Format::WebP);
+        assert_eq!(s.size(&grid(40, 20)), UVec2::new(5120, 2560));
+    }
+
+    #[test]
+    fn tabletop_pictures_are_webp_so_have_its_limit() {
+        let mut s = Settings::default();
+        s.for_tabletop(true);
+        assert!(s.problem(&grid(117, 10)).is_none());
+        let problem = s.problem(&grid(118, 10)).unwrap();
+        assert!(problem.contains("Lower the pixels per cell"), "{problem}");
+    }
+
+    #[test]
+    fn says_what_a_tabletop_file_holds() {
+        let mut file = Uvtt::new(glam::Vec2::ONE, 1);
+        file.line_of_sight = vec![vec![]; 3];
+        file.vision_only_line_of_sight = vec![vec![]; 2];
+        let options = vtt::Options::default();
+        assert_eq!(summary(&file, &options), "3 sight lines, 0 doors, 0 lights");
+        let options = vtt::Options {
+            vision_only_as_walls: false,
+            ..options
+        };
+        assert_eq!(summary(&file, &options), "5 sight lines, 0 doors, 0 lights");
     }
 
     #[test]
@@ -275,13 +515,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mappie-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let picture = RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
-        for format in Format::ALL {
+        let images = [Format::Png, Format::WebP];
+        for format in images {
             let path = dir.join(format!("map.{}", format.extension()));
             save(&picture, &path, format).unwrap();
             assert_eq!(image::open(&path).unwrap().to_rgba8(), picture);
         }
+        let file = Uvtt::new(glam::Vec2::new(3.0, 2.0), 1);
+        let path = dir.join("map.dd2vtt");
+        save_vtt(file, &picture, &path).unwrap();
+        let back = Uvtt::read(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let inside = image::load_from_memory(&back.picture().unwrap()).unwrap();
+        assert_eq!(inside.to_rgba8(), picture);
         let names = std::fs::read_dir(&dir).unwrap().count();
-        assert_eq!(names, Format::ALL.len());
+        assert_eq!(names, images.len() + 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

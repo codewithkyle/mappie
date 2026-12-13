@@ -26,6 +26,8 @@ pub struct Settings {
     /// Water's ripples move. Off, the map is only redrawn when something
     /// changes.
     pub moving_water: bool,
+    /// The export dialog's choices last time.
+    pub export: crate::export::Settings,
 }
 
 impl Settings {
@@ -143,6 +145,15 @@ mod tests {
             recent: vec!["/maps/a.mappie".into()],
             prefab_folder: Some("/prefabs".into()),
             moving_water: true,
+            export: crate::export::Settings {
+                pixels_per_cell: 70,
+                format: crate::export::Format::Vtt,
+                tabletop: crate::export::Tabletop {
+                    vision_only_as_walls: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), Ok(settings));

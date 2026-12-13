@@ -1930,6 +1930,7 @@ name = "mappie-render"
 version = "0.3.0"
 dependencies = [
  "bytemuck",
+ "dd-format",
  "earcut",
  "glam",
  "image",

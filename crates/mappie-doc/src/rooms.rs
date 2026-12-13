@@ -19,7 +19,7 @@ use i_overlay::float::single::SingleFloatOverlay;
 use crate::edit::{EditBuilder, Element, ElementRef, Kind};
 use crate::points::{angle, segment};
 use crate::tiles::{Contour, area, contour, point};
-use crate::{AssetPath, Color, ElementId, Level, Portal, Tiles, Wall, WallAttachment};
+use crate::{AssetPath, Blocks, Color, ElementId, Level, Portal, Tiles, Wall, WallAttachment};
 
 type Shapes = Vec<Vec<Contour>>;
 
@@ -75,7 +75,7 @@ pub fn add(b: &mut EditBuilder, shape: &[Vec2], style: &RoomStyle) -> Vec<Elemen
             joint: 1,
             normalize_uv: true,
             shadow: false,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
         });
         let walls: Vec<Wall> = rings(&region)
             .map(|points| Wall {

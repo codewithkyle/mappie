@@ -668,7 +668,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Grid, Transform};
+    use crate::{Blocks, Grid, Transform};
 
     fn object(id: ElementId, x: f32) -> Object {
         Object {
@@ -681,7 +681,7 @@ mod tests {
             texture: "res://chair.png".into(),
             layer: 100,
             shadow: false,
-            block_light: false,
+            blocks: Blocks::None,
             custom_color: None,
         }
     }

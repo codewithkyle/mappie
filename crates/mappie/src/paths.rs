@@ -192,7 +192,7 @@ impl PathTool {
             fade_out: false,
             grow: false,
             shrink: false,
-            block_light: false,
+            blocks: mappie_doc::Blocks::None,
         }
     }
 

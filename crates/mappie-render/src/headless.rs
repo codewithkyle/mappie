@@ -52,6 +52,10 @@ impl Headless {
             .load_level(&self.device, &self.queue, doc, level, assets)
     }
 
+    pub fn renderer(&self) -> &Renderer {
+        &self.renderer
+    }
+
     pub fn render(&mut self, camera: &Camera, size: UVec2, options: &ViewOptions) -> RgbaImage {
         self.renderer
             .render_image(&self.device, &self.queue, camera, size, options)

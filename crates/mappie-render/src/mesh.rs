@@ -210,13 +210,13 @@ pub fn build_level_parts(
 
 /// Everything that blocks light: closed freestanding portals, and walls
 /// (open where their open portals are), paths and objects with
-/// `block_light`. Only the textures' alpha matters.
+/// [`mappie_doc::Blocks::LightAndVision`]. Only the textures' alpha matters.
 pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) -> SceneMesh {
     let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
     let mut mesh = SceneMesh::default();
     let (closed, open): (Vec<Portal>, Vec<Portal>) =
         level.portals.iter().cloned().partition(|p| p.closed);
-    for w in level.walls.iter().filter(|w| w.block_light) {
+    for w in level.walls.iter().filter(|w| w.blocks.light()) {
         wall(&mut mesh, w, &open, size(&w.texture));
     }
     for p in closed.iter().filter(|p| p.wall.is_none()) {
@@ -224,10 +224,10 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
         let kind = TextureKind::Color;
         mesh.quad(kind, &p.texture, &p.transform, half, false, Color::WHITE);
     }
-    for p in level.paths.iter().filter(|p| p.block_light) {
+    for p in level.paths.iter().filter(|p| p.blocks.light()) {
         path(&mut mesh, p, size(&p.texture));
     }
-    for o in level.objects.iter().filter(|o| o.block_light) {
+    for o in level.objects.iter().filter(|o| o.blocks.light()) {
         let half = size(&o.texture) * 0.5;
         let kind = TextureKind::Color;
         mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
@@ -333,7 +333,7 @@ pub fn build_cave_occluders(
 ) -> SceneMesh {
     let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
     let mut mesh = SceneMesh::default();
-    if !cave.block_light {
+    if !cave.blocks.light() {
         return mesh;
     }
     let loops = cave.area.outlines(cell_size);
@@ -371,7 +371,11 @@ fn cave_wall<'a>(
 
 /// The parts of a cave's outline that are walls, not entrances, each with
 /// whether it goes all the way round.
-fn cave_edges(cave: &Cave, loops: &[Vec<Vec2>], cell_size: f32) -> Vec<(Vec<Vec2>, bool)> {
+pub(crate) fn cave_edges(
+    cave: &Cave,
+    loops: &[Vec<Vec2>],
+    cell_size: f32,
+) -> Vec<(Vec<Vec2>, bool)> {
     let step = CAVE_EDGE_STEP * cell_size;
     let mut out = Vec::new();
     for ring in loops {
@@ -915,18 +919,26 @@ fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
     );
 }
 
-fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
-    if w.points.len() < 2 {
-        return;
-    }
-    // Distance along the wall at the start of each segment, in the original
-    // point order that portal attachments refer to.
+/// Distance along `w` at the start of each of its segments, and at the end
+/// of the last, in the point order that portal attachments refer to.
+pub(crate) fn wall_distances(w: &Wall) -> Vec<f32> {
     let mut seg_start = vec![0.0];
+    if w.points.len() < 2 {
+        return seg_start;
+    }
     let segments = w.points.len() - 1 + usize::from(w.closed && w.points.len() > 2);
     for i in 0..segments {
         let (a, b) = (w.points[i], w.points[(i + 1) % w.points.len()]);
         seg_start.push(seg_start[i] + a.distance(b));
     }
+    seg_start
+}
+
+/// Where `portals` in `w` open it, as distances along it: sorted, with
+/// overlapping ones merged.
+pub(crate) fn wall_gaps(w: &Wall, portals: &[Portal]) -> Vec<(f32, f32)> {
+    let seg_start = wall_distances(w);
+    let segments = seg_start.len() - 1;
     let mut gaps: Vec<(f32, f32)> = portals
         .iter()
         .filter_map(|p| {
@@ -948,6 +960,14 @@ fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
             _ => merged.push(g),
         }
     }
+    merged
+}
+
+fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
+    if w.points.len() < 2 {
+        return;
+    }
+    let merged = wall_gaps(w, portals);
     // Walls draw at the texture's native thickness, repeating along their length.
     mesh.strip(
         &w.texture,
@@ -962,7 +982,7 @@ fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
 }
 
 /// Parts of `start..end` not covered by `gaps` (sorted, non-overlapping).
-fn subtract_gaps(start: f32, end: f32, gaps: &[(f32, f32)]) -> Vec<(f32, f32)> {
+pub(crate) fn subtract_gaps(start: f32, end: f32, gaps: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let mut out = Vec::new();
     let mut cursor = start;
     for &(g0, g1) in gaps {
@@ -1028,6 +1048,7 @@ fn smooth_curve(points: &[Vec2], closed: bool, smoothness: f32) -> Vec<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mappie_doc::Blocks;
 
     const NO_SHADOW: DropShadow = DropShadow {
         enabled: false,
@@ -1047,7 +1068,7 @@ mod tests {
             texture: texture.into(),
             layer,
             shadow: false,
-            block_light: false,
+            blocks: Blocks::None,
             custom_color: None,
         }
     }
@@ -1190,7 +1211,7 @@ mod tests {
     #[test]
     fn occluders_are_walls_and_light_blockers() {
         let mut blocker = object("pillar", 0, 0.0);
-        blocker.block_light = true;
+        blocker.blocks = Blocks::LightAndVision;
         let level = Level {
             objects: vec![object("crate", 0, 0.0), blocker],
             walls: vec![Wall {
@@ -1203,7 +1224,7 @@ mod tests {
                 joint: 0,
                 normalize_uv: false,
                 shadow: false,
-                block_light: true,
+                blocks: Blocks::LightAndVision,
             }],
             ..Default::default()
         };
@@ -1238,7 +1259,7 @@ mod tests {
         level.portals[0].closed = false;
         assert_eq!(batches(&level)[0], ("wall".to_owned(), 24));
         // A wall can be made to let light through.
-        level.walls[0].block_light = false;
+        level.walls[0].blocks = Blocks::None;
         assert_eq!(batches(&level)[0].0, "gate");
     }
 
@@ -1257,7 +1278,7 @@ mod tests {
             fade_out: false,
             grow: false,
             shrink: false,
-            block_light: false,
+            blocks: Blocks::None,
         };
         let mut level = Level {
             paths: vec![fence],
@@ -1265,7 +1286,10 @@ mod tests {
         };
         let occluders = |level: &Level| build_occluders(level, |_| Some(UVec2::new(64, 20)));
         assert!(occluders(&level).batches.is_empty());
-        level.paths[0].block_light = true;
+        // Blocking only vision lets light through.
+        level.paths[0].blocks = Blocks::Vision;
+        assert!(occluders(&level).batches.is_empty());
+        level.paths[0].blocks = Blocks::LightAndVision;
         assert_eq!(occluders(&level).batches[0].texture, "fence");
     }
 
@@ -1291,7 +1315,7 @@ mod tests {
             joint: 0,
             normalize_uv: false,
             shadow: false,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
         };
         let level = Level {
             walls: vec![wall],
@@ -1328,7 +1352,7 @@ mod tests {
             joint,
             normalize_uv: false,
             shadow: false,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
         };
         let corner_points = |joint| {
             let level = Level {
@@ -1366,7 +1390,7 @@ mod tests {
             joint: 0,
             normalize_uv: false,
             shadow: false,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
         };
         let door = |wall| Portal {
             id: 8,

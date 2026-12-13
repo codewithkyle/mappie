@@ -65,6 +65,33 @@ enum Command {
         #[command(flatten)]
         lighting: LightingArgs,
     },
+    /// Export a map (.dungeondraft_map or .mappie) for tabletop apps, as a
+    /// Universal VTT file: a WebP picture plus walls, doors and lights.
+    ExportVtt {
+        map: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Pixels per grid cell in the picture.
+        #[arg(long, default_value_t = 140)]
+        ppc: u32,
+        /// Light the picture (the file still lists the lights).
+        #[arg(long)]
+        baked: bool,
+        /// Draw the grid in the picture.
+        #[arg(long)]
+        grid: bool,
+        /// Leave what blocks only vision out of the lists every app reads
+        /// (it's always in Mappie's own list).
+        #[arg(long)]
+        leave_out_vision_only: bool,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+    },
     /// Convert a .dungeondraft_map to a .mappie file.
     Import {
         map: PathBuf,
@@ -136,6 +163,25 @@ fn main() -> Result<()> {
             !no_grid,
             &lighting,
         )?,
+        Command::ExportVtt {
+            map,
+            out,
+            ppc,
+            baked,
+            grid,
+            leave_out_vision_only,
+            level,
+            dd,
+            packs,
+        } => {
+            let options = mappie_render::vtt::Options {
+                pixels_per_grid: ppc,
+                baked_lighting: baked,
+                vision_only_as_walls: !leave_out_vision_only,
+                ..Default::default()
+            };
+            export_vtt(&map, &out, &options, grid, level, &dd, &packs)?
+        }
         Command::Import { map, out } => {
             let dd = DdMap::open(&map).with_context(|| format!("parsing {}", map.display()))?;
             let name = map
@@ -309,6 +355,67 @@ impl LightingArgs {
         l.bounce_reach = self.bounce_reach.unwrap_or(l.bounce_reach);
         l.brightness = self.brightness.unwrap_or(l.brightness);
     }
+}
+
+fn export_vtt(
+    map: &PathBuf,
+    out: &PathBuf,
+    options: &mappie_render::vtt::Options,
+    grid: bool,
+    level: usize,
+    dd: &PathBuf,
+    packs: &PathBuf,
+) -> Result<()> {
+    use mappie_render::vtt;
+    let doc = load_doc(map)?;
+    let Some(lvl) = doc.levels.get(level) else {
+        anyhow::bail!("the map has {} level(s)", doc.levels.len());
+    };
+    let mut assets = mappie_assets::AssetLibrary::new();
+    assets.add_pack(dd)?;
+    for (path, e) in assets.add_pack_dir(packs)? {
+        eprintln!("warning: {}: {e}", path.display());
+    }
+    let size = glam::UVec2::new(doc.grid.width, doc.grid.height) * options.pixels_per_grid;
+    if size.max_element() > vtt::MAX_WEBP_SIDE {
+        anyhow::bail!(
+            "{}×{} pixels is too big for WebP (at most {} across): lower --ppc",
+            size.x,
+            size.y,
+            vtt::MAX_WEBP_SIDE
+        );
+    }
+    let mut headless = mappie_render::headless::Headless::new().map_err(anyhow::Error::msg)?;
+    headless.load_level(&doc, level, &assets);
+    let r = headless.renderer();
+    let mut file = vtt::build(lvl, &doc.grid, &doc.lighting, options, |p| r.vtt_sprite(p));
+    let camera = mappie_render::Camera {
+        center: doc.grid.world_size() * 0.5,
+        zoom: options.pixels_per_grid as f32 / doc.grid.cell_size,
+    };
+    let view = mappie_render::ViewOptions {
+        show_grid: grid,
+        show_lighting: options.baked_lighting && doc.lighting.enabled,
+        time: 0.0,
+    };
+    let picture = headless.render(&camera, size, &view);
+    file.set_picture(&vtt::encode_webp(&picture).map_err(anyhow::Error::msg)?);
+    let writer = std::io::BufWriter::new(
+        std::fs::File::create(out).with_context(|| format!("writing {}", out.display()))?,
+    );
+    file.write(writer)?;
+    println!(
+        "{}x{} -> {}: {} wall lines, {} object outlines, {} vision-only, {} doors, {} lights",
+        size.x,
+        size.y,
+        out.display(),
+        file.line_of_sight.len(),
+        file.objects_line_of_sight.len(),
+        file.vision_only_line_of_sight.len(),
+        file.portals.len(),
+        file.lights.len()
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

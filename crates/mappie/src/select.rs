@@ -446,6 +446,8 @@ pub struct SelectTool {
     /// The element whose points are being edited, and the point picked.
     points: Option<ElementRef>,
     point: Option<Vertex>,
+    /// What the pointer was last over, outlined to show what a click picks.
+    pub(crate) hovered: Option<ElementRef>,
 }
 
 impl Default for SelectTool {
@@ -456,6 +458,7 @@ impl Default for SelectTool {
             gesture: None,
             points: None,
             point: None,
+            hovered: None,
         }
     }
 }
@@ -741,6 +744,7 @@ impl SelectTool {
             .filter(|_| self.gesture.is_none() && !panning)
             .and_then(|p| hits_at(t, world(p)).first().copied())
             .filter(|r| !t.selection.contains(r));
+        self.hovered = hover;
         self.paint(&painter, view, t, sprites, hover, pointer);
         changed
     }
@@ -1097,6 +1101,21 @@ impl SelectTool {
     }
 }
 
+/// The colour that marks what blocks only vision.
+pub(crate) const VISION_ONLY: Color32 = Color32::from_rgb(80, 220, 190);
+
+/// Marks `lines` (world space), things that block only vision, with a
+/// dashed line: Mappie's lighting doesn't show them.
+pub(crate) fn paint_vision_only(painter: &egui::Painter, view: &View, lines: &[Vec<Vec2>]) {
+    let under = Stroke::new(3.5, Color32::from_black_alpha(140));
+    let over = Stroke::new(1.5, VISION_ONLY);
+    for line in lines {
+        let pts: Vec<Pos2> = line.iter().map(|&p| view.to_screen(p)).collect();
+        painter.add(egui::Shape::line(pts.clone(), under));
+        painter.add(egui::Shape::dashed_line(&pts, over, 6.0, 4.0));
+    }
+}
+
 /// Draws each light's icon, ringed if `highlighted`.
 pub(crate) fn paint_light_icons(
     painter: &egui::Painter,
@@ -1355,7 +1374,7 @@ mod tests {
             joint: 0,
             normalize_uv: false,
             shadow: false,
-            block_light: true,
+            blocks: mappie_doc::Blocks::LightAndVision,
         };
         let door = Portal {
             id: 2,

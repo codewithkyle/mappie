@@ -135,10 +135,12 @@ pub struct App {
     pub(crate) shortcuts_open: bool,
     pub(crate) side_tab: SideTab,
     pub(crate) export: export::Settings,
-    /// An image being written to disk; gives where it went.
-    pub(crate) export_job: Option<JoinHandle<Result<PathBuf, String>>>,
-    /// The last image exported and when, to say so for a while.
-    pub(crate) exported: Option<(PathBuf, Instant)>,
+    /// An export being written to disk; gives where it went and anything
+    /// more to say about it.
+    pub(crate) export_job: Option<JoinHandle<Result<(PathBuf, String), String>>>,
+    /// The last export, what's in it if there's more to say than its name,
+    /// and when, to say so for a while.
+    pub(crate) exported: Option<(PathBuf, String, Instant)>,
     /// Unsaved changes were dealt with; let the window close.
     allow_close: bool,
     title: String,
@@ -352,6 +354,7 @@ impl App {
             }
             None => (Settings::default(), None),
         };
+        let export_settings = settings.export;
         // When run from the repository, its Dungeondraft install and samples.
         let found = |p: &str| Path::new(p).exists().then(|| PathBuf::from(p));
         let dungeondraft = args
@@ -451,7 +454,7 @@ impl App {
             export_open: false,
             shortcuts_open: false,
             side_tab: SideTab::default(),
-            export: export::Settings::default(),
+            export: export_settings,
             export_job: None,
             exported: None,
             allow_close: false,
@@ -714,8 +717,10 @@ impl App {
         }
     }
 
-    pub(crate) fn open_export(&mut self) {
+    /// Opens the export dialog, for a tabletop file or for a picture.
+    pub(crate) fn open_export(&mut self, tabletop: bool) {
         if self.doc.is_some() && self.export_job.is_none() && !self.is_busy() {
+            self.export.for_tabletop(tabletop);
             self.export_open = true;
         }
     }
@@ -732,7 +737,10 @@ impl App {
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.heading("Export Image");
+            ui.heading(match self.export.format {
+                export::Format::Vtt => "Export for Tabletop",
+                _ => "Export Image",
+            });
             if doc.levels.len() > 1 {
                 ui.label(format!("Level: {}", doc.levels[self.level].name));
             }
@@ -768,9 +776,14 @@ impl App {
             0 | 1 => stem,
             _ => format!("{stem} - {}", open.doc.levels[self.level].name),
         };
-        let extension = self.export.format.extension();
+        let format = self.export.format;
+        let extension = format.extension();
+        let kind = match format {
+            export::Format::Vtt => "Universal VTT",
+            _ => "Image",
+        };
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Image", &[extension])
+            .add_filter(kind, format.extensions())
             .set_file_name(format!("{name}.{extension}"))
             .save_file()
         {
@@ -797,6 +810,16 @@ impl App {
         let rs = &self.render_state;
         let mut renderer = rs.renderer.write();
         let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        // The walls, doors and lights, traced from what's loaded.
+        let tabletop = (format == export::Format::Vtt).then(|| {
+            let options = settings.vtt_options();
+            let level = &open.doc.levels[self.level];
+            let file = mappie_render::vtt::build(level, grid, &open.doc.lighting, &options, |p| {
+                r.vtt_sprite(p)
+            });
+            let summary = export::summary(&file, &options);
+            (file, summary)
+        });
         let drawn = r.render_image(
             &rs.device,
             &rs.queue,
@@ -804,13 +827,19 @@ impl App {
             settings.size(grid),
             &settings.view(),
         );
+        drop(renderer);
         match drawn {
             Ok(image) => {
                 self.error = None;
                 self.exported = None;
-                self.export_job = Some(std::thread::spawn(move || {
-                    export::save(&image, &path, format).map(|()| path)
+                self.export_job = Some(std::thread::spawn(move || match tabletop {
+                    Some((file, summary)) => {
+                        export::save_vtt(file, &image, &path).map(|()| (path, summary))
+                    }
+                    None => export::save(&image, &path, format).map(|()| (path, String::new())),
                 }));
+                self.settings.export = self.export;
+                self.save_settings();
             }
             Err(e) => self.error = Some(format!("Exporting: {e}")),
         }
@@ -821,7 +850,7 @@ impl App {
             return;
         };
         match job.join() {
-            Ok(Ok(path)) => self.exported = Some((path, Instant::now())),
+            Ok(Ok((path, summary))) => self.exported = Some((path, summary, Instant::now())),
             Ok(Err(e)) => self.error = Some(e),
             Err(_) => self.error = Some("Exporting failed unexpectedly.".to_owned()),
         }
@@ -1121,7 +1150,7 @@ impl eframe::App for App {
                         None => Changed::default(),
                     };
                 }
-                match self.tool {
+                let changed = match self.tool {
                     Tool::Select => {
                         self.select
                             .ui(ui, &response, &view, panning, &mut target, &sprites)
@@ -1166,7 +1195,28 @@ impl eframe::App for App {
                         self.prefab_library.as_ref(),
                         &mut self.thumbs,
                     ),
-                }
+                };
+                // What blocks only vision: everything while exporting for a
+                // tabletop, otherwise what's selected or under the pointer.
+                let everything = self.export_open && self.export.format == export::Format::Vtt;
+                let hovered = (self.tool == Tool::Select)
+                    .then_some(self.select.hovered)
+                    .flatten();
+                let selection = &open.selection;
+                let show = |e: Option<mappie_doc::edit::ElementRef>| match e {
+                    _ if everything => true,
+                    Some(e) => selection.contains(&e) || hovered == Some(e),
+                    None => false,
+                };
+                let level = &open.doc.levels[self.level];
+                let lines = mappie_render::vtt::vision_only_lines(
+                    level,
+                    open.doc.grid.cell_size,
+                    show,
+                    |p| r.vtt_sprite(p),
+                );
+                crate::select::paint_vision_only(&ui.painter_at(view.rect), &view, &lines);
+                changed
             })
             .inner;
         // Esc drops a paste following the mouse.
@@ -1232,8 +1282,10 @@ impl App {
         } else if key(Modifiers::COMMAND, Key::Z) {
             self.undo(false);
         }
-        if key(Modifiers::COMMAND, Key::E) {
-            self.open_export();
+        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E) {
+            self.open_export(true);
+        } else if key(Modifiers::COMMAND, Key::E) {
+            self.open_export(false);
         }
         self.clipboard_shortcuts(ctx);
         if key(Modifiers::NONE, Key::F1) {

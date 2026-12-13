@@ -220,7 +220,7 @@ impl Importer {
                 joint: w.joint,
                 normalize_uv: w.normalize_uv,
                 shadow: w.shadow,
-                block_light: true,
+                blocks: Blocks::LightAndVision,
             })
             .collect();
 
@@ -348,7 +348,7 @@ impl Importer {
                     fade_out: p.fade_out,
                     grow: p.grow,
                     shrink: p.shrink,
-                    block_light: p.block_light,
+                    blocks: p.block_light.into(),
                 })
                 .collect(),
             objects: l
@@ -361,7 +361,7 @@ impl Importer {
                     texture: o.texture.clone(),
                     layer: o.layer,
                     shadow: o.shadow,
-                    block_light: o.block_light,
+                    blocks: o.block_light.into(),
                     custom_color: o.custom_color.map(Into::into),
                 })
                 .collect(),

@@ -342,8 +342,13 @@ impl CaveTool {
             }
             ui.end_row();
         });
-        if ui.checkbox(&mut c.block_light, "Blocks light").changed() {
-            label = Some("Change cave light blocking");
+        let blocks = ui.horizontal(|ui| {
+            let label = ui.label("Rock blocks");
+            crate::inspector::blocks_ui(ui, "cave blocks", Some(c.blocks), label.id)
+        });
+        if let Some(b) = blocks.inner {
+            c.blocks = b;
+            label = Some("Change cave blocking");
             merge = false;
         }
         if ui

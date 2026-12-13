@@ -634,7 +634,7 @@ impl ObjectTool {
             texture,
             layer: self.layer,
             shadow: self.shadow,
-            block_light: false,
+            blocks: mappie_doc::Blocks::None,
             custom_color: None,
         }
     }

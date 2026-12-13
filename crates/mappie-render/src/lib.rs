@@ -9,6 +9,7 @@ pub mod lighting;
 pub mod mesh;
 pub mod terrain;
 pub mod textures;
+pub mod vtt;
 pub mod water;
 
 use std::collections::BTreeSet;

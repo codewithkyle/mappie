@@ -2,7 +2,7 @@
 
 use glam::{UVec2, Vec2};
 use mappie_assets::AssetLibrary;
-use mappie_doc::{Cave, Color, Document, Light};
+use mappie_doc::{Blocks, Cave, Color, Document, Light};
 use mappie_render::headless::Headless;
 use mappie_render::{Camera, ViewOptions};
 
@@ -77,7 +77,7 @@ fn cave_walls_block_light_except_at_entrances() {
     };
     let inside = cells(3.0, 3.0);
     let mut open = map();
-    open.levels[0].cave.as_mut().unwrap().block_light = false;
+    open.levels[0].cave.as_mut().unwrap().blocks = Blocks::None;
     let unblocked = brightness(&mut gpu, &open, inside);
     let walled = brightness(&mut gpu, &map(), inside);
     assert!(unblocked > 60.0, "the light reaches the cave: {unblocked}");

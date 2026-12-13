@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-13: the water tool (item 29), not yet committed. Copy/paste and prefabs (item 28) are `3522f9c`; the cave tool (item 27) is `81fc135`.
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-13: tabletop export and vision-only blocking (item 30), not yet committed. v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
 
 ## What this is
 
@@ -25,10 +25,10 @@ Mappie is a private map editor that works with Dungeondraft's files. Dungeondraf
 ```
 Cargo.toml              workspace (resolver 3, edition 2024, publish = false)
 dd/                     the user's Dungeondraft install (gitignored): Dungeondraft.pck = built-in assets
-samples/                test data (gitignored): packs, 2 maps, 2 DD reference exports
+samples/                test data (gitignored): packs, 2 maps, DD reference exports (pictures and Universal VTT)
 crates/
   dd-format/            Godot PCK v1 reader, .stex/GDIM texture decoding, DD map JSON (typed + `extra` passthrough)
-  ddtool/               CLI: info, ls, cat, texture, verify, map, import, render
+  ddtool/               CLI: info, ls, cat, texture, verify, map, import, render, export-vtt
   mappie-doc/           the .mappie Document model, DD import, Color ("#rrggbbaa")
   mappie-assets/        AssetLibrary: DD built-ins + packs; first pack added wins on duplicate paths
   mappie-render/        wgpu renderer: meshes, texture cache, lighting, headless rendering
@@ -45,11 +45,14 @@ crates/
   - `outpost-no-lighting.webp`: no grid, no lighting.
   - `outpost-lighting.webp`: DD's lighting, i.e. what we're replacing.
   - `dune-reavers-hideout-no-lighting.webp` (5120×3840): no grid, no lighting.
+- **DD Universal VTT exports** (128 px per cell, lighting baked):
+  - `test.dd2vtt`: the Hideout as saved.
+  - `test-2.dd2vtt`: the Outpost plus a light-blocking looped path and a light-blocking object, both added before exporting and **not saved** in the map file. Its 16th wall line is that path.
 
 ## Build, run, verify
 
 ```sh
-cargo test                       # 235 tests; includes naga validation of every WGSL shader
+cargo test                       # 261 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -267,6 +270,17 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Shortcuts window** (`help.rs`): rows now wrap within their column (they used to overlap the next one); new "Cave and Water" group; "Prefab and pasting" moved to the first column.
    - Not done: reading DD's water (neither sample map has any; it stays in `unmodeled`, **needs a DD map with a pond and a river**); selecting water with the Select tool (its settings are in the Water tool); refraction (bending what's beneath would need a copy of the scene so far); more than one water style per level; water in clips and prefabs (like terrain and caves).
 
+30. **Tabletop export (Universal VTT) and vision-only blocking** (`specs/01-vtt-export.md`, with the user's decisions written in).
+   - **`Blocks`** (`mappie-doc`): `None` / `Vision` / `LightAndVision` replaces `block_light: bool` on `Wall`, `PathElement`, `Object` and `Cave` (field `blocks`). It reads the old `block_light` true/false (serde alias plus `BlocksRepr`), so older `.mappie` files and prefabs load; DD's `block_light` imports the same way. Only `LightAndVision` is an occluder (`build_occluders`, `build_cave_occluders`). Vision only is for hedges, curtains and smoke: light passes, players can't see past it at the table.
+   - **UI:** a "Blocks" dropdown (`inspector::blocks_ui`) in Properties for walls, paths and objects (groups show "Mixed"), and "Rock blocks" in the cave panel. Undo label `inspector::BLOCKS_UNDO`. Vision-only blockers are drawn dashed teal (`select::paint_vision_only`, `VISION_ONLY`) when selected or hovered with the Select tool (`SelectTool::hovered`), and all of them while Export for Tabletop is open.
+   - **File** (`mappie-doc/src/vtt.rs`, `Uvtt`): serde structs in DD's key order; points in cells rounded to 6 places (`Point::cells`, used for everything, so the same spot is always written the same); colours `aarrggbb` (`vtt::hex`); `format` stays 0.3. **Our own top-level key `vision_only_line_of_sight`** (the user chose a top-level key, not a `"mappie"` section) is always written, empty if none. With "as full walls" (default) those lines are *also* in `line_of_sight` / `objects_line_of_sight` with identical points; the user's own tabletop treats a line equal to one in our key as vision only.
+   - **Geometry** (`mappie-render/src/vtt.rs`, `vtt::build`): walls cut at **every** portal (open or closed) via the shared `mesh::wall_gaps` / `wall_distances` / `subtract_gaps`; a looped wall with openings comes out with the wrapped run first (from the last opening round to the first), exactly as DD; without openings it repeats its first point. Portal bounds are `center ∓ radius·direction` along the wall segment, rotation = that direction; portals in walls set to Nothing are skipped; freestanding ones use their transform (radius × scale.x). Light-blocking paths go in `line_of_sight` (as DD), looped ones closed (DD leaves them one step open). Objects: the sprite's `AlphaMask` traced with `area::Mask::outlines` (outer loops only, specks dropped), simplified to ≤ 24 points with `area::simplify_ring`, then mirrored/rotated/scaled like `pick::Quad`; no mask → its rectangle. Caves set to block export their rock edges (`mesh::cave_edges`, thinned) with the walls. Lights: intensity × `Lighting::brightness`.
+   - **Picture:** always **lossless WebP** (user decision: apps that can't read WebP aren't supported), `vtt::encode_webp`; 16384 px limit checked in the dialog. `image-webp`'s lossless encoder is simple: Outpost 24.7 MB vs DD's 30 MB PNG, Hideout 27.7 vs 40 MB.
+   - **App:** File > Export for Tabletop… (Ctrl+Shift+E) opens the export dialog with "Universal VTT" as a third format (`export::Format::Vtt`, `.dd2vtt`, `.uvtt` also accepted): own pixels per cell (default 140, `Tabletop`), Bake lighting (default off), Include (walls and cave rock, doors and windows, lights, blocking paths and objects), "Vision-only blockers in other apps: As full walls / Leave out". The geometry is built on the main thread (needs the renderer's masks), WebP + JSON + write on the export thread; the status bar says e.g. "Exported map.dd2vtt: 15 sight lines, 7 doors, 10 lights". **Export settings are now remembered between runs** (`settings.export`).
+   - **ddtool export-vtt** `<map> -o out.dd2vtt [--ppc 140] [--baked] [--grid] [--leave-out-vision-only] [--level N]`.
+   - **Checked against DD:** `mappie-render/tests/vtt.rs` imports both sample maps and matches DD's exports: every wall line (same order, within 1e-4), door and light, plus resolution and environment.
+   - Not done: one file per level for multi-level maps (exports the current level, like images); not yet tried in Foundry's importer or the user's own tabletop.
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers
@@ -388,9 +402,9 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 ## Next up
 
-**Specs for the next features are in `specs/`** (2026-12-13, ranked): tabletop export (Universal VTT), caves and water, copy/paste and prefabs. Each has open questions to settle with the user before building. Caves and water (spec 2) are built (items 27 and 29); reading DD's caves and water still needs sample maps that have them. Copy/paste and prefabs (spec 3) are built (item 28). Tabletop export (spec 1) is the one left.
+**Specs for the next features are in `specs/`** (2026-12-13, ranked): tabletop export (Universal VTT), caves and water, copy/paste and prefabs. Each has open questions to settle with the user before building. Caves and water (spec 2) are built (items 27 and 29); reading DD's caves and water still needs sample maps that have them. Copy/paste and prefabs (spec 3) are built (item 28). Tabletop export (spec 1) is built (item 30). All three specs are done.
 
-The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) and New Map, recent maps and adding packs (item 22) are done too. Candidates (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: layer up/down commands, selection lock/hide, per-layer filter.
+The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) and New Map, recent maps and adding packs (item 22) are done too. Candidates (ask): "Blocks movement" (windows you can see through but not walk through, a later key in the tabletop file); scattering a mix of several assets at once. Select-tool follow-ups if wanted: layer up/down commands, selection lock/hide, per-layer filter.
 
 ## Original editor plan (kept for reference)
 

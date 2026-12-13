@@ -123,6 +123,6 @@ fn wall(texture: &str, points: Vec<Vec2>, closed: bool) -> Wall {
         joint: 1,
         normalize_uv: true,
         shadow: false,
-        block_light: true,
+        blocks: mappie_doc::Blocks::LightAndVision,
     }
 }

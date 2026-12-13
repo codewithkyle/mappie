@@ -10,6 +10,7 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use glam::Vec2;
+use mappie_doc::Blocks;
 use mappie_doc::edit::{Element, ElementRef, Kind};
 use mappie_doc::resize::Margins;
 use mappie_render::Renderer;
@@ -311,7 +312,6 @@ fn select_move_undo_deselect() {
 
 #[test]
 fn group_toggle_walls() {
-    use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
 
     let Some(mut h) = harness() else { return };
@@ -320,7 +320,7 @@ fn group_toggle_walls() {
         app.doc.as_ref().unwrap().doc.levels[app.level]
             .walls
             .iter()
-            .map(|w| w.block_light)
+            .map(|w| w.blocks)
             .collect::<Vec<_>>()
     };
     let count = walls(&h).len();
@@ -338,18 +338,19 @@ fn group_toggle_walls() {
     assert!(selection(&h).iter().all(|r| r.kind == Kind::Wall));
     shot(&mut h, "5-walls-selected");
 
-    // Their shared toggle turns light blocking off for every one, as one step.
-    h.get_by_role_and_label(Role::CheckBox, "Blocks light")
-        .click();
+    // Their shared dropdown sets what every one blocks, as one step.
+    h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
     h.run_steps(2);
-    assert!(walls(&h).iter().all(|b| !b));
+    h.get_by_label("Nothing").click();
+    h.run_steps(2);
+    assert!(walls(&h).iter().all(|b| *b == Blocks::None));
     assert_eq!(
         h.state().doc.as_ref().unwrap().history.undo_label(),
-        Some("Edit light blocking")
+        Some(crate::inspector::BLOCKS_UNDO)
     );
     shot(&mut h, "6-walls-unblocked");
     key(&mut h, Modifiers::COMMAND, Key::Z);
-    assert!(walls(&h).iter().all(|b| *b));
+    assert!(walls(&h).iter().all(|b| *b == Blocks::LightAndVision));
     assert_eq!(selection(&h).len(), count, "undo reselects the walls");
 }
 
@@ -1360,6 +1361,62 @@ fn export_writes_the_whole_map_to_a_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn exports_for_tabletops_with_walls_doors_and_lights() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
+    assert!(h.query_by_label("Export for Tabletop").is_some());
+    assert!(
+        h.query_by_label_contains("makes 5600 × 2800 pixels")
+            .is_some(),
+        "tabletop files start at 140 pixels per cell"
+    );
+    assert!(h.query_by_label("Bake lighting into the picture").is_some());
+    // Some walls block only vision, which shows on the map while exporting.
+    {
+        let app = h.state_mut();
+        let level = app.level;
+        let doc = &mut app.doc.as_mut().unwrap().doc;
+        doc.levels[level].walls[0].blocks = Blocks::Vision;
+    }
+    h.run_steps(2);
+    shot(&mut h, "tabletop_dialog");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // Ctrl+E is for pictures again.
+    key(&mut h, Modifiers::COMMAND, Key::E);
+    assert!(h.query_by_label("Export Image").is_some());
+    key(&mut h, Modifiers::NONE, Key::Escape);
+
+    let dir = std::env::temp_dir().join(format!("mappie-ui-vtt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().export.tabletop.pixels_per_cell = 16;
+    h.state_mut().export_to(dir.join("map.dd2vtt"));
+    wait_for_export(&mut h);
+    h.step();
+    h.step();
+    let file = std::fs::read_to_string(dir.join("map.dd2vtt")).unwrap();
+    let file = mappie_doc::vtt::Uvtt::read(&file).unwrap();
+    assert_eq!(file.resolution.pixels_per_grid, 16);
+    assert_eq!(file.portals.len(), 7);
+    assert_eq!(file.lights.len(), 10);
+    // The vision-only wall is in our list, and as a wall for other apps.
+    assert!(!file.vision_only_line_of_sight.is_empty());
+    for line in &file.vision_only_line_of_sight {
+        assert!(file.line_of_sight.contains(line));
+    }
+    assert!(!file.environment.baked_lighting);
+    let picture =
+        image::load_from_memory_with_format(&file.picture().unwrap(), image::ImageFormat::WebP)
+            .unwrap();
+    assert_eq!((picture.width(), picture.height()), (640, 320));
+    let said = format!(
+        "Exported map.dd2vtt: {} sight lines, 7 doors, 10 lights",
+        file.line_of_sight.len()
+    );
+    assert!(h.query_by_label(&said).is_some(), "{said}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn map_rect(h: &Harness<App>) -> egui::Rect {
     h.state().viewport.last_view.unwrap().rect
 }
@@ -1767,7 +1824,7 @@ fn the_map_grows_and_shrinks_on_any_side() {
         texture: "res://missing.png".into(),
         layer: 100,
         shadow: false,
-        block_light: false,
+        blocks: Blocks::None,
         custom_color: None,
     };
     h.state_mut().doc.as_mut().unwrap().doc.levels[0]
@@ -2801,11 +2858,14 @@ fn cave_tool_paints_erases_fills_and_undoes() {
     shot(&mut h, "cave-shapes");
 
     // Settings are undoable.
-    h.get_by_label("Blocks light").click();
+    h.get_by_role_and_label(Role::ComboBox, "Rock blocks")
+        .click();
     h.run_steps(3);
-    assert!(!cave_of(&h).unwrap().block_light);
+    h.get_by_label("Vision only").click();
+    h.run_steps(3);
+    assert_eq!(cave_of(&h).unwrap().blocks, Blocks::Vision);
     key(&mut h, Modifiers::COMMAND, Key::Z);
-    assert!(cave_of(&h).unwrap().block_light);
+    assert_eq!(cave_of(&h).unwrap().blocks, Blocks::LightAndVision);
 
     // It's all kept in the saved map.
     let cave = cave_of(&h).unwrap();
@@ -3080,7 +3140,7 @@ fn a_paste_asks_for_the_packs_it_needs() {
         texture: format!("res://packs/{pack}/textures/objects/thing.png"),
         layer: 100,
         shadow: true,
-        block_light: false,
+        blocks: Blocks::None,
         custom_color: None,
     };
     let pack_ref = |id: &str, name: &str| mappie_doc::PackRef {

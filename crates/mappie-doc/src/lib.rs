@@ -19,6 +19,7 @@ pub mod resize;
 pub mod rooms;
 pub mod terrain;
 mod tiles;
+pub mod vtt;
 pub mod water;
 
 use std::collections::BTreeSet;
@@ -272,7 +273,9 @@ pub struct Cave {
     pub wall_color: Color,
     /// How much the floor darkens towards the walls, 0..1.
     pub shading: f32,
-    pub block_light: bool,
+    /// What the band of rock along the edge stops.
+    #[serde(alias = "block_light")]
+    pub blocks: Blocks,
     /// Outside the cave is solid rock (`wall_color`) instead of whatever's
     /// beneath.
     pub fill_outside: bool,
@@ -294,7 +297,7 @@ impl Default for Cave {
             ground_color: cave::DEFAULT_COLOR,
             wall_color: cave::DEFAULT_COLOR,
             shading: 0.5,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
             fill_outside: false,
             dd_bitmap: Vec::new(),
             dd_entrance_bitmap: Vec::new(),
@@ -396,13 +399,89 @@ pub struct Wall {
     pub joint: u32,
     pub normalize_uv: bool,
     pub shadow: bool,
-    /// Dungeondraft walls always block light; ours can be turned off.
-    #[serde(default = "yes")]
-    pub block_light: bool,
+    /// Dungeondraft walls always block light and vision; ours can be set to
+    /// block less.
+    #[serde(default = "Blocks::light_and_vision", alias = "block_light")]
+    pub blocks: Blocks,
 }
 
-fn yes() -> bool {
-    true
+/// What a wall, path, object or cave stops. Mappie's lighting only knows
+/// about light; vision is for tabletop apps, which get it in the Universal
+/// VTT export.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "BlocksRepr")]
+pub enum Blocks {
+    #[default]
+    None,
+    /// Players can't see past it, but light goes through: hedges, curtains,
+    /// smoke.
+    Vision,
+    LightAndVision,
+}
+
+impl Blocks {
+    pub const ALL: [Blocks; 3] = [Blocks::None, Blocks::Vision, Blocks::LightAndVision];
+
+    fn light_and_vision() -> Self {
+        Self::LightAndVision
+    }
+
+    /// Whether it casts shadows.
+    pub fn light(self) -> bool {
+        self == Self::LightAndVision
+    }
+
+    /// Whether players can see past it.
+    pub fn vision(self) -> bool {
+        self != Self::None
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "Nothing",
+            Self::Vision => "Vision only",
+            Self::LightAndVision => "Light and vision",
+        }
+    }
+}
+
+/// Dungeondraft's `block_light`, and Mappie files from before vision-only
+/// blocking, say "blocks light" as true or false.
+impl From<bool> for Blocks {
+    fn from(blocks_light: bool) -> Self {
+        if blocks_light {
+            Self::LightAndVision
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// How [`Blocks`] is read: as itself, or as the older true/false.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BlocksRepr {
+    Old(bool),
+    New(BlocksName),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BlocksName {
+    None,
+    Vision,
+    LightAndVision,
+}
+
+impl From<BlocksRepr> for Blocks {
+    fn from(r: BlocksRepr) -> Self {
+        match r {
+            BlocksRepr::Old(b) => b.into(),
+            BlocksRepr::New(BlocksName::None) => Self::None,
+            BlocksRepr::New(BlocksName::Vision) => Self::Vision,
+            BlocksRepr::New(BlocksName::LightAndVision) => Self::LightAndVision,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -441,7 +520,8 @@ pub struct PathElement {
     pub fade_out: bool,
     pub grow: bool,
     pub shrink: bool,
-    pub block_light: bool,
+    #[serde(alias = "block_light")]
+    pub blocks: Blocks,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -452,7 +532,8 @@ pub struct Object {
     pub texture: AssetPath,
     pub layer: i32,
     pub shadow: bool,
-    pub block_light: bool,
+    #[serde(alias = "block_light")]
+    pub blocks: Blocks,
     pub custom_color: Option<Color>,
 }
 
@@ -621,7 +702,7 @@ mod tests {
             texture: texture.to_owned(),
             layer: 100,
             shadow: false,
-            block_light: false,
+            blocks: Blocks::None,
             custom_color: None,
         }
     }
@@ -661,5 +742,37 @@ mod tests {
         doc.note_packs(describe);
         assert_eq!(doc.packs.len(), 1);
         assert_eq!(doc.packs[0].name, "Pack A");
+    }
+
+    #[test]
+    fn blocks_reads_the_old_true_or_false() {
+        let read = |json: &str| serde_json::from_str::<Blocks>(json).unwrap();
+        assert_eq!(read("true"), Blocks::LightAndVision);
+        assert_eq!(read("false"), Blocks::None);
+        assert_eq!(read("\"vision\""), Blocks::Vision);
+        for b in Blocks::ALL {
+            assert_eq!(read(&serde_json::to_string(&b).unwrap()), b);
+        }
+    }
+
+    #[test]
+    fn old_files_with_block_light_still_load() {
+        let mut o = serde_json::to_value(object("res://a.png")).unwrap();
+        let fields = o.as_object_mut().unwrap();
+        assert!(fields.remove("blocks").is_some());
+        fields.insert("block_light".into(), true.into());
+        let back: Object = serde_json::from_value(o).unwrap();
+        assert_eq!(back.blocks, Blocks::LightAndVision);
+        let wall = serde_json::json!({
+            "id": 1, "points": [[0.0, 0.0], [1.0, 0.0]], "closed": false,
+            "texture": "", "color": "#ffffffff", "kind": 0, "joint": 1,
+            "normalize_uv": true, "shadow": false,
+        });
+        let wall: Wall = serde_json::from_value(wall).unwrap();
+        assert_eq!(
+            wall.blocks,
+            Blocks::LightAndVision,
+            "walls block by default"
+        );
     }
 }

@@ -3,7 +3,7 @@
 use glam::{UVec2, Vec2};
 use image::RgbaImage;
 use mappie_assets::AssetLibrary;
-use mappie_doc::{Color, Document, Light, Object, Tiles, Transform, Water};
+use mappie_doc::{Blocks, Color, Document, Light, Object, Tiles, Transform, Water};
 use mappie_render::headless::Headless;
 use mappie_render::{Camera, ViewOptions};
 
@@ -71,7 +71,7 @@ fn object(id: u64, at: Vec2, layer: i32) -> Object {
         texture: "res://textures/objects/nowhere.png".to_owned(),
         layer,
         shadow: false,
-        block_light: false,
+        blocks: Blocks::None,
         custom_color: None,
     }
 }

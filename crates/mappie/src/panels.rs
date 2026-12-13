@@ -82,13 +82,12 @@ impl App {
                 self.save_as();
             }
             ui.separator();
-            if item(
-                ui,
-                has_doc && self.export_job.is_none(),
-                "Export Image…",
-                "Ctrl+E",
-            ) {
-                self.open_export();
+            let can_export = has_doc && self.export_job.is_none();
+            if item(ui, can_export, "Export Image…", "Ctrl+E") {
+                self.open_export(false);
+            }
+            if item(ui, can_export, "Export for Tabletop…", "Ctrl+Shift+E") {
+                self.open_export(true);
             }
             ui.separator();
             if item(ui, true, "Asset Packs…", "") {
@@ -971,13 +970,17 @@ impl App {
                 ui.separator();
                 ui.label("Exporting…");
                 ui.spinner();
-            } else if let Some((path, when)) = &self.exported
+            } else if let Some((path, summary, when)) = &self.exported
                 && when.elapsed() < crate::app::EXPORTED_NOTICE
                 && let Some(name) = path.file_name()
             {
                 ui.separator();
-                ui.label(format!("Exported {}", name.to_string_lossy()))
-                    .on_hover_text(path.display().to_string());
+                let name = name.to_string_lossy();
+                let text = match summary.is_empty() {
+                    true => format!("Exported {name}"),
+                    false => format!("Exported {name}: {summary}"),
+                };
+                ui.label(text).on_hover_text(path.display().to_string());
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 self.message(ui);

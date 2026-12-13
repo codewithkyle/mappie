@@ -141,7 +141,7 @@ impl Portal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Color, Transform, Wall};
+    use crate::{Blocks, Color, Transform, Wall};
 
     fn level() -> Level {
         let mut level = Level::default();
@@ -155,7 +155,7 @@ mod tests {
             joint: 0,
             normalize_uv: false,
             shadow: false,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
         });
         level
     }

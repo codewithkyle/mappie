@@ -295,7 +295,7 @@ pub(crate) fn angle(v: Vec2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Color, PathElement, Pattern, Tiles, WallAttachment};
+    use crate::{Blocks, Color, PathElement, Pattern, Tiles, WallAttachment};
 
     const FLOOR: ElementRef = ElementRef {
         kind: Kind::Tiles,
@@ -336,7 +336,7 @@ mod tests {
                 joint: 0,
                 normalize_uv: false,
                 shadow: false,
-                block_light: true,
+                blocks: Blocks::LightAndVision,
             }],
             portals: vec![Portal {
                 id: 3,
@@ -451,7 +451,7 @@ mod tests {
                 fade_out: false,
                 grow: false,
                 shrink: false,
-                block_light: false,
+                blocks: Blocks::None,
             }],
             ..Default::default()
         }

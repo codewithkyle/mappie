@@ -18,6 +18,7 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
                 ("Ctrl+E", "Export an image"),
+                ("Ctrl+Shift+E", "Export for a tabletop app"),
                 ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                 ("Ctrl+C / Ctrl+X", "Copy / cut the selection"),
                 ("Ctrl+V", "Paste under the mouse"),

@@ -352,7 +352,7 @@ mod tests {
             texture: "ring".into(),
             layer,
             shadow: false,
-            block_light: false,
+            blocks: mappie_doc::Blocks::None,
             custom_color: None,
         }
     }

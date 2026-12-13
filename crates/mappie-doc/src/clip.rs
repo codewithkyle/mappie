@@ -443,7 +443,7 @@ impl Prefab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Color, Transform, WallAttachment};
+    use crate::{Blocks, Color, Transform, WallAttachment};
 
     fn doc() -> Document {
         let mut doc = Document::new(20, 20);
@@ -462,7 +462,7 @@ mod tests {
             joint: 1,
             normalize_uv: true,
             shadow: false,
-            block_light: true,
+            blocks: Blocks::LightAndVision,
         }
     }
 
@@ -496,7 +496,7 @@ mod tests {
             texture: "res://packs/FURN/textures/objects/bed.png".into(),
             layer,
             shadow: true,
-            block_light: false,
+            blocks: Blocks::None,
             custom_color: None,
         }
     }

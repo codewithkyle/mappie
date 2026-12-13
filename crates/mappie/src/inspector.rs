@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use mappie_doc::edit::{Element, Kind};
-use mappie_doc::{Color, Transform};
+use mappie_doc::{Blocks, Color, Transform};
 
 use crate::theme;
 
@@ -123,9 +123,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 ui.label("Shadow");
                 n.note(ui.checkbox(&mut o.shadow, ""), "Edit shadow");
                 ui.end_row();
-                ui.label("Blocks light");
-                n.note(ui.checkbox(&mut o.block_light, ""), "Edit light blocking");
-                ui.end_row();
+                blocks_row(ui, &mut o.blocks, &mut n);
             }
             Element::Tiles(t) => {
                 ui.label("Tint");
@@ -138,9 +136,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 ui.end_row();
             }
             Element::Wall(w) => {
-                ui.label("Blocks light");
-                n.note(ui.checkbox(&mut w.block_light, ""), "Edit light blocking");
-                ui.end_row();
+                blocks_row(ui, &mut w.blocks, &mut n);
             }
             Element::Portal(p) => {
                 // Ones in walls go where their wall says; drag to slide them.
@@ -169,9 +165,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                     "Edit width",
                 );
                 ui.end_row();
-                ui.label("Blocks light");
-                n.note(ui.checkbox(&mut p.block_light, ""), "Edit light blocking");
-                ui.end_row();
+                blocks_row(ui, &mut p.blocks, &mut n);
             }
             Element::Pattern(p) => {
                 position(ui, &mut p.transform.position, cell, &mut n);
@@ -197,12 +191,64 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
     n.edit.map(|(label, merge)| (out, label, merge))
 }
 
+/// The undo label for changing what something blocks.
+pub const BLOCKS_UNDO: &str = "Edit blocking";
+
+/// The "Blocks" row of a form.
+fn blocks_row(ui: &mut egui::Ui, blocks: &mut Blocks, n: &mut Notes) {
+    let label = ui.label("Blocks");
+    if let Some(b) = blocks_ui(ui, "blocks", Some(*blocks), label.id) {
+        *blocks = b;
+        n.edit = Some((BLOCKS_UNDO, false));
+    }
+    ui.end_row();
+}
+
+/// A dropdown of what something blocks: nothing, vision only, or light and
+/// vision. `None` shows as mixed, for a group that doesn't agree. Returns
+/// the choice when one is made. `label` names it for screen readers.
+pub fn blocks_ui(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: Option<Blocks>,
+    label: egui::Id,
+) -> Option<Blocks> {
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(current.map_or("Mixed", Blocks::name))
+        .show_ui(ui, |ui| {
+            for b in Blocks::ALL {
+                if ui.selectable_label(current == Some(b), b.name()).clicked() && current != Some(b)
+                {
+                    chosen = Some(b);
+                }
+            }
+        })
+        .response
+        .labelled_by(label)
+        .on_hover_text(
+            "Light and vision: casts shadows, and players can't see past it.\n\
+             Vision only: light goes through, but players can't see past it \
+             in tabletop apps.",
+        );
+    chosen
+}
+
+/// What `e` blocks, if it's something that can block.
+fn blocks_of(e: &mut Element) -> Option<&mut Blocks> {
+    match e {
+        Element::Object(o) => Some(&mut o.blocks),
+        Element::Path(p) => Some(&mut p.blocks),
+        Element::Wall(w) => Some(&mut w.blocks),
+        _ => None,
+    }
+}
+
 /// An on/off setting that a group of elements can share.
 #[derive(Clone, Copy)]
 enum Toggle {
     Flipped,
     Shadow,
-    BlocksLight,
     Closed,
 }
 
@@ -210,10 +256,9 @@ impl Toggle {
     /// The toggles elements of `kind` have, in inspector order.
     fn of(kind: Kind) -> &'static [Toggle] {
         match kind {
-            Kind::Object => &[Toggle::Flipped, Toggle::Shadow, Toggle::BlocksLight],
-            Kind::Path | Kind::Wall => &[Toggle::BlocksLight],
+            Kind::Object => &[Toggle::Flipped, Toggle::Shadow],
             Kind::Portal => &[Toggle::Closed],
-            Kind::Tiles | Kind::Pattern | Kind::Light => &[],
+            Kind::Path | Kind::Wall | Kind::Tiles | Kind::Pattern | Kind::Light => &[],
         }
     }
 
@@ -221,7 +266,6 @@ impl Toggle {
         match self {
             Toggle::Flipped => "Flipped",
             Toggle::Shadow => "Shadow",
-            Toggle::BlocksLight => "Blocks light",
             Toggle::Closed => "Closed",
         }
     }
@@ -230,7 +274,6 @@ impl Toggle {
         match self {
             Toggle::Flipped => "Flip",
             Toggle::Shadow => "Edit shadow",
-            Toggle::BlocksLight => "Edit light blocking",
             Toggle::Closed => "Edit closed",
         }
     }
@@ -239,18 +282,16 @@ impl Toggle {
         match (self, e) {
             (Toggle::Flipped, Element::Object(o)) => Some(&mut o.mirror),
             (Toggle::Shadow, Element::Object(o)) => Some(&mut o.shadow),
-            (Toggle::BlocksLight, Element::Object(o)) => Some(&mut o.block_light),
-            (Toggle::BlocksLight, Element::Path(p)) => Some(&mut p.block_light),
-            (Toggle::BlocksLight, Element::Wall(w)) => Some(&mut w.block_light),
             (Toggle::Closed, Element::Portal(p)) => Some(&mut p.closed),
             _ => None,
         }
     }
 }
 
-/// Shows the toggles a group of elements of the same kind share. A toggle
-/// that's on for only some of them shows as mixed; clicking it sets it for
-/// all. Returns the edited copies and the undo label.
+/// Shows the toggles a group of elements of the same kind share, and what
+/// they block. A toggle that's on for only some of them shows as mixed;
+/// clicking it sets it for all. Returns the edited copies and the undo
+/// label.
 pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &'static str)> {
     let kind = group.first()?.kind();
     if group.iter().any(|e| e.kind() != kind) {
@@ -278,6 +319,21 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
                     }
                 }
                 edited = Some((copies, toggle.undo_label()));
+            }
+            ui.end_row();
+        }
+        let mut copies = group.to_vec();
+        let mut all = copies.iter_mut().filter_map(blocks_of).map(|b| *b);
+        if let Some(first) = all.next() {
+            let shared = all.all(|b| b == first).then_some(first);
+            let label = ui.label("Blocks");
+            if let Some(b) = blocks_ui(ui, "group blocks", shared, label.id) {
+                for e in &mut copies {
+                    if let Some(v) = blocks_of(e) {
+                        *v = b;
+                    }
+                }
+                edited = Some((copies, BLOCKS_UNDO));
             }
             ui.end_row();
         }
@@ -372,7 +428,7 @@ mod tests {
             fade_out: false,
             grow: false,
             shrink: false,
-            block_light: false,
+            blocks: Blocks::None,
         })
     }
 
@@ -404,7 +460,7 @@ mod tests {
     use egui_kittest::kittest::Queryable;
     use mappie_doc::Wall;
 
-    fn wall(id: u64, block_light: bool) -> Element {
+    fn wall(id: u64, blocks: Blocks) -> Element {
         Element::Wall(Wall {
             id,
             points: vec![glam::Vec2::ZERO, glam::Vec2::X],
@@ -415,37 +471,61 @@ mod tests {
             joint: 0,
             normalize_uv: false,
             shadow: false,
-            block_light,
+            blocks,
         })
     }
 
-    fn blocking(group: &[Element]) -> Vec<bool> {
+    fn blocking(group: &[Element]) -> Vec<Blocks> {
         group
             .iter()
-            .map(|e| matches!(e, Element::Wall(w) if w.block_light))
+            .filter_map(|e| match e {
+                Element::Wall(w) => Some(w.blocks),
+                _ => None,
+            })
             .collect()
     }
 
     #[test]
-    fn mixed_toggle_sets_the_whole_group() {
-        let group = vec![wall(1, true), wall(2, false), wall(3, true)];
+    fn mixed_blocking_sets_the_whole_group() {
+        use Blocks::*;
+        let group = vec![wall(1, LightAndVision), wall(2, None), wall(3, Vision)];
         let mut h = Harness::new_ui_state(
             |ui, group: &mut Vec<Element>| {
                 if let Some((edited, label)) = group_ui(ui, group) {
-                    assert_eq!(label, "Edit light blocking");
+                    assert_eq!(label, BLOCKS_UNDO);
                     *group = edited;
                 }
             },
             group,
         );
-        h.get_by_role_and_label(Role::CheckBox, "Blocks light")
-            .click();
+        h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
         h.run();
-        assert_eq!(blocking(h.state()), [true, true, true]);
-        h.get_by_role_and_label(Role::CheckBox, "Blocks light")
-            .click();
+        h.get_by_label("Vision only").click();
         h.run();
-        assert_eq!(blocking(h.state()), [false, false, false]);
+        assert_eq!(blocking(h.state()), [Vision, Vision, Vision]);
+        h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
+        h.run();
+        h.get_by_label("Nothing").click();
+        h.run();
+        assert_eq!(blocking(h.state()), [None, None, None]);
+    }
+
+    #[test]
+    fn one_element_chooses_what_it_blocks() {
+        let mut h = Harness::new_ui_state(
+            |ui, e: &mut Element| {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0) {
+                    assert_eq!(label, BLOCKS_UNDO);
+                    *e = edited;
+                }
+            },
+            wall(1, Blocks::LightAndVision),
+        );
+        h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
+        h.run();
+        h.get_by_label("Vision only").click();
+        h.run();
+        assert_eq!(blocking(&[h.state().clone()]), [Blocks::Vision]);
     }
 
     #[test]
@@ -457,12 +537,12 @@ mod tests {
             texture: "crate".into(),
             layer: 100,
             shadow: false,
-            block_light: false,
+            blocks: Blocks::None,
             custom_color: None,
         });
         let h = Harness::new_ui(|ui| {
-            assert!(group_ui(ui, &[wall(1, true), object.clone()]).is_none());
+            assert!(group_ui(ui, &[wall(1, Blocks::None), object.clone()]).is_none());
         });
-        assert!(h.query_by_label("Blocks light").is_none());
+        assert!(h.query_by_label("Blocks").is_none());
     }
 }
