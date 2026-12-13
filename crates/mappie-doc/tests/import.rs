@@ -102,6 +102,26 @@ fn bad_terrain_size_is_dropped_with_warning() {
 }
 
 #[test]
+fn unused_empty_terrain_slots_are_left_out() {
+    // Slot 3 has no texture and isn't painted; slot 4 has none but is.
+    let json = MINI.replace(
+        "PoolByteArray( 255 )",
+        &format!("PoolByteArray( {} )", vec!["200, 50, 0, 5"; 32].join(", ")),
+    );
+    let (doc, _) = import_dungeondraft(&DdMap::from_slice(json.as_bytes()).unwrap(), "mini");
+    let terrain = doc.levels[0].terrain.as_ref().unwrap();
+    assert_eq!(
+        terrain.slots,
+        [
+            Some("res://t/a.png".to_owned()),
+            Some("res://t/b.png".to_owned()),
+            None
+        ]
+    );
+    assert_eq!(terrain.weights[..6], [200, 50, 5, 200, 50, 5]);
+}
+
+#[test]
 fn save_load_round_trip() {
     let json = MINI.replace(
         "PoolByteArray( 255 )",

@@ -16,13 +16,24 @@ pub(crate) const MAX_SIDE: u32 = 1000;
 /// What each of [`STARTING_TEXTURES`] is called.
 const GROUND_NAMES: [&str; 4] = ["Grass", "Dirt", "Gravel", "Sand"];
 
+/// What covers a new map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ground {
+    /// No terrain at all.
+    None,
+    /// One terrain layer without a texture, to give one later.
+    #[default]
+    Untextured,
+    /// One terrain layer of this one of [`STARTING_TEXTURES`].
+    Texture(usize),
+}
+
 /// What the new map will be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewMap {
     pub width: u32,
     pub height: u32,
-    /// Which of [`STARTING_TEXTURES`] covers the map, if any.
-    pub ground: Option<usize>,
+    pub ground: Ground,
 }
 
 impl Default for NewMap {
@@ -30,7 +41,7 @@ impl Default for NewMap {
         Self {
             width: 20,
             height: 20,
-            ground: Some(0),
+            ground: Ground::default(),
         }
     }
 }
@@ -48,27 +59,34 @@ impl NewMap {
                 ui.end_row();
             }
         });
-        if !has_ground(assets) {
-            return;
-        }
         theme::section(ui, "Ground");
         ui.horizontal(|ui| {
-            for (i, (path, name)) in STARTING_TEXTURES.iter().zip(GROUND_NAMES).enumerate() {
+            choice(ui, "Untextured", |ui| {
+                let on = self.ground == Ground::Untextured;
+                if browser::blank_cell(ui, icon::SQUARE, "Untextured", on)
+                    .on_hover_text("Start with terrain and choose its texture later")
+                    .clicked()
+                {
+                    self.ground = Ground::Untextured;
+                }
+            });
+            let textures = STARTING_TEXTURES.iter().zip(GROUND_NAMES);
+            for (i, (path, name)) in textures.enumerate().filter(|_| has_ground(assets)) {
                 choice(ui, name, |ui| {
-                    let cell =
-                        browser::cell(ui, path, name, Form::Swatch, thumbs, self.ground == Some(i));
+                    let on = self.ground == Ground::Texture(i);
+                    let cell = browser::cell(ui, path, name, Form::Swatch, thumbs, on);
                     if cell.clicked() {
-                        self.ground = Some(i);
+                        self.ground = Ground::Texture(i);
                     }
                 });
             }
             choice(ui, "None", |ui| {
-                let on = self.ground.is_none();
+                let on = self.ground == Ground::None;
                 if browser::blank_cell(ui, icon::PROHIBIT, "No ground", on)
                     .on_hover_text("Start with no terrain")
                     .clicked()
                 {
-                    self.ground = None;
+                    self.ground = Ground::None;
                 }
             });
         });
@@ -76,11 +94,12 @@ impl NewMap {
 
     fn document(&self, assets: &AssetLibrary) -> Document {
         let mut doc = Document::new(self.width, self.height);
-        if let Some(ground) = self.ground.filter(|_| has_ground(assets)) {
-            let mut slots = STARTING_TEXTURES.map(|p| Some(p.to_owned())).to_vec();
-            slots.swap(0, ground);
-            doc.levels[0].terrain = Some(Terrain::new(&doc.grid, slots));
-        }
+        let texture = match self.ground {
+            Ground::None => return doc,
+            Ground::Texture(i) if has_ground(assets) => Some(STARTING_TEXTURES[i].to_owned()),
+            _ => None,
+        };
+        doc.levels[0].terrain = Some(Terrain::new(&doc.grid, vec![texture]));
         doc
     }
 }

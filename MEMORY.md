@@ -161,7 +161,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Preview: range circle plus the light's own texture tinted by its colour. Drawn with vertex alpha 0 so egui adds it instead of painting a black square. It's only an approximation; the real lighting updates on placing.
 
 18. **Terrain tool.** Tools now include Terrain (T). `mappie/src/terrain.rs` (tool) and `mappie-doc/src/terrain.rs` (brush, undo).
-   - Panel: the level's textures as rows (click or keys 1-4 chooses which to paint), Smooth blending, then Radius (cells), Strength, Softness, then a browser (`Catalog::new(lib, "terrain")`, 2,381 with the samples). Clicking in the browser replaces the chosen slot's texture everywhere it's painted, unless that texture is already in a slot, which just selects that slot. "Terrain on" turns terrain off, or adds it to a level without any (built-in grass, dirt, gravel, sand).
+   - Panel: the level's textures as rows (click or keys 1-4 chooses which to paint), Smooth blending, then Radius (cells), Strength, Softness, then a browser (`Catalog::new(lib, "terrain")`, 2,381 with the samples). Clicking in the browser replaces the chosen slot's texture everywhere it's painted, unless that texture is already in a slot, which just selects that slot. "Terrain on" turns terrain off, or adds it to a level without any. **Superseded by item 25** (layers).
    - Painting: press paints at once (not after a drag threshold). `[` / `]` resize, Alt+click picks the strongest texture under the cursor, Esc takes back a stroke in progress. Press and drag don't work while terrain is off or the slot is empty.
    - **`Stroke`:** each sample keeps the most coverage the brush has given it and blends from a snapshot taken when the stroke began, so overlap and frame rate don't change the result; a new stroke is what builds up. The brush runs along the segment between frames, so fast drags leave no gaps. Sample weights in the samples total about 254-255, so no normalising.
    - **Undo:** `Edit` has an optional `TerrainChange`: `Painted` keeps only the bounding box of the stroke, `Replaced` keeps the whole terrain (for the rare settings/texture changes).
@@ -216,6 +216,13 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Change artwork:** a button in the Selected section showing the current art, for walls or paths (one or many, all of one kind), in any tool. It opens a floating menu (`panels::art_menu`, an egui `Popup`) with the shared `room::picker`; **the user rejected a list inside the Properties panel**. Choosing applies and closes; Esc or clicking away only closes (`art_was_open` makes that frame count as modal so the map doesn't react). A path whose width equals its old art's height takes the new art's height; a custom width stays (`inspector::with_art`). **Floors** (`Tiles`) offer it too, as a thumbnail grid of simple tilesets (the room tool's list); only the tileset changes, so outline, origin, tint and the room's wall stay. Portals, objects and patterns don't offer it yet.
    - **Point editing covers paths** (`points.rs`). `rings` gives world-space points, converting through the path's transform; writes go back through `stored`. Adding a point follows the drawn curve (`select.rs::curve_of`), not the straight line between points. Path points move freely and only snap with Ctrl, unlike walls and floors, because paths are drawn freehand.
 
+25. **Terrain layers** (the user's rework of item 18). Terrain is any number of layers (`MAX_SLOTS` = 64 in `mappie-doc/src/terrain.rs`), not DD's 4 or 8. Mappie only saves `.mappie`, so nothing has to fit DD.
+   - **Starts with one untextured layer** (`None` slot, drawn mid-gray, shown in the list with a gray swatch): "Terrain on" for a level without terrain, and New Map's default ground. New Map's Ground choices are Untextured (default, works without DD), Grass/Dirt/Gravel/Sand (one layer of it, only with DD's assets), None (no terrain).
+   - **Asset column:** "Layers" with + (adds an untextured layer at the end and chooses it) and trash (removes the chosen layer; disabled at one layer; also right-click a row). Rows are click to choose, **drag to reorder** (egui DnD payload `LayerDrag`, a drop line in the nearest gap, the list scrolls near its edges). The list scrolls past 45% of the column. Below it the browser: "Swap X for" or "Pick a texture for this layer". Keys 1-9 choose the first nine. Untextured layers can be painted.
+   - **Model:** `Terrain::add_slot` / `remove_slot` / `move_slot` re-interleave the weights. Moving carries the paint with the layer. Removing gives its weight to the layers it was mixed with, in proportion, and where nothing else was, to the first layer left. Order doesn't change how terrain looks (weights are normalized; painting replaces), it's for the user's organizing. Each change is one `TerrainChange::Replaced` undo step.
+   - **Import** drops DD slots with no texture and no weight, so a 4-slot map using two shows two layers. 8-slot maps now draw all eight.
+   - **Renderer** (`mappie-render/src/terrain.rs`, `shaders/terrain.wgsl`): all slot textures in one `texture_2d_array`, each resampled (bilinear, wrapping round the edges so it still tiles) to one square side = the biggest texture's, max 2048, halved until all layers fit in 512 MB. The uniform holds each slot's real size, which is its repeat in world units. Weights are a `texture_2d_array` of RGBA8 layers, four slots each (`Terrain::rgba(grid, region, group)`). The shader loops over the slots and skips zero-weight ones with `textureSampleGrad`. `LayerCache` keeps decoded images and built layers so a change doesn't redo them. Outpost renders as before except ~1,200 pixels along the lava edge (its 584×574 texture is resampled now).
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers
@@ -242,7 +249,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 - **Terrain:**
   - The splat map is one global RGBA image of (w·4)×(h·4), one channel per slot.
   - **Terrain textures store height in alpha.** `smooth_blending: false` means height blending.
-  - 8-slot terrain is not handled yet.
+  - 8-slot terrain (`expand_slots`) imports with all eight.
 - **Portals:**
   - Portals in walls are nested inside the wall, with `position`, `direction`, `radius`, `point_index`, `wall_id` and `wall_distance`.
   - `wall_distance` is a fractional *segment index*: the integer part is the segment, the fraction is the position within it.
@@ -320,7 +327,6 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 - **Not drawn yet:**
   - Smart tilesets.
   - Caves, water, roofs, text, shapes.
-  - 8-slot terrain.
   - Wall end caps.
   - `wall_shadow`.
 - **Cosmetic:**
@@ -332,7 +338,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - One bounce only.
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
-- **Terrain limits:** only the first 4 slots of an 8-slot map can be seen or chosen. The brush is limited by the 4-samples-per-cell weights, as in DD.
+- **Terrain limits:** at most 64 layers. Different-sized textures are resampled to one layer size, so ones smaller than the biggest are slightly softened. The brush is limited by the 4-samples-per-cell weights, as in DD.
 - **Editing limits:** no tool yet for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). Object scatter uses one asset at a time. Points of tiles, walls and paths can be edited, but not of patterns, and there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
 
 ## Next up
@@ -364,7 +370,7 @@ Ask the user which tools matter most before going deep. The original plan was "e
 
 ## Roadmap after that
 
-- Fidelity: smart tilesets (work out the sheet layout from pack assets and DD behaviour), caves, water, 8-slot terrain, wall end caps, `normalize_uv` phase, `wall_shadow`.
+- Fidelity: smart tilesets (work out the sheet layout from pack assets and DD behaviour), caves, water, wall end caps, `normalize_uv` phase, `wall_shadow`.
 - Lighting extras: per-light softness, multiple bounces.
 - Export: Universal VTT is probably wanted; ask first.
 - Performance on big maps: more objects, lazy texture loading, texture memory limits.

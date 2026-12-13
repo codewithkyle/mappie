@@ -157,6 +157,16 @@ pub fn choice(
     response
 }
 
+/// Where a row in `rect` shows its picture.
+pub fn picture_rect(rect: Rect, form: Form) -> Rect {
+    let inner = rect.shrink(PADDING);
+    let width = match form {
+        Form::Strip => inner.height() * crate::thumbs::STRIP_ASPECT as f32,
+        _ => inner.height(),
+    };
+    inner.with_max_x(inner.left() + width)
+}
+
 /// Draws a row's picture, if it has one, and its name.
 fn contents(
     ui: &Ui,
@@ -167,12 +177,8 @@ fn contents(
     thumbs: &mut Thumbnails,
     on: bool,
 ) {
-    let inner = rect.shrink(PADDING);
-    let width = match form {
-        Form::Strip => inner.height() * crate::thumbs::STRIP_ASPECT as f32,
-        _ => inner.height(),
-    };
-    let (image, text) = inner.split_left_right_at_x(inner.left() + width);
+    let image = picture_rect(rect, form);
+    let text = rect.shrink(PADDING).with_min_x(image.right());
     if !path.is_empty() {
         picture(ui, image, path, form, thumbs);
     }

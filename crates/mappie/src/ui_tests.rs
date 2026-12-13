@@ -955,7 +955,7 @@ fn terrain_tool_paints_and_undoes() {
     let doc = &app.doc.as_ref().unwrap().doc;
     let terrain = doc.levels[app.level].terrain.as_ref().unwrap();
     let mid = view.to_world(from + (to - from) * 0.5);
-    assert_eq!(terrain.strongest_slot(&doc.grid, mid, 4), Some(3));
+    assert_eq!(terrain.strongest_slot(&doc.grid, mid), Some(3));
     h.hover_at(Pos2::new(1390.0, 12.0));
     h.run_steps(3);
     shot(&mut h, "22-terrain-painted");
@@ -1034,7 +1034,7 @@ fn terrain_tool_paints_and_undoes() {
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(enabled(&h), Some(true));
 
-    // A level with no terrain gets the built-in textures when it's turned on.
+    // A level with no terrain gets one untextured layer when it's turned on.
     let app = h.state_mut();
     let level = app.level;
     app.doc.as_mut().unwrap().doc.levels[level].terrain = None;
@@ -1042,16 +1042,132 @@ fn terrain_tool_paints_and_undoes() {
     h.get_by_label("Terrain on").click();
     h.run_steps(3);
     assert_eq!(enabled(&h), Some(true));
-    assert_eq!(
-        slots(&h)[0].as_deref(),
-        Some("res://textures/terrain/terrain_grass.png")
-    );
-    let blank = weights(&h);
-    drag(&mut h, from, to);
-    assert_ne!(weights(&h), blank);
+    assert_eq!(slots(&h), [None]);
+    assert_eq!(h.state().terrain.slot, 0);
     h.hover_at(Pos2::new(1390.0, 12.0));
     h.run_steps(3);
     shot(&mut h, "25-terrain-new");
+}
+
+/// The terrain of the level showing.
+fn terrain_of(h: &Harness<App>) -> mappie_doc::Terrain {
+    let app = h.state();
+    let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+    level.terrain.clone().unwrap()
+}
+
+/// Searches the terrain browser and clicks the first match, once its
+/// swatch has loaded. Returns its path and name.
+fn pick_terrain(h: &mut Harness<App>, query: &str) -> (String, String) {
+    h.state_mut().terrain.browser.set_query(query);
+    h.run_steps(3);
+    let app = h.state_mut();
+    let catalog = app.terrain_catalog.as_ref().unwrap();
+    let first = app.terrain.browser.matches(catalog)[0] as usize;
+    let asset = &catalog.assets[first];
+    let (path, name) = (asset.path.clone(), asset.name.clone());
+    wait_until(h, |app| app.thumbs.picture(&path, Form::Swatch).is_some());
+    h.run_steps(2);
+    // The browser is below the list of layers, which may show the same name.
+    let lowest = h
+        .query_all_by_label(&name)
+        .map(|n| n.rect())
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap();
+    click(h, lowest.center(), Modifiers::NONE);
+    h.run_steps(2);
+    (path, name)
+}
+
+/// Where the row of the list of layers named `name` is.
+fn layer_row(h: &Harness<App>, name: &str) -> egui::Rect {
+    h.query_all_by_label(name)
+        .map(|n| n.rect())
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap()
+}
+
+#[test]
+fn terrain_layers_can_be_added_moved_and_removed() {
+    let Some(mut h) = bare_app() else { return };
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    // New maps start with one untextured layer.
+    assert_eq!(terrain_of(&h).slots, [None]);
+    key(&mut h, Modifiers::NONE, Key::T);
+    wait_until(&mut h, |app| app.terrain_catalog.is_some());
+    h.run_steps(2);
+
+    // Its texture can be chosen.
+    let (sand, sand_name) = pick_terrain(&mut h, "sand");
+    assert_eq!(terrain_of(&h).slots, [Some(sand.clone())]);
+
+    // Layers can be added, more than Dungeondraft's four or eight.
+    for _ in 0..9 {
+        button(&mut h, "Add layer");
+    }
+    assert_eq!(terrain_of(&h).slots.len(), 10);
+    assert_eq!(h.state().terrain.slot, 9);
+    let (dirt, dirt_name) = pick_terrain(&mut h, "dirt");
+    assert_eq!(terrain_of(&h).slots[9], Some(dirt.clone()));
+    assert!(terrain_of(&h).slots[1..9].iter().all(Option::is_none));
+
+    // The tenth layer paints and shows.
+    let (from, to) = (Pos2::new(650.0, 300.0), Pos2::new(1000.0, 500.0));
+    drag(&mut h, from, to);
+    let view = h.state().viewport.last_view.unwrap();
+    let mid = view.to_world(from + (to - from) * 0.5);
+    let grid = h.state().doc.as_ref().unwrap().doc.grid.clone();
+    assert_eq!(terrain_of(&h).strongest_slot(&grid, mid), Some(9));
+    assert!(h.state().doc.as_ref().unwrap().report.failed.is_empty());
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "terrain-ten-layers");
+
+    // Dragging a layer's row moves it, along with what's painted with it.
+    let dirt_row = layer_row(&h, &dirt_name);
+    let sand_row = layer_row(&h, &sand_name);
+    let (from, to) = (
+        dirt_row.center(),
+        sand_row.center_top() + egui::vec2(0.0, 3.0),
+    );
+    h.hover_at(from);
+    h.step();
+    press(&h, from, true, Modifiers::NONE);
+    for i in 1..=8 {
+        h.hover_at(from + (to - from) * (i as f32 / 8.0));
+        h.step();
+    }
+    // Nothing moves until it's let go.
+    assert_eq!(terrain_of(&h).slots[9], Some(dirt.clone()));
+    shot(&mut h, "terrain-layer-dragging");
+    press(&h, to, false, Modifiers::NONE);
+    h.run_steps(2);
+    let moved = terrain_of(&h);
+    assert_eq!(moved.slots[0], Some(dirt.clone()));
+    assert_eq!(moved.slots[1], Some(sand.clone()));
+    assert_eq!(moved.strongest_slot(&grid, mid), Some(0));
+    assert_eq!(h.state().terrain.slot, 0);
+    shot(&mut h, "terrain-layer-moved");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(terrain_of(&h).slots[9], Some(dirt.clone()));
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(terrain_of(&h).slots[0], Some(dirt.clone()));
+
+    // Removing it gives the ground it covered to the first layer left.
+    button(&mut h, "Remove layer");
+    let removed = terrain_of(&h);
+    assert_eq!(removed.slots.len(), 9);
+    assert_eq!(removed.slots[0], Some(sand.clone()));
+    assert_eq!(removed.strongest_slot(&grid, mid), Some(0));
+    assert!(removed.weights.chunks(9).all(|w| w[0] == 255));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(terrain_of(&h).slots[0], Some(dirt));
+
+    // Keys choose the first nine.
+    key(&mut h, Modifiers::NONE, Key::Num3);
+    assert_eq!(h.state().terrain.slot, 2);
 }
 
 #[test]
@@ -1539,7 +1655,7 @@ fn a_new_map_starts_untitled_and_clean() {
 #[test]
 fn a_map_can_start_with_no_ground() {
     let Some(mut h) = bare_app() else { return };
-    h.state_mut().new_map.ground = None;
+    h.state_mut().new_map.ground = crate::new_map::Ground::None;
     h.state_mut().open_new_map();
     h.run_steps(3);
     button(&mut h, "Create");
@@ -1695,7 +1811,7 @@ fn the_map_grows_and_shrinks_on_any_side() {
     assert_eq!(doc.levels[0].objects.len(), 1);
     assert_eq!(doc.levels[0].objects[0].transform.position.y, 256.0 * 3.0);
     let terrain = doc.levels[0].terrain.as_ref().unwrap();
-    assert_eq!(terrain.weights.len(), 14 * 21 * 16 * 4);
+    assert_eq!(terrain.weights.len(), 14 * 21 * 16);
     assert!(app.is_dirty());
     shot(&mut h, "resize-done");
 
@@ -1991,10 +2107,12 @@ fn without_dungeondraft_a_map_can_still_be_started() {
     });
     assert!(h.query_by_label_contains("aren't set up yet").is_some());
     button(&mut h, "New Map…");
-    assert!(h.query_by_label("Ground").is_none());
+    // Dungeondraft's grounds aren't there, but an untextured one is.
+    assert!(h.query_by_label("Grass").is_none());
+    assert!(h.query_all_by_label("Untextured").next().is_some());
     button(&mut h, "Create");
     let open = h.state().doc.as_ref().unwrap();
-    assert!(open.doc.levels[0].terrain.is_none());
+    assert_eq!(open.doc.levels[0].terrain.as_ref().unwrap().slots, [None]);
     h.run_steps(2);
 }
 

@@ -374,13 +374,28 @@ impl Importer {
                 keys.join(", ")
             ));
         }
-        Some(Terrain {
+        let mut terrain = Terrain {
             enabled: t.enabled,
             smooth_blending: t.smooth_blending,
             slots,
             samples_per_cell,
             weights: t.splat.clone(),
-        })
+        };
+        // Dungeondraft always has 4 or 8 slots; Mappie only keeps the ones in use.
+        for i in (0..terrain.slots.len()).rev() {
+            let channels = terrain.slots.len();
+            let unused = terrain.slots[i].is_none()
+                && terrain
+                    .weights
+                    .iter()
+                    .skip(i)
+                    .step_by(channels)
+                    .all(|&w| w == 0);
+            if unused {
+                terrain.remove_slot(i);
+            }
+        }
+        Some(terrain)
     }
 }
 

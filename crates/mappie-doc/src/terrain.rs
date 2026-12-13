@@ -9,6 +9,9 @@ use crate::{AssetPath, Grid, Level, Terrain};
 const SAMPLES_PER_CELL: u32 = 4;
 /// A sample that's all one texture has this weight for it.
 const FULL: u8 = 255;
+/// The most textures terrain can blend. Each one costs a byte per sample
+/// and a layer on the GPU, so there has to be some limit.
+pub const MAX_SLOTS: usize = 64;
 
 /// A rectangle of weight samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,17 +106,94 @@ impl Terrain {
         }
     }
 
-    /// The first four weights of each sample in `region`, for a texture.
-    /// Slots past the fourth aren't drawn yet.
-    pub fn rgba(&self, grid: &Grid, region: Region) -> Vec<u8> {
+    /// How many four-channel images the weights take.
+    pub fn groups(&self) -> usize {
+        self.channels().div_ceil(4)
+    }
+
+    /// Weights `4 * group` to `4 * group + 3` of each sample in `region`,
+    /// for a texture. Slots past the last are 0.
+    pub fn rgba(&self, grid: &Grid, region: Region, group: usize) -> Vec<u8> {
+        let first = group * 4;
         self.rows(self.size(grid).x, region)
             .flat_map(|r| self.weights[r].chunks_exact(self.channels()))
-            .flat_map(|px| std::array::from_fn::<u8, 4, _>(|i| px.get(i).copied().unwrap_or(0)))
+            .flat_map(|px| {
+                std::array::from_fn::<u8, 4, _>(|i| px.get(first + i).copied().unwrap_or(0))
+            })
             .collect()
     }
 
-    /// The slot with the most weight at `p`, of the first `limit`.
-    pub fn strongest_slot(&self, grid: &Grid, p: Vec2, limit: usize) -> Option<usize> {
+    /// Adds a slot after the others, painted nowhere yet.
+    pub fn add_slot(&mut self, texture: Option<AssetPath>) {
+        let old = self.channels();
+        let had_none = self.slots.is_empty();
+        self.slots.push(texture);
+        if had_none {
+            // The weights already had a channel for it.
+            return;
+        }
+        let new = self.channels();
+        let mut weights = Vec::with_capacity(self.weights.len() / old * new);
+        for sample in self.weights.chunks_exact(old) {
+            weights.extend_from_slice(sample);
+            weights.resize(weights.len() + new - old, 0);
+        }
+        self.weights = weights;
+    }
+
+    /// Takes slot `index` away. Where it was painted, the others share its
+    /// weight as they're already mixed there; where nothing else was, the
+    /// first slot left takes over. The last slot can't be removed.
+    pub fn remove_slot(&mut self, index: usize) {
+        let old = self.channels();
+        if self.slots.len() < 2 || index >= self.slots.len() {
+            return;
+        }
+        self.slots.remove(index);
+        let mut weights = Vec::with_capacity(self.weights.len() / old * (old - 1));
+        for sample in self.weights.chunks_exact(old) {
+            let gone = u32::from(sample[index]);
+            let start = weights.len();
+            weights.extend(
+                sample
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != index)
+                    .map(|(_, &w)| w),
+            );
+            let rest = &mut weights[start..];
+            let left: u32 = rest.iter().map(|&w| u32::from(w)).sum();
+            if left == 0 {
+                rest[0] = gone as u8;
+            } else if gone > 0 {
+                for w in rest {
+                    let share = u32::from(*w) * (left + gone) / left;
+                    *w = share.min(u32::from(FULL)) as u8;
+                }
+            }
+        }
+        self.weights = weights;
+    }
+
+    /// Moves slot `from` to `to`, along with where it's painted.
+    pub fn move_slot(&mut self, from: usize, to: usize) {
+        let channels = self.channels();
+        if from >= self.slots.len() || to >= self.slots.len() || from == to {
+            return;
+        }
+        let slot = self.slots.remove(from);
+        self.slots.insert(to, slot);
+        for sample in self.weights.chunks_exact_mut(channels) {
+            if from < to {
+                sample[from..=to].rotate_left(1);
+            } else {
+                sample[to..=from].rotate_right(1);
+            }
+        }
+    }
+
+    /// The slot with the most weight at `p`.
+    pub fn strongest_slot(&self, grid: &Grid, p: Vec2) -> Option<usize> {
         let size = self.size(grid);
         let at = (p / sample_spacing(self, grid)).floor();
         if at.min_element() < 0.0 || at.x >= size.x as f32 || at.y >= size.y as f32 {
@@ -121,7 +201,7 @@ impl Terrain {
         }
         let start = (at.y as usize * size.x as usize + at.x as usize) * self.channels();
         let sample = self.weights.get(start..start + self.channels())?;
-        let strongest = (0..sample.len().min(limit)).max_by_key(|&i| sample[i])?;
+        let strongest = (0..sample.len()).max_by_key(|&i| sample[i])?;
         (sample[strongest] > 0).then_some(strongest)
     }
 
@@ -536,9 +616,9 @@ mod tests {
         let mut stroke = Stroke::begin(&t, &grid(), 2).unwrap();
         let p = center(6, 6);
         stroke.paint(&mut t, p, p, &brush(SPACING));
-        assert_eq!(t.strongest_slot(&grid(), p, 4), Some(2));
-        assert_eq!(t.strongest_slot(&grid(), center(12, 1), 4), Some(0));
-        assert_eq!(t.strongest_slot(&grid(), Vec2::new(-1.0, 0.0), 4), None);
+        assert_eq!(t.strongest_slot(&grid(), p), Some(2));
+        assert_eq!(t.strongest_slot(&grid(), center(12, 1)), Some(0));
+        assert_eq!(t.strongest_slot(&grid(), Vec2::new(-1.0, 0.0)), None);
     }
 
     #[test]
@@ -548,10 +628,66 @@ mod tests {
             height: 1,
             ..grid()
         };
-        let slots = vec![Some("a".to_owned()); 8];
-        let eight = Terrain::new(&grid, slots);
-        let rgba = eight.rgba(&grid, eight.whole(&grid));
-        assert_eq!(rgba.len(), 16 * 4);
-        assert_eq!(rgba[..4], [255, 0, 0, 0]);
+        let slots = vec![Some("a".to_owned()); 6];
+        let mut six = Terrain::new(&grid, slots);
+        six.weights[5] = 7;
+        assert_eq!(six.groups(), 2);
+        let first = six.rgba(&grid, six.whole(&grid), 0);
+        assert_eq!(first.len(), 16 * 4);
+        assert_eq!(first[..4], [255, 0, 0, 0]);
+        let second = six.rgba(&grid, six.whole(&grid), 1);
+        assert_eq!(second[..8], [0, 7, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// The weights of every sample, one slot after another.
+    fn samples(t: &Terrain) -> Vec<Vec<u8>> {
+        t.weights
+            .chunks(t.slots.len())
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    #[test]
+    fn slots_can_be_added_moved_and_removed() {
+        let mut t = Terrain::new(&grid(), vec![None]);
+        assert_eq!(t.weights.len(), 16 * 12);
+        t.add_slot(Some("b".into()));
+        assert_eq!(t.slots, [None, Some("b".into())]);
+        assert!(samples(&t).iter().all(|s| s == &[255, 0]));
+
+        let mut stroke = Stroke::begin(&t, &grid(), 1).unwrap();
+        let p = center(5, 5);
+        stroke.paint(&mut t, p, p, &brush(SPACING * 0.5));
+        t.add_slot(Some("c".into()));
+        let painted = 5 * 16 + 5;
+        assert_eq!(samples(&t)[painted], [0, 255, 0]);
+
+        t.move_slot(1, 2);
+        assert_eq!(t.slots, [None, Some("c".into()), Some("b".into())]);
+        assert_eq!(samples(&t)[painted], [0, 0, 255]);
+        t.move_slot(2, 0);
+        assert_eq!(t.slots[0].as_deref(), Some("b"));
+        assert_eq!(samples(&t)[painted], [255, 0, 0]);
+        assert_eq!(samples(&t)[0], [0, 255, 0]);
+
+        // Where only it was painted, the first slot left takes over.
+        t.remove_slot(0);
+        assert_eq!(t.slots, [None, Some("c".into())]);
+        assert!(samples(&t).iter().all(|s| s == &[255, 0]));
+        // The last one stays.
+        t.remove_slot(1);
+        t.remove_slot(0);
+        assert_eq!(t.slots, [None]);
+        assert!(t.weights.iter().all(|&w| w == 255));
+    }
+
+    #[test]
+    fn a_removed_slots_weight_goes_to_what_its_mixed_with() {
+        let slots = ["a", "b", "c"].map(|s| Some(s.to_owned())).to_vec();
+        let mut t = Terrain::new(&grid(), slots);
+        t.weights[..3].copy_from_slice(&[51, 102, 102]);
+        t.remove_slot(1);
+        assert_eq!(samples(&t)[0], [85, 170]);
+        assert_eq!(samples(&t)[1], [255, 0]);
     }
 }

@@ -7,6 +7,7 @@
 pub mod headless;
 pub mod lighting;
 pub mod mesh;
+pub mod terrain;
 pub mod textures;
 
 use std::collections::BTreeSet;
@@ -20,6 +21,7 @@ use wgpu::util::DeviceExt;
 
 use lighting::{LightBaker, LightGrid};
 use mesh::{Batch, SceneMesh, Vertex};
+use terrain::LayerCache;
 pub use textures::AlphaMask;
 use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
 
@@ -174,7 +176,7 @@ struct LightMap {
 
 struct TerrainGpu {
     bind_group: wgpu::BindGroup,
-    /// The weights, kept to update as they're painted.
+    /// The weights, four slots to a layer, kept to update as they're painted.
     splat: wgpu::Texture,
 }
 
@@ -212,6 +214,7 @@ pub struct Renderer {
     target_format: wgpu::TextureFormat,
     encode_srgb: bool,
     textures: TextureCache,
+    terrain_layers: LayerCache,
     baker: LightBaker,
     light: Option<LightMap>,
     scene: Option<Scene>,
@@ -313,6 +316,16 @@ impl Renderer {
             },
             count: None,
         };
+        let array_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
         let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -322,15 +335,12 @@ impl Renderer {
         let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain"),
             entries: &[
-                texture_entry(0),
-                texture_entry(1),
-                texture_entry(2),
-                texture_entry(3),
-                texture_entry(4),
-                sampler_entry(5),
-                sampler_entry(6),
+                array_entry(0),
+                array_entry(1),
+                sampler_entry(2),
+                sampler_entry(3),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 7,
+                    binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -427,6 +437,7 @@ impl Renderer {
             target_format,
             encode_srgb: !target_format.is_srgb(),
             textures,
+            terrain_layers: LayerCache::default(),
             baker: LightBaker::new(device),
             light: None,
             scene: None,
@@ -438,6 +449,7 @@ impl Renderer {
     /// Load a level again afterwards.
     pub fn forget_textures(&mut self) {
         self.textures.clear();
+        self.terrain_layers.clear();
     }
 
     /// Loads the textures a level needs and builds its geometry.
@@ -535,29 +547,34 @@ impl Renderer {
         let (Some(terrain), Some(gpu)) = (terrain, gpu) else {
             return;
         };
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &gpu.splat,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: region.x,
-                    y: region.y,
-                    z: 0,
+        let groups = terrain
+            .groups()
+            .min(gpu.splat.depth_or_array_layers() as usize);
+        for group in 0..groups {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &gpu.splat,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: region.x,
+                        y: region.y,
+                        z: group as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &terrain.rgba(&doc.grid, region),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(region.width * 4),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width: region.width,
-                height: region.height,
-                depth_or_array_layers: 1,
-            },
-        );
+                &terrain.rgba(&doc.grid, region, group),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(region.width * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: region.width,
+                    height: region.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     /// Loads a level's terrain textures and makes what draws it. Also
@@ -570,19 +587,14 @@ impl Renderer {
         level: &Level,
         assets: &AssetLibrary,
     ) -> (Option<TerrainGpu>, Vec<(String, String)>) {
-        let failed = self.textures.load_all(
-            device,
-            queue,
-            assets,
-            TextureKind::Data,
-            terrain_slots(level),
-        );
-        let terrain = level
-            .terrain
-            .as_ref()
-            .filter(|t| t.enabled)
-            .map(|t| self.terrain_gpu(device, queue, doc, t));
-        (terrain, failed)
+        let Some(terrain) = level.terrain.as_ref().filter(|t| t.enabled) else {
+            return (None, Vec::new());
+        };
+        let (layers, failed) = self
+            .terrain_layers
+            .build(device, queue, assets, &terrain.slots);
+        let gpu = self.terrain_gpu(device, queue, doc, terrain, &layers);
+        (Some(gpu), failed)
     }
 
     /// Loads sprite textures and rebuilds the scene's meshes. Returns the
@@ -637,11 +649,15 @@ impl Renderer {
         queue: &wgpu::Queue,
         doc: &Document,
         terrain: &mappie_doc::Terrain,
+        layers: &terrain::Layers,
     ) -> TerrainGpu {
         let spc = terrain.samples_per_cell;
         let (w, h) = (doc.grid.width * spc, doc.grid.height * spc);
-        // The shader blends 4 slots; extra slots (8-slot maps) are not drawn yet.
-        let rgba = terrain.rgba(&doc.grid, terrain.whole(&doc.grid));
+        let whole = terrain.whole(&doc.grid);
+        let groups = terrain.groups();
+        let weights: Vec<u8> = (0..groups)
+            .flat_map(|g| terrain.rgba(&doc.grid, whole, g))
+            .collect();
         let splat = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -649,7 +665,7 @@ impl Renderer {
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: groups as u32,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
@@ -659,18 +675,18 @@ impl Renderer {
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &rgba,
+            &weights,
         );
-        let splat_view = splat.create_view(&Default::default());
+        let splat_view = splat.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let params = terrain::Params::new(terrain.smooth_blending, &layers.sizes);
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("terrain params"),
-            contents: bytemuck::cast_slice(&[u32::from(terrain.smooth_blending), 0, 0, 0]),
+            contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let slot_view = |i: usize| match terrain.slots.get(i).and_then(|s| s.as_deref()) {
-            Some(path) => &self.textures.get_or_missing(TextureKind::Data, path).view,
-            None => &self.textures.neutral.view,
-        };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
             layout: &self.terrain_layout,
@@ -681,30 +697,18 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(slot_view(0)),
+                    resource: wgpu::BindingResource::TextureView(&layers.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(slot_view(1)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(slot_view(2)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(slot_view(3)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
                     resource: wgpu::BindingResource::Sampler(self.textures.sampler(Wrap::Clamp)),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 6,
+                    binding: 3,
                     resource: wgpu::BindingResource::Sampler(self.textures.sampler(Wrap::Repeat)),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 7,
+                    binding: 4,
                     resource: params.as_entire_binding(),
                 },
             ],

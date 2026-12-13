@@ -920,8 +920,8 @@ impl App {
                  one up"
             }
             Tool::Terrain => {
-                "Drag to paint  ·  1-4 change texture  ·  [ ] brush size  ·  Alt+click picks the \
-                 texture under the cursor"
+                "Drag to paint  ·  1-9 change layer  ·  [ ] brush size  ·  Alt+click picks the \
+                 layer under the cursor"
             }
         }
     }

@@ -123,10 +123,10 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Terrain",
             &[
-                ("Drag", "Paint the chosen texture"),
-                ("1-4", "Choose which texture to paint"),
+                ("Drag", "Paint the chosen layer"),
+                ("1-9", "Choose which layer to paint"),
                 ("[ / ]", "Smaller / bigger brush"),
-                ("Alt+click", "Pick the texture under the cursor"),
+                ("Alt+click", "Pick the layer under the cursor"),
                 ("Esc", "Take back the stroke"),
             ],
         ),
