@@ -116,6 +116,7 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Ctrl+wheel", "Scale it by 0.1"),
                 ("Alt+wheel", "Turn it 5°"),
                 ("F", "Flip it"),
+                ("Q", "Re-roll its random turn, size and flip"),
                 ("Esc", "Take back a scatter"),
             ],
         ),

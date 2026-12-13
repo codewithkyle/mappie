@@ -1599,6 +1599,66 @@ fn the_wheel_scales_and_turns_the_object_to_place() {
 }
 
 #[test]
+fn q_and_the_button_reroll_the_object_to_place() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    let app = h.state_mut();
+    let barrel = app
+        .catalog
+        .as_ref()
+        .unwrap()
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().contains("barrel"))
+        .map(|a| a.path.clone())
+        .unwrap();
+    app.objects.chosen = Some(barrel);
+    app.objects.variation = Variation {
+        turn: Turn::Any,
+        size: 40.0,
+        flip: true,
+    };
+    let at = h.state().viewport.last_view.unwrap().rect.center();
+    h.hover_at(at);
+    h.run_steps(2);
+    let roll = |h: &Harness<App>| h.state().objects.roll;
+
+    let first = roll(&h);
+    key(&mut h, Modifiers::NONE, Key::Q);
+    let second = roll(&h);
+    assert_ne!(first, second, "Q rolls again");
+    h.get_by_label("Re-roll").click();
+    h.run_steps(2);
+    assert_ne!(roll(&h), second, "so does the button");
+    shot(&mut h, "object-reroll");
+
+    // What's shown is what lands.
+    let shown = roll(&h);
+    let placed_before = current_level(&h).objects.len();
+    click(&mut h, at, Modifiers::NONE);
+    let objects = current_level(&h).objects;
+    assert_eq!(objects.len(), placed_before + 1);
+    let placed = objects.last().unwrap();
+    let look = Variation {
+        turn: Turn::Any,
+        size: 40.0,
+        flip: true,
+    }
+    .apply(
+        crate::scatter::Look {
+            rotation: 0.0,
+            scale: 1.0,
+            mirror: false,
+        },
+        shown,
+    );
+    assert!((placed.transform.rotation - look.rotation).abs() < 1e-5);
+    assert!((placed.transform.scale.x - look.scale).abs() < 1e-5);
+    assert_eq!(placed.mirror, look.mirror);
+}
+
+#[test]
 fn alt_only_turns_the_object_to_place() {
     let Some(mut h) = harness() else { return };
     let (_, spot) = clickable_object(&h);

@@ -1056,6 +1056,10 @@ impl App {
             }
             Tool::Path => "Drag for a straight path  ·  Click points for a curve  ·  F swap sides",
             Tool::Object if self.objects.chosen.is_none() => "Choose an object from the list",
+            Tool::Object if !self.objects.variation.is_off() => {
+                "Click to place  ·  Drag to scatter  ·  Q re-roll  ·  R turn  ·  F flip  ·  \
+                 Ctrl+wheel scale  ·  Alt+wheel turn"
+            }
             Tool::Object => {
                 "Click to place  ·  Drag to scatter  ·  R turn  ·  F flip  ·  Ctrl+wheel scale  ·  \
                  Alt+wheel turn"

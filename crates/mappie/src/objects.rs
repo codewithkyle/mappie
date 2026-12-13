@@ -341,7 +341,7 @@ pub struct ObjectTool {
     /// How far from the drag they can land, in cells.
     pub spread: f32,
     /// The next object's dice.
-    roll: Roll,
+    pub(crate) roll: Roll,
     stroke: Option<Stroke>,
     wheel: Wheel,
 }
@@ -460,6 +460,13 @@ impl ObjectTool {
             ui.checkbox(&mut v.flip, "Random");
             ui.end_row();
         });
+        let reroll = ui
+            .add_enabled(!v.is_off(), egui::Button::new("Re-roll"))
+            .on_hover_text("New random turn, size and flip for the next object (Q)")
+            .on_disabled_hover_text("Turn on some variation first");
+        if reroll.clicked() {
+            self.reroll();
+        }
         theme::section(ui, "When dragging");
         theme::form(ui, "object scatter", |ui| {
             ui.label("Spacing")
@@ -528,6 +535,9 @@ impl ObjectTool {
             }
             if key(Modifiers::NONE, Key::F) {
                 self.mirror ^= true;
+            }
+            if !self.is_busy() && key(Modifiers::NONE, Key::Q) {
+                self.reroll();
             }
             if self.is_busy() && key(Modifiers::NONE, Key::Escape) {
                 changed.merge(self.abandon(t));
@@ -694,6 +704,11 @@ impl ObjectTool {
             geometry: true,
             ..Changed::default()
         }
+    }
+
+    /// New dice for the next object, when the preview isn't what's wanted.
+    fn reroll(&mut self) {
+        self.roll = Roll::new();
     }
 
     fn turn(&mut self, by: f32) {

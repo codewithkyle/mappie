@@ -52,7 +52,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 279 tests; includes naga validation of every WGSL shader
+cargo test                       # 281 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -173,7 +173,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 19. **Object scatter.** `mappie/src/scatter.rs`, used by the object tool (`objects.rs`).
    - Click still places one; **dragging scatters** (dragging did nothing before, so there's no separate mode). The panel's Variation section (Turn Off / 90° steps / Any, Size ±%, random Flip) applies to clicks and drags; all off by default, so placing is unchanged until it's set. Scatter section: Spacing (default 1 cell) and Spread (0.5 cell).
-   - Each object's dice (`Roll`) are rolled ahead and kept in the tool, so the preview shows exactly what lands next. Variation is applied on top of the panel's Scale, Rotation and Flipped.
+   - Each object's dice (`Roll`) are rolled ahead and kept in the tool, so the preview shows exactly what lands next. Variation is applied on top of the panel's Scale, Rotation and Flipped. **Re-roll** (button under Variation, greyed out while all variation is off; key **Q**, not while dragging) rolls new dice for the preview. Shift+R was taken (turn −90°) and Space pans, hence Q.
    - `Trail` marks even steps along the drag whatever the frame rate. Each lands up to Spread from the drag, is dropped if off the map or within 0.7 spacings of another from this stroke (so scribbling doesn't pile them up), and snaps if Snap is on.
    - One drag is one undo step (`Edit::extend` builds it up across frames) and selects what it placed. Esc mid-drag takes it back (`Edit::undo`). `App::is_busy` blocks undo and tool changes during a drag.
 

@@ -61,6 +61,11 @@ pub struct Look {
 }
 
 impl Variation {
+    /// Whether nothing is left to chance.
+    pub fn is_off(&self) -> bool {
+        self.turn == Turn::Off && self.size == 0.0 && !self.flip
+    }
+
     /// `base` as changed by `roll`.
     pub fn apply(&self, base: Look, roll: Roll) -> Look {
         use std::f32::consts::{FRAC_PI_2, TAU};
@@ -134,6 +139,27 @@ mod tests {
     fn no_variation_leaves_objects_as_set() {
         let look = Variation::default().apply(BASE, roll(0.7, 1.0, true));
         assert_eq!(look, BASE);
+    }
+
+    #[test]
+    fn variation_is_off_only_when_nothing_is_set() {
+        assert!(Variation::default().is_off());
+        for v in [
+            Variation {
+                turn: Turn::Steps,
+                ..Variation::default()
+            },
+            Variation {
+                size: 5.0,
+                ..Variation::default()
+            },
+            Variation {
+                flip: true,
+                ..Variation::default()
+            },
+        ] {
+            assert!(!v.is_off(), "{v:?}");
+        }
     }
 
     #[test]
