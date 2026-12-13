@@ -817,7 +817,7 @@ fn room_tool_joins_and_cuts_rooms() {
 }
 
 #[test]
-fn object_tool_finds_places_and_picks_up() {
+fn object_tool_finds_and_places() {
     let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
         return;
     };
@@ -831,7 +831,7 @@ fn object_tool_finds_places_and_picks_up() {
 
     // O picks the object tool; a search narrows the browser to one asset.
     key(&mut h, Modifiers::NONE, Key::O);
-    let (original, on_original) = clickable_object(&h);
+    let (_, on_original) = clickable_object(&h);
     let view = h.state().viewport.last_view.unwrap();
     assert_eq!(h.state().tool, crate::app::Tool::Object);
     // The catalog of every pack's objects is gathered in the background.
@@ -893,40 +893,22 @@ fn object_tool_finds_places_and_picks_up() {
     assert!((o.transform.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
     assert!(o.mirror);
 
-    // Alt+click picks up an object already on the map, as it is.
+    // Alt is only for turning: Alt+click on another object places one
+    // more, rather than picking that one up.
     click(&mut h, on_original, Modifiers::ALT);
-    let o = start.iter().find(|o| o.id == original.id).unwrap();
-    let tool = &h.state().objects;
-    assert_eq!(tool.chosen.as_ref(), Some(&o.texture));
-    assert_eq!(
-        (tool.scale, tool.layer, tool.mirror),
-        (o.transform.scale.x, o.layer, o.mirror)
-    );
-    assert_eq!(objects(&h).len(), start.len() + 2);
-    // The browser shows it, even though the search hid it.
-    h.run_steps(2);
-    assert!(h.query_by_role_and_label(Role::Button, &name).is_none());
-    let picked = h
-        .state()
-        .catalog
-        .as_ref()
-        .unwrap()
-        .assets
-        .iter()
-        .find(|a| a.path == o.texture)
-        .unwrap()
-        .name
-        .clone();
-    assert!(h.query_by_role_and_label(Role::Button, &picked).is_some());
+    assert_eq!(objects(&h).len(), start.len() + 3);
+    assert_eq!(objects(&h).last().unwrap().texture, barrel);
+    assert_eq!(h.state().objects.chosen.as_ref(), Some(&barrel));
     h.hover_at(spot2 + egui::vec2(0.0, 150.0));
     h.run_steps(3);
     shot(&mut h, "15-object-placed");
 
-    // Esc goes back to selecting; undo takes both away.
+    // Esc goes back to selecting; undo takes them all away.
     key(&mut h, Modifiers::NONE, Key::Escape);
     assert_eq!(h.state().tool, crate::app::Tool::Select);
-    key(&mut h, Modifiers::COMMAND, Key::Z);
-    key(&mut h, Modifiers::COMMAND, Key::Z);
+    for _ in 0..3 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
     assert_eq!(objects(&h), start);
 }
 
@@ -1297,6 +1279,108 @@ fn panels_follow_the_tool() {
     key(&mut h, Modifiers::NONE, Key::V);
     assert!(h.query_by_label("Lighting on").is_none());
     assert_eq!(map_rect(&h).width(), wide);
+}
+
+/// The mouse wheel turned over `p`, up (`notches` > 0) or down, with
+/// `modifiers` held and then let go.
+fn wheel(h: &mut Harness<App>, p: Pos2, modifiers: Modifiers, notches: f32) {
+    wheel_holding(h, p, modifiers, notches);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+}
+
+/// The mouse wheel turned over `p` with `modifiers` held, and still held.
+fn wheel_holding(h: &mut Harness<App>, p: Pos2, modifiers: Modifiers, notches: f32) {
+    h.event(Event::ModifiersChanged(modifiers));
+    h.hover_at(p);
+    h.step();
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, notches),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers,
+    });
+    h.step();
+}
+
+#[test]
+fn the_wheel_scales_and_turns_the_object_to_place() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    let app = h.state_mut();
+    let barrel = app
+        .catalog
+        .as_ref()
+        .unwrap()
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().contains("barrel"))
+        .map(|a| a.path.clone())
+        .unwrap();
+    app.objects.chosen = Some(barrel);
+    let at = h.state().viewport.last_view.unwrap().rect.center();
+    let zoom = |h: &Harness<App>| h.state().viewport.camera.zoom;
+    let before = zoom(&h);
+
+    for _ in 0..3 {
+        wheel(&mut h, at, Modifiers::COMMAND, 1.0);
+    }
+    assert_eq!(h.state().objects.scale, 1.3);
+    wheel(&mut h, at, Modifiers::COMMAND, -1.0);
+    assert_eq!(h.state().objects.scale, 1.2);
+
+    wheel(&mut h, at, Modifiers::ALT, 1.0);
+    wheel(&mut h, at, Modifiers::ALT, 1.0);
+    assert!((h.state().objects.rotation.to_degrees() - 10.0).abs() < 1e-3);
+    wheel(&mut h, at, Modifiers::ALT, -3.0);
+    assert!((h.state().objects.rotation.to_degrees() - 355.0).abs() < 1e-3);
+    assert_eq!(zoom(&h), before, "the map didn't zoom");
+    assert_eq!(h.state().objects.scale, 1.2, "Alt doesn't scale");
+    shot(&mut h, "object-wheel");
+
+    // Without them the wheel still zooms.
+    wheel(&mut h, at, Modifiers::NONE, 1.0);
+    h.run_steps(5);
+    assert!(zoom(&h) > before);
+    assert_eq!(h.state().objects.scale, 1.2);
+}
+
+#[test]
+fn alt_only_turns_the_object_to_place() {
+    let Some(mut h) = harness() else { return };
+    let (_, spot) = clickable_object(&h);
+    let objects = |h: &Harness<App>| current_level(h).objects;
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    let app = h.state_mut();
+    let barrel = app
+        .catalog
+        .as_ref()
+        .unwrap()
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().contains("barrel"))
+        .map(|a| a.path.clone())
+        .unwrap();
+    app.objects.chosen = Some(barrel.clone());
+    let start = objects(&h).len();
+
+    // Turned with Alt still down, a click places it, turned, over an object
+    // already there.
+    wheel_holding(&mut h, spot, Modifiers::ALT, 1.0);
+    click(&mut h, spot, Modifiers::ALT);
+    let after = objects(&h);
+    assert_eq!(after.len(), start + 1);
+    let placed = after.last().unwrap();
+    assert_eq!(placed.texture, barrel);
+    assert!((placed.transform.rotation.to_degrees() - 5.0).abs() < 1e-3);
+
+    // A plain Alt+click places too, and keeps what was chosen.
+    click(&mut h, spot, Modifiers::ALT);
+    assert_eq!(objects(&h).len(), start + 2);
+    assert_eq!(h.state().objects.chosen.as_ref(), Some(&barrel));
 }
 
 #[test]

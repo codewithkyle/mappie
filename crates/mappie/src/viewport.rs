@@ -73,12 +73,14 @@ impl Viewport {
     }
 
     /// Draws the map into the remaining space and handles pan/zoom input:
-    /// middle-drag or Space+drag pans, the wheel zooms.
+    /// middle-drag or Space+drag pans, the wheel zooms unless `wheel_zooms`
+    /// is off (a tool is using it).
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         world_size: Vec2,
         options: ViewOptions,
+        wheel_zooms: bool,
     ) -> (egui::Response, View) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
@@ -124,7 +126,7 @@ impl Viewport {
             let cursor = to_px(hover);
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let factor = (scroll * 0.002).exp() * pinch;
-            if factor != 1.0 {
+            if wheel_zooms && factor != 1.0 {
                 self.camera.zoom_at(factor, cursor, viewport_px);
                 self.fitted = false;
             }

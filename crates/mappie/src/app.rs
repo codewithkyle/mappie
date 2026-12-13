@@ -948,7 +948,11 @@ impl eframe::App for App {
                     self.welcome(ui);
                     return Changed::default();
                 };
-                let (response, view) = self.viewport.ui(ui, open.doc.grid.world_size(), self.view);
+                let wheel_zooms =
+                    self.tool != Tool::Object || modal || !self.objects.claim_wheel(ui);
+                let (response, view) =
+                    self.viewport
+                        .ui(ui, open.doc.grid.world_size(), self.view, wheel_zooms);
                 if self.tool == Tool::Room {
                     let level = &open.doc.levels[self.level];
                     self.room
@@ -990,7 +994,6 @@ impl eframe::App for App {
                         &view,
                         panning,
                         &mut target,
-                        &sprites,
                         &mut self.thumbs,
                     ),
                     Tool::Door => self.doors.ui(

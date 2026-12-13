@@ -7,11 +7,10 @@ use std::collections::HashMap;
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
-use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, Kind};
+use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef};
 use mappie_doc::{AssetPath, Level, Object, Transform};
 
 use crate::browser::{self, CELL, GAP};
-use crate::pick::{self, Filter, Sprites};
 use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
@@ -344,6 +343,14 @@ pub struct ObjectTool {
     /// The next object's dice.
     roll: Roll,
     stroke: Option<Stroke>,
+    /// Wheel movement, in notches, not yet turned into a change of scale or
+    /// rotation.
+    wheel: f32,
+    /// Notches taken this frame, signed, by `claim_wheel`.
+    notches: f32,
+    /// The wheel is ours until the scroll it started dies down, so egui's
+    /// smoothing doesn't zoom the map after Ctrl or Alt is let go.
+    wheel_held: bool,
 }
 
 /// A drag scattering objects.
@@ -370,6 +377,9 @@ impl Default for ObjectTool {
             spread: 0.5,
             roll: Roll::new(),
             stroke: None,
+            wheel: 0.0,
+            notches: 0.0,
+            wheel_held: false,
         }
     }
 }
@@ -481,6 +491,76 @@ impl ObjectTool {
         });
     }
 
+    /// Whether the mouse wheel changes the object about to be placed, rather
+    /// than zooming the map: with Ctrl/Cmd (scale) or Alt (rotation) held.
+    fn takes_wheel(&self, modifiers: Modifiers) -> bool {
+        self.chosen.is_some() && (modifiers.command || modifiers.alt)
+    }
+
+    /// Takes this frame's Ctrl/Alt wheel notches, before the map sees them.
+    /// Returns whether the map must leave the wheel alone: from a notch this
+    /// takes until the scroll settles or a plain notch comes.
+    pub fn claim_wheel(&mut self, ui: &egui::Ui) -> bool {
+        let (events, scrolling) = ui.input(|i| {
+            let events: Vec<(bool, f32)> = i
+                .raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } => {
+                        // Shift, or a sideways trackpad swipe, can put it on x.
+                        let d = if delta.y != 0.0 { delta.y } else { delta.x };
+                        let notches = match unit {
+                            egui::MouseWheelUnit::Line => d,
+                            egui::MouseWheelUnit::Point => d / WHEEL_POINTS,
+                            egui::MouseWheelUnit::Page => d * 3.0,
+                        };
+                        Some((self.takes_wheel(*modifiers), notches))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (events, i.is_scrolling())
+        });
+        self.notches = 0.0;
+        if !scrolling {
+            self.wheel_held = false;
+        }
+        for (taken, notches) in events {
+            self.wheel_held = taken;
+            if taken {
+                self.notches += notches;
+            }
+        }
+        self.wheel_held
+    }
+
+    /// Ctrl/Cmd + wheel scales the next object by 0.1 a notch, Alt + wheel
+    /// turns it 5° a notch. Up is bigger and clockwise.
+    fn wheel_ui(&mut self, ui: &egui::Ui) {
+        let modifiers = ui.input(|i| i.modifiers);
+        if !self.takes_wheel(modifiers) {
+            self.wheel = 0.0;
+            return;
+        }
+        self.wheel += std::mem::take(&mut self.notches);
+        let steps = self.wheel.trunc();
+        if steps == 0.0 {
+            return;
+        }
+        self.wheel -= steps;
+        if modifiers.command {
+            self.scale = wheel_scale(self.scale, steps);
+        } else {
+            self.rotation = wheel_rotation(self.rotation, steps);
+        }
+    }
+
     /// Handles input over the map and shows what's about to be placed.
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
@@ -490,11 +570,13 @@ impl ObjectTool {
         view: &View,
         panning: bool,
         t: &mut Target,
-        sprites: &Sprites,
         thumbs: &mut Thumbnails,
     ) -> Changed {
         let mut changed = Changed::default();
         let modifiers = ui.input(|i| i.modifiers);
+        if !panning && response.hovered() {
+            self.wheel_ui(ui);
+        }
         if !panning && !ui.ctx().egui_wants_keyboard_input() {
             let key = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
             if key(Modifiers::SHIFT, Key::R) {
@@ -524,10 +606,7 @@ impl ObjectTool {
             .input(|i| i.pointer.latest_pos())
             .map(|p| view.to_world(p));
         let at = world.map(snap);
-        let picking = modifiers.alt;
-
         if !panning
-            && !picking
             && self.chosen.is_some()
             && response.drag_started_by(PointerButton::Primary)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
@@ -549,24 +628,17 @@ impl ObjectTool {
         if !panning
             && response.clicked_by(PointerButton::Primary)
             && let Some(p) = response.interact_pointer_pos()
+            && let Some(texture) = self.chosen.clone()
         {
-            if picking {
-                self.pick_up(t, sprites, view.to_world(p), view.world_per_point());
-            } else if let Some(texture) = self.chosen.clone() {
-                changed.merge(self.place(t, texture, snap(view.to_world(p))));
-            }
+            changed.merge(self.place(t, texture, snap(view.to_world(p))));
         }
 
         let hovered = response.hovered() && !panning;
         if hovered {
-            ui.ctx().set_cursor_icon(if picking {
-                CursorIcon::PointingHand
-            } else {
-                CursorIcon::Crosshair
-            });
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
         let look = self.look();
-        let previewing = hovered && !picking && !self.is_busy();
+        let previewing = hovered && !self.is_busy();
         if let (Some(at), Some(path), true) = (at, &self.chosen, previewing)
             && let Some((texture, size)) = thumbs.preview(path)
         {
@@ -694,30 +766,27 @@ impl ObjectTool {
         *t.selection = [placed].into_iter().collect();
         t.commit(edit)
     }
-
-    /// Makes the topmost object at `p` the one to place, as it is.
-    fn pick_up(&mut self, t: &Target, sprites: &Sprites, p: Vec2, slop: f32) {
-        let mut objects = Filter::default();
-        for k in Kind::ALL {
-            objects.set(k, k == Kind::Object);
-        }
-        let level = t.level();
-        let hit = pick::hits(level, objects, t.doc.grid.cell_size, sprites, p, slop * 4.0);
-        let Some(Element::Object(o)) = hit.first().and_then(|&r| level.element(r)) else {
-            return;
-        };
-        self.chosen = Some(o.texture.clone());
-        self.scale = o.transform.scale.x;
-        self.rotation = o.transform.rotation.rem_euclid(std::f32::consts::TAU);
-        self.mirror = o.mirror;
-        self.layer = o.layer;
-        self.shadow = o.shadow;
-        self.browser.reveal();
-    }
 }
 
 /// Picks one of the level's layers by name, or edits the number if the
 /// level doesn't name any.
+/// How far a trackpad moves for one wheel notch, in points.
+const WHEEL_POINTS: f32 = 50.0;
+
+/// `scale` after `steps` wheel notches of 0.1, kept to whole hundredths and
+/// within the scale slider's range.
+fn wheel_scale(scale: f32, steps: f32) -> f32 {
+    ((scale + 0.1 * steps) * 100.0).round().clamp(10.0, 800.0) / 100.0
+}
+
+/// `rotation` (radians) after `steps` wheel notches of 5°.
+fn wheel_rotation(rotation: f32, steps: f32) -> f32 {
+    let degrees = rotation.to_degrees() + 5.0 * steps;
+    ((degrees * 1000.0).round() / 1000.0)
+        .rem_euclid(360.0)
+        .to_radians()
+}
+
 pub fn layer_ui(ui: &mut egui::Ui, layer: &mut i32, level: &Level) {
     if level.layers.is_empty() {
         ui.add(egui::DragValue::new(layer).speed(1.0));
@@ -742,6 +811,28 @@ pub fn layer_ui(ui: &mut egui::Ui, layer: &mut i32, level: &Level) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_steps_stay_round_and_in_range() {
+        let mut scale = 1.0;
+        for _ in 0..7 {
+            scale = wheel_scale(scale, 1.0);
+        }
+        assert_eq!(scale, 1.7);
+        assert_eq!(wheel_scale(0.15, -1.0), 0.1, "never below the slider");
+        assert_eq!(wheel_scale(7.95, 2.0), 8.0, "nor above it");
+
+        let mut turned = 0.0;
+        for _ in 0..72 {
+            turned = wheel_rotation(turned, 1.0);
+        }
+        assert!(
+            turned.to_degrees() < 1e-3,
+            "a full turn: {}",
+            turned.to_degrees()
+        );
+        assert!((wheel_rotation(0.0, -1.0).to_degrees() - 355.0).abs() < 1e-3);
+    }
 
     fn asset(name: &str, folder: &str, tags: &str) -> ObjectAsset {
         ObjectAsset {

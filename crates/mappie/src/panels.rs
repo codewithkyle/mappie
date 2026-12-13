@@ -910,8 +910,8 @@ impl App {
             Tool::Path => "Drag for a straight path  ·  Click points for a curve  ·  F swap sides",
             Tool::Object if self.objects.chosen.is_none() => "Choose an object from the list",
             Tool::Object => {
-                "Click to place  ·  Drag to scatter  ·  R turn  ·  F flip  ·  Alt+click to pick \
-                 one up from the map"
+                "Click to place  ·  Drag to scatter  ·  R turn  ·  F flip  ·  Ctrl+wheel scale  ·  \
+                 Alt+wheel turn"
             }
             Tool::Door if self.doors.chosen.is_none() => "Choose a door or window from the list",
             Tool::Door => "Click a wall to set it there  ·  F flip  ·  Alt+click to pick one up",
