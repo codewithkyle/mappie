@@ -76,13 +76,19 @@ pub fn add(b: &mut EditBuilder, shape: &[Vec2], style: &RoomStyle) -> Vec<Elemen
             normalize_uv: true,
             shadow: false,
             blocks: Blocks::LightAndVision,
+            blocked_side: Default::default(),
         });
         let walls: Vec<Wall> = rings(&region)
-            .map(|points| Wall {
-                points,
-                texture: ws.texture.clone(),
-                color: ws.color,
-                ..base.clone()
+            .map(|points| {
+                keep_side(
+                    &base,
+                    Wall {
+                        points,
+                        texture: ws.texture.clone(),
+                        color: ws.color,
+                        ..base.clone()
+                    },
+                )
             })
             .collect();
         joined = old.iter().map(|w| w.id).collect();
@@ -172,9 +178,14 @@ pub fn cut(b: &mut EditBuilder, shape: &[Vec2], walls: bool) -> Vec<ElementRef> 
         }
         let rest = difference(&shape, &gone);
         let pieces: Vec<Wall> = rings(&rest)
-            .map(|points| Wall {
-                points,
-                ..w.clone()
+            .map(|points| {
+                keep_side(
+                    &w,
+                    Wall {
+                        points,
+                        ..w.clone()
+                    },
+                )
             })
             .collect();
         let ids = rebuild_walls(b, std::slice::from_ref(&w), pieces.clone());
@@ -200,6 +211,21 @@ pub fn cut(b: &mut EditBuilder, shape: &[Vec2], walls: bool) -> Vec<ElementRef> 
 /// Replaces the walls `old` with `new`, giving the first new wall the
 /// first old one's id. Doors in the old walls move to the nearest new wall
 /// if they're on it, and are removed if not. Returns the new walls' ids.
+/// `new`, made from `old`'s shape, blocking the same side of it as `old`
+/// does: inside or outside, whichever way round its points now go.
+fn keep_side(old: &Wall, mut new: Wall) -> Wall {
+    let turn = |points: &[Vec2]| {
+        let n = points.len();
+        (0..n)
+            .map(|i| points[i].perp_dot(points[(i + 1) % n]))
+            .sum::<f32>()
+    };
+    if old.blocked_side.one_way() && turn(&old.points) * turn(&new.points) < 0.0 {
+        new.blocked_side = new.blocked_side.flipped();
+    }
+    new
+}
+
 fn rebuild_walls(b: &mut EditBuilder, old: &[Wall], new: Vec<Wall>) -> Vec<ElementId> {
     let portals: Vec<Portal> = b
         .level()
@@ -376,7 +402,7 @@ pub fn last_style(level: &Level) -> Option<RoomStyle> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Document, Grid, Transform};
+    use crate::{BlockedSide, Document, Grid, Transform};
 
     fn doc(level: Level) -> Document {
         Document {
@@ -513,6 +539,43 @@ mod tests {
         let at = kept.wall.unwrap();
         let (c, e) = segment(wall2, at.segment as usize).unwrap();
         assert!(c.lerp(e, at.t).distance(Vec2::new(256.0, 0.0)) < 1e-3);
+    }
+
+    /// A one-way wall that stops what's inside it still does once it's
+    /// rebuilt, though its points may now go round the other way.
+    #[test]
+    fn a_joined_wall_blocks_the_same_side() {
+        let turn = |p: &[Vec2]| {
+            (0..p.len())
+                .map(|i| p[i].perp_dot(p[(i + 1) % p.len()]))
+                .sum::<f32>()
+        };
+        for reversed in [false, true] {
+            let mut d = doc(Level::default());
+            build(&mut d, &rect(0.0, 0.0, 512.0, 512.0), &style("stone"));
+            let w = &mut d.levels[0].walls[0];
+            if reversed {
+                w.points.reverse();
+            }
+            // Which side the inside is on depends on the way round.
+            let inside = if turn(&w.points) > 0.0 {
+                BlockedSide::Right
+            } else {
+                BlockedSide::Left
+            };
+            w.blocked_side = inside;
+
+            build(&mut d, &rect(256.0, 256.0, 1024.0, 768.0), &style("stone"));
+            let [w] = d.levels[0].walls.as_slice() else {
+                panic!()
+            };
+            let inside_now = if turn(&w.points) > 0.0 {
+                BlockedSide::Right
+            } else {
+                BlockedSide::Left
+            };
+            assert_eq!(w.blocked_side, inside_now, "reversed: {reversed}");
+        }
     }
 
     #[test]

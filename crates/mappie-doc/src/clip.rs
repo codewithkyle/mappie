@@ -463,6 +463,7 @@ mod tests {
             normalize_uv: true,
             shadow: false,
             blocks: Blocks::LightAndVision,
+            blocked_side: Default::default(),
         }
     }
 

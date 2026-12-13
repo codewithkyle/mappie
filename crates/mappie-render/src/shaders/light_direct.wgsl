@@ -20,6 +20,8 @@ struct Light {
 /// Light that reaches the texel's own surface, for bouncing. Differs from
 /// `direct_out` only inside occluders; see `main`.
 @group(0) @binding(6) var surface_out: texture_storage_2d<rgba16float, write>;
+/// Walls and paths that stop light one way (light_one_way.wgsl).
+@group(0) @binding(7) var<storage, read> one_way: array<OneWay>;
 
 /// How deep into an occluder a texel can be and still count as lit from
 /// above: walls and pillars are lit on top, so rays start where they leave
@@ -49,6 +51,10 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, max_skip: f32) -> f32 {
         return 1.0;
     }
     let dir = to_light / dist;
+    let past_one_way = one_way_visibility(p, light, dist);
+    if past_one_way <= 0.0 {
+        return 0.0;
+    }
     var t = 0.0;
     while blocked(p + dir * t) {
         t += 1.0;
@@ -79,7 +85,7 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, max_skip: f32) -> f32 {
         }
         t += clamp(d, 0.75, 32.0);
     }
-    return vis;
+    return min(vis, past_one_way);
 }
 
 @compute @workgroup_size(8, 8)

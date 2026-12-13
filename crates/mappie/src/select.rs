@@ -1116,6 +1116,68 @@ pub(crate) fn paint_vision_only(painter: &egui::Painter, view: &View, lines: &[V
     }
 }
 
+/// Screen distance between the arrows on a one-way line, in points.
+const ONE_WAY_SPACING: f32 = 44.0;
+/// How long each of those arrows is, in points.
+const ONE_WAY_ARROW: f32 = 14.0;
+
+/// Marks `lines` (world space), walls and paths that block one way, with
+/// arrows across them every so often pointing the way sight and light get
+/// through: from the left of each line, as its points run, to its right,
+/// the side it stops. A line too short for more has one in its middle.
+pub(crate) fn paint_one_way(painter: &egui::Painter, view: &View, lines: &[Vec<Vec2>]) {
+    let under = Stroke::new(4.0, Color32::from_black_alpha(160));
+    let over = Stroke::new(2.0, Color32::WHITE);
+    for line in lines {
+        let pts: Vec<Pos2> = line.iter().map(|&p| view.to_screen(p)).collect();
+        for (at, along) in spaced_along(&pts, ONE_WAY_SPACING) {
+            // With y down, the right of the way along is (-y, x).
+            let across = egui::vec2(-along.y, along.x);
+            let half = across * (ONE_WAY_ARROW * 0.5);
+            let (tail, tip) = (at - half, at + half);
+            let barb = ONE_WAY_ARROW * 0.4;
+            let heads = [
+                tip - across * barb + along * barb,
+                tip - across * barb - along * barb,
+            ];
+            for stroke in [under, over] {
+                painter.line_segment([tail, tip], stroke);
+                for h in heads {
+                    painter.line_segment([tip, h], stroke);
+                }
+            }
+        }
+    }
+}
+
+/// Points along the polyline `pts`, about `spacing` apart and centred on
+/// it, each with the unit direction of the line there.
+fn spaced_along(pts: &[Pos2], spacing: f32) -> Vec<(Pos2, egui::Vec2)> {
+    let lengths: Vec<f32> = pts.windows(2).map(|s| (s[1] - s[0]).length()).collect();
+    let total: f32 = lengths.iter().sum();
+    if total <= 0.0 {
+        return Vec::new();
+    }
+    let count = (total / spacing).floor().max(1.0) as usize;
+    let step = total / count as f32;
+    let mut out = Vec::with_capacity(count);
+    let (mut seg, mut start) = (0, 0.0);
+    for i in 0..count {
+        let d = (i as f32 + 0.5) * step;
+        while seg + 1 < lengths.len() && start + lengths[seg] < d {
+            start += lengths[seg];
+            seg += 1;
+        }
+        let len = lengths[seg];
+        if len <= 0.0 {
+            continue;
+        }
+        let along = (pts[seg + 1] - pts[seg]) / len;
+        out.push((pts[seg] + along * (d - start), along));
+    }
+    out
+}
+
 /// Where a sight line stops short of another, in the export dialog.
 pub(crate) const GAP: Color32 = Color32::from_rgb(255, 150, 40);
 
@@ -1392,6 +1454,7 @@ mod tests {
             normalize_uv: false,
             shadow: false,
             blocks: mappie_doc::Blocks::LightAndVision,
+            blocked_side: Default::default(),
         };
         let door = Portal {
             id: 2,

@@ -93,6 +93,66 @@ struct GpuLight {
     _pad: [u32; 3],
 }
 
+/// A segment of a wall or path that stops light one way
+/// (light_one_way.wgsl), in texels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuOneWay {
+    a: [f32; 2],
+    b: [f32; 2],
+    /// The segments joined at `a` and `b`, or -1.
+    prev: i32,
+    next: i32,
+}
+
+/// How far a one-way line may move when its points are thinned, in texels.
+const ONE_WAY_SIMPLIFY: f32 = 0.25;
+
+/// `level`'s walls and paths that stop light one way, as segments for the
+/// shaders; one that joins nothing if there are none, as the buffer can't
+/// be empty.
+fn one_way_segments(level: &Level, texel: f32) -> Vec<GpuOneWay> {
+    let mut out = Vec::new();
+    for line in crate::mesh::one_way_occluders(level) {
+        let line: Vec<Vec2> = line.iter().map(|&p| p / texel).collect();
+        let mut line = crate::vtt::simplify_line(&line, ONE_WAY_SIMPLIFY);
+        line.dedup();
+        if line.len() < 2 {
+            continue;
+        }
+        let first = out.len() as i32;
+        let n = line.len() as i32 - 1;
+        let closed = line.first() == line.last() && n > 1;
+        for (i, s) in line.windows(2).enumerate() {
+            let i = i as i32;
+            let at = |j: i32| first + j;
+            out.push(GpuOneWay {
+                a: s[0].into(),
+                b: s[1].into(),
+                prev: match i {
+                    0 if closed => at(n - 1),
+                    0 => -1,
+                    _ => at(i - 1),
+                },
+                next: match i {
+                    _ if i == n - 1 && closed => at(0),
+                    _ if i == n - 1 => -1,
+                    _ => at(i + 1),
+                },
+            });
+        }
+    }
+    if out.is_empty() {
+        out.push(GpuOneWay {
+            a: [0.0; 2],
+            b: [0.0; 2],
+            prev: -1,
+            next: -1,
+        });
+    }
+    out
+}
+
 /// Shader resource kinds, for building bind group layouts.
 #[derive(Clone, Copy)]
 enum Res {
@@ -203,6 +263,7 @@ impl Pass {
 pub(crate) fn shader_sources() -> [(&'static str, String); 7] {
     let common = include_str!("shaders/light_common.wgsl");
     let trace = include_str!("shaders/light_trace.wgsl");
+    let one_way = include_str!("shaders/light_one_way.wgsl");
     [
         (
             "light_sdf",
@@ -211,7 +272,7 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 7] {
         (
             "light_direct",
             format!(
-                "{common}\n{trace}\n{}",
+                "{common}\n{trace}\n{one_way}\n{}",
                 include_str!("shaders/light_direct.wgsl")
             ),
         ),
@@ -229,7 +290,7 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 7] {
         (
             "light_cascade",
             format!(
-                "{common}\n{trace}\n{}",
+                "{common}\n{trace}\n{one_way}\n{}",
                 include_str!("shaders/light_cascade.wgsl")
             ),
         ),
@@ -283,6 +344,7 @@ impl LightBaker {
                     Sampler,
                     StorageTexture,
                     StorageTexture,
+                    ro,
                 ],
                 &["main"],
             ),
@@ -307,6 +369,7 @@ impl LightBaker {
                     Texture,
                     Texture,
                     StorageTexture,
+                    ro,
                 ],
                 &["main"],
             ),
@@ -547,6 +610,12 @@ impl LightBaker {
             contents: bytemuck::cast_slice(&lights),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let one_way = one_way_segments(level, grid.texel);
+        let one_way_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("one-way lines"),
+            contents: bytemuck::cast_slice(&one_way),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         let direct = texture("direct light", size, 1, true);
         let surface = texture("surface light", size, 1, true);
         pass.set_pipeline(&self.direct.pipelines[0]);
@@ -562,6 +631,7 @@ impl LightBaker {
                     wgpu::BindingResource::Sampler(&self.sampler),
                     wgpu::BindingResource::TextureView(&view(&direct)),
                     wgpu::BindingResource::TextureView(&view(&surface)),
+                    one_way_buf.as_entire_binding(),
                 ],
             ),
             &[],
@@ -628,6 +698,7 @@ impl LightBaker {
                         wgpu::BindingResource::TextureView(&surface_view),
                         wgpu::BindingResource::TextureView(&cascade_views[1 - out]),
                         wgpu::BindingResource::TextureView(&cascade_views[out]),
+                        one_way_buf.as_entire_binding(),
                     ],
                 ),
                 &[],

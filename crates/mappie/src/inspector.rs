@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use mappie_doc::edit::{Element, Kind};
-use mappie_doc::{Blocks, Color, PortalKind, Transform};
+use mappie_doc::{BlockedSide, Blocks, Color, PortalKind, Transform};
 
 use crate::theme;
 
@@ -137,6 +137,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
             }
             Element::Wall(w) => {
                 blocks_row(ui, &mut w.blocks, &mut n);
+                side_row(ui, w.blocks, &mut w.blocked_side, &mut n);
             }
             Element::Portal(p) => {
                 // Ones in walls go where their wall says; drag to slide them.
@@ -175,6 +176,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 );
                 ui.end_row();
                 blocks_row(ui, &mut p.blocks, &mut n);
+                side_row(ui, p.blocks, &mut p.blocked_side, &mut n);
             }
             Element::Pattern(p) => {
                 position(ui, &mut p.transform.position, cell, &mut n);
@@ -263,6 +265,106 @@ pub fn blocks_ui(
              in tabletop apps.",
         );
     chosen
+}
+
+/// The undo labels for changing which way something blocks.
+pub const SIDE_UNDO: &str = "Edit direction";
+pub const FLIP_SIDE_UNDO: &str = "Flip direction";
+
+/// A change to which way walls or paths block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SideChange {
+    Both,
+    OneWay,
+    Flip,
+}
+
+impl SideChange {
+    fn apply(self, side: &mut BlockedSide) {
+        *side = match self {
+            SideChange::Both => BlockedSide::Both,
+            // Either side to start with; the arrows show which, and Flip
+            // turns them round.
+            SideChange::OneWay if side.is_both() => BlockedSide::Right,
+            SideChange::OneWay => *side,
+            SideChange::Flip => side.flipped(),
+        };
+    }
+
+    fn undo_label(self) -> &'static str {
+        match self {
+            SideChange::Flip => FLIP_SIDE_UNDO,
+            _ => SIDE_UNDO,
+        }
+    }
+}
+
+/// The "Direction" row of a form, for something blocking `blocks`.
+fn side_row(ui: &mut egui::Ui, blocks: Blocks, side: &mut BlockedSide, n: &mut Notes) {
+    let label = ui.label("Direction");
+    let one_way = side.one_way();
+    let usable = blocks != Blocks::None;
+    if let Some(change) = side_ui(ui, "blocked side", Some(one_way), one_way, usable, label.id) {
+        change.apply(side);
+        n.edit = Some((change.undo_label(), false));
+    }
+    ui.end_row();
+}
+
+/// Both ways or one way, and a button turning one-way round. `one_way` is
+/// `None` for a group that doesn't agree; `can_flip` is whether any is one
+/// way. Off when what it's for blocks nothing. Returns the change when one
+/// is made. `label` names it for screen readers.
+fn side_ui(
+    ui: &mut egui::Ui,
+    id: &str,
+    one_way: Option<bool>,
+    can_flip: bool,
+    usable: bool,
+    label: egui::Id,
+) -> Option<SideChange> {
+    let mut chosen = None;
+    let name = |one_way: bool| if one_way { "One way" } else { "Both ways" };
+    ui.add_enabled_ui(usable, |ui| {
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(one_way.map_or("Mixed", name))
+                .show_ui(ui, |ui| {
+                    for (v, change) in [(false, SideChange::Both), (true, SideChange::OneWay)] {
+                        if ui.selectable_label(one_way == Some(v), name(v)).clicked()
+                            && one_way != Some(v)
+                        {
+                            chosen = Some(change);
+                        }
+                    }
+                })
+                .response
+                .labelled_by(label)
+                .on_hover_text(
+                    "One way: sight and light are stopped from one side only, \
+                     as a cliff stops them from its foot but not its top. \
+                     Arrows across the selected line show the way they get \
+                     through.",
+                )
+                .on_disabled_hover_text("It blocks nothing.");
+            let flip = ui
+                .add_enabled(can_flip, egui::Button::new("Flip"))
+                .on_hover_text("Turn round which way sight and light get through.");
+            if flip.clicked() {
+                chosen = Some(SideChange::Flip);
+            }
+        });
+    });
+    chosen
+}
+
+/// What `e` blocks and which way, if it's a wall or path.
+fn side_of(e: &mut Element) -> Option<(Blocks, &mut BlockedSide)> {
+    match e {
+        Element::Path(p) => Some((p.blocks, &mut p.blocked_side)),
+        Element::Wall(w) => Some((w.blocks, &mut w.blocked_side)),
+        _ => None,
+    }
 }
 
 /// What `e` blocks, if it's something that can block.
@@ -368,6 +470,37 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
             }
             ui.end_row();
         }
+        let mut copies = group.to_vec();
+        let sides: Vec<(Blocks, BlockedSide)> = copies
+            .iter_mut()
+            .filter_map(side_of)
+            .map(|(b, s)| (b, *s))
+            .collect();
+        if let Some(&(_, first)) = sides.first() {
+            let one_way = sides
+                .iter()
+                .all(|(_, s)| s.one_way() == first.one_way())
+                .then_some(first.one_way());
+            let can_flip = sides.iter().any(|(_, s)| s.one_way());
+            let usable = sides.iter().any(|(b, _)| *b != Blocks::None);
+            let label = ui.label("Direction");
+            if let Some(change) = side_ui(
+                ui,
+                "group blocked side",
+                one_way,
+                can_flip,
+                usable,
+                label.id,
+            ) {
+                for e in &mut copies {
+                    if let Some((_, side)) = side_of(e) {
+                        change.apply(side);
+                    }
+                }
+                edited = Some((copies, change.undo_label()));
+            }
+            ui.end_row();
+        }
     });
     edited
 }
@@ -460,6 +593,7 @@ mod tests {
             grow: false,
             shrink: false,
             blocks: Blocks::None,
+            blocked_side: Default::default(),
         })
     }
 
@@ -503,6 +637,7 @@ mod tests {
             normalize_uv: false,
             shadow: false,
             blocks,
+            blocked_side: Default::default(),
         })
     }
 

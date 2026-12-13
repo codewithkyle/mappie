@@ -409,13 +409,15 @@ fn export_vtt(
     );
     file.write(writer)?;
     println!(
-        "{}x{} -> {}: {} wall lines, {} object outlines, {} vision-only, {} doors, {} lights",
+        "{}x{} -> {}: {} wall lines, {} object outlines, {} vision-only lines, {} vision-only outlines, {} one-way lines, {} doors, {} lights",
         size.x,
         size.y,
         out.display(),
         file.line_of_sight.len(),
         file.objects_line_of_sight.len(),
         file.vision_only_line_of_sight.len(),
+        file.vision_only_objects_line_of_sight.len(),
+        file.one_way_line_of_sight.len(),
         file.portals.len(),
         file.lights.len()
     );

@@ -1262,6 +1262,8 @@ impl eframe::App for App {
                     |p| r.vtt_sprite(p),
                 );
                 crate::select::paint_vision_only(&ui.painter_at(view.rect), &view, &lines);
+                let one_way = mappie_render::vtt::one_way_lines(level, |e| show(Some(e)));
+                crate::select::paint_one_way(&ui.painter_at(view.rect), &view, &one_way);
                 if everything && let Some(check) = &self.tabletop_check {
                     crate::select::paint_gaps(&ui.painter_at(view.rect), &view, &check.gaps);
                 }

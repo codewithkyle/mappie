@@ -10,9 +10,9 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use glam::Vec2;
-use mappie_doc::Blocks;
 use mappie_doc::edit::{Element, ElementRef, Kind};
 use mappie_doc::resize::Margins;
+use mappie_doc::{BlockedSide, Blocks};
 use mappie_render::Renderer;
 
 use crate::app::App;
@@ -352,6 +352,46 @@ fn group_toggle_walls() {
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert!(walls(&h).iter().all(|b| *b == Blocks::LightAndVision));
     assert_eq!(selection(&h).len(), count, "undo reselects the walls");
+
+    // Their shared direction makes them all one way, then flips them all.
+    let sides = |h: &Harness<App>| {
+        let app = h.state();
+        app.doc.as_ref().unwrap().doc.levels[app.level]
+            .walls
+            .iter()
+            .map(|w| w.blocked_side)
+            .collect::<Vec<_>>()
+    };
+    let undo_label = |h: &Harness<App>| {
+        let label = h.state().doc.as_ref().unwrap().history.undo_label();
+        label.map(str::to_owned)
+    };
+    assert!(sides(&h).iter().all(|s| *s == BlockedSide::Both));
+    // Nothing to flip yet.
+    let before = undo_label(&h);
+    h.get_by_label("Flip").click();
+    h.run_steps(2);
+    assert!(sides(&h).iter().all(|s| *s == BlockedSide::Both));
+    assert_eq!(undo_label(&h), before);
+    h.get_by_role_and_label(Role::ComboBox, "Direction").click();
+    h.run_steps(2);
+    h.get_by_label("One way").click();
+    h.run_steps(2);
+    assert!(sides(&h).iter().all(|s| *s == BlockedSide::Right));
+    assert_eq!(undo_label(&h).as_deref(), Some(crate::inspector::SIDE_UNDO));
+    shot(&mut h, "7-walls-one-way");
+    h.get_by_label("Flip").click();
+    h.run_steps(2);
+    assert!(sides(&h).iter().all(|s| *s == BlockedSide::Left));
+    assert_eq!(
+        undo_label(&h).as_deref(),
+        Some(crate::inspector::FLIP_SIDE_UNDO)
+    );
+    shot(&mut h, "8-walls-flipped");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(sides(&h).iter().all(|s| *s == BlockedSide::Right));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(sides(&h).iter().all(|s| *s == BlockedSide::Both));
 }
 
 /// A spot inside `room` with nothing else on top.
@@ -1438,6 +1478,9 @@ fn exports_for_tabletops_with_walls_doors_and_lights() {
     assert!(!file.vision_only_line_of_sight.is_empty());
     for line in &file.vision_only_line_of_sight {
         assert!(file.line_of_sight.contains(line));
+    }
+    for line in &file.vision_only_objects_line_of_sight {
+        assert!(file.objects_line_of_sight.contains(line));
     }
     assert!(!file.environment.baked_lighting);
     let picture =

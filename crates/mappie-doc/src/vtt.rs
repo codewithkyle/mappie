@@ -5,9 +5,11 @@
 //! Checked against Dungeondraft 1.2's exports. Positions are in grid cells
 //! from the map's top-left, colours are `aarrggbb` and angles are radians.
 //! The picture is base64 inside the file. Mappie adds keys of its own,
-//! which other apps ignore: [`Uvtt::vision_only_line_of_sight`], who wrote
-//! the file ([`Uvtt::software`]), and each door's and light's id and each
-//! door's kind.
+//! which other apps ignore: [`Uvtt::vision_only_line_of_sight`],
+//! [`Uvtt::vision_only_objects_line_of_sight`] and
+//! [`Uvtt::one_way_line_of_sight`], who wrote the file
+//! ([`Uvtt::software`]), and each door's and light's id and each door's
+//! kind.
 
 use std::io::Write;
 
@@ -123,14 +125,29 @@ pub struct Uvtt {
     pub line_of_sight: Vec<Line>,
     /// Outlines of objects that block sight.
     pub objects_line_of_sight: Vec<Line>,
-    /// Mappie's own: what blocks sight but lets light through. Always
-    /// written, empty when there's none, so a reader can tell "none" from a
-    /// file that doesn't know the key. When an export also puts these in
-    /// the lists above, for apps that don't know this key, they're written
-    /// with exactly the same points: a line there that equals one here is
-    /// the same blocker, and only blocks vision.
+    /// Mappie's own: walls and paths that block sight but let light
+    /// through. Always written, empty when there's none, so a reader can
+    /// tell "none" from a file that doesn't know the key. When an export
+    /// also puts these in `line_of_sight`, for apps that don't know this
+    /// key, they're written with exactly the same points: a line there that
+    /// equals one here is the same blocker, and only blocks vision.
     #[serde(default)]
     pub vision_only_line_of_sight: Vec<Line>,
+    /// Mappie's own: outlines of objects that block sight but let light
+    /// through, kept apart from the walls as `objects_line_of_sight` is.
+    /// Written and copied into `objects_line_of_sight` the same way.
+    #[serde(default)]
+    pub vision_only_objects_line_of_sight: Vec<Line>,
+    /// Mappie's own: walls and paths that block only one way, as a cliff
+    /// stops sight up it but not down. Each is also in `line_of_sight` or
+    /// `vision_only_line_of_sight`, with exactly the same points in the
+    /// same order, so apps that don't know this key block both ways. Its
+    /// points run so that walking from the first to the last, with y down
+    /// as the map is shown, what's on the right is stopped: viewers there
+    /// can't see across and lights there don't shine across, while from
+    /// the left both cross freely. Always written, empty when there's none.
+    #[serde(default)]
+    pub one_way_line_of_sight: Vec<Line>,
     pub portals: Vec<Portal>,
     pub environment: Environment,
     pub lights: Vec<Light>,
@@ -157,6 +174,8 @@ impl Uvtt {
             line_of_sight: Vec::new(),
             objects_line_of_sight: Vec::new(),
             vision_only_line_of_sight: Vec::new(),
+            vision_only_objects_line_of_sight: Vec::new(),
+            one_way_line_of_sight: Vec::new(),
             portals: Vec::new(),
             environment: Environment {
                 baked_lighting: false,
@@ -234,6 +253,8 @@ mod tests {
             "line_of_sight",
             "objects_line_of_sight",
             "vision_only_line_of_sight",
+            "vision_only_objects_line_of_sight",
+            "one_way_line_of_sight",
             "portals",
             "environment",
             "lights",
@@ -258,6 +279,8 @@ mod tests {
             {"baked_lighting":true,"ambient_light":"ffffffff"},"lights":[],"image":""}"#;
         let file = Uvtt::read(json).unwrap();
         assert!(file.vision_only_line_of_sight.is_empty());
+        assert!(file.vision_only_objects_line_of_sight.is_empty());
+        assert!(file.one_way_line_of_sight.is_empty());
         assert_eq!(file.software, None);
         assert_eq!(file.resolution.map_size, Point { x: 2.0, y: 1.0 });
     }

@@ -403,6 +403,9 @@ pub struct Wall {
     /// block less.
     #[serde(default = "Blocks::light_and_vision", alias = "block_light")]
     pub blocks: Blocks,
+    /// Which side its blocking stops.
+    #[serde(default, skip_serializing_if = "BlockedSide::is_both")]
+    pub blocked_side: BlockedSide,
 }
 
 /// What a wall, path, object or cave stops. Mappie's lighting only knows
@@ -441,6 +444,40 @@ impl Blocks {
             Self::None => "Nothing",
             Self::Vision => "Vision only",
             Self::LightAndVision => "Light and vision",
+        }
+    }
+}
+
+/// Which side of a wall or path its blocking stops, by the order of its
+/// points. Walking from its first point to its last, as the map is shown
+/// (y down), `Left` stops what's on your left: players there can't see
+/// across and lights there don't shine across, while from the right sight
+/// and light cross freely, as at the foot and the top of a cliff.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedSide {
+    #[default]
+    Both,
+    Left,
+    Right,
+}
+
+impl BlockedSide {
+    pub fn is_both(&self) -> bool {
+        *self == Self::Both
+    }
+
+    /// Whether it stops only one side.
+    pub fn one_way(self) -> bool {
+        !self.is_both()
+    }
+
+    /// The other side; both sides stay both.
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::Both => Self::Both,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
         }
     }
 }
@@ -574,6 +611,9 @@ pub struct PathElement {
     pub shrink: bool,
     #[serde(alias = "block_light")]
     pub blocks: Blocks,
+    /// Which side its blocking stops.
+    #[serde(default, skip_serializing_if = "BlockedSide::is_both")]
+    pub blocked_side: BlockedSide,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -826,5 +866,27 @@ mod tests {
             Blocks::LightAndVision,
             "walls block by default"
         );
+        assert_eq!(wall.blocked_side, BlockedSide::Both);
+    }
+
+    /// Walls block both ways unless told otherwise, and only a one-way
+    /// wall writes which side.
+    #[test]
+    fn blocked_side_is_written_only_when_one_way() {
+        let wall = serde_json::json!({
+            "id": 1, "points": [[0.0, 0.0], [1.0, 0.0]], "closed": false,
+            "texture": "", "color": "#ffffffff", "kind": 0, "joint": 1,
+            "normalize_uv": true, "shadow": false,
+        });
+        let mut wall: Wall = serde_json::from_value(wall).unwrap();
+        let json = serde_json::to_value(&wall).unwrap();
+        assert!(json.get("blocked_side").is_none());
+        wall.blocked_side = BlockedSide::Left;
+        let json = serde_json::to_value(&wall).unwrap();
+        assert_eq!(json["blocked_side"], "left");
+        let back: Wall = serde_json::from_value(json).unwrap();
+        assert_eq!(back.blocked_side, BlockedSide::Left);
+        assert_eq!(BlockedSide::Left.flipped(), BlockedSide::Right);
+        assert_eq!(BlockedSide::Both.flipped(), BlockedSide::Both);
     }
 }

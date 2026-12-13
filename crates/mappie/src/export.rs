@@ -414,6 +414,7 @@ pub fn summary(file: &Uvtt, options: &vtt::Options) -> String {
     let mut lines = file.line_of_sight.len() + file.objects_line_of_sight.len();
     if !options.vision_only_as_walls {
         lines += file.vision_only_line_of_sight.len();
+        lines += file.vision_only_objects_line_of_sight.len();
     }
     format!(
         "{}, {}, {}",
@@ -561,13 +562,14 @@ mod tests {
         let mut file = Uvtt::new(glam::Vec2::ONE, 1);
         file.line_of_sight = vec![vec![]; 3];
         file.vision_only_line_of_sight = vec![vec![]; 2];
+        file.vision_only_objects_line_of_sight = vec![vec![]; 4];
         let options = vtt::Options::default();
         assert_eq!(summary(&file, &options), "3 sight lines, 0 doors, 0 lights");
         let options = vtt::Options {
             vision_only_as_walls: false,
             ..options
         };
-        assert_eq!(summary(&file, &options), "5 sight lines, 0 doors, 0 lights");
+        assert_eq!(summary(&file, &options), "9 sight lines, 0 doors, 0 lights");
     }
 
     #[test]

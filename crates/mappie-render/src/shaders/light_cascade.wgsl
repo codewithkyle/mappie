@@ -16,6 +16,8 @@
 @group(0) @binding(5) var surface: texture_2d<f32>;
 @group(0) @binding(6) var upper: texture_2d<f32>;
 @group(0) @binding(7) var cascade_out: texture_storage_2d<rgba16float, write>;
+/// Walls and paths that stop light one way (light_one_way.wgsl).
+@group(0) @binding(8) var<storage, read> one_way: array<OneWay>;
 
 const TAU: f32 = 6.28318530718;
 /// Length of cascade 0's interval.
@@ -32,10 +34,17 @@ fn interval_start(i: u32) -> f32 {
 /// `end` (rgb), and how much of what's beyond still gets through (a).
 fn trace(origin: vec2<f32>, dir: vec2<f32>, start: f32, end: f32) -> vec4<f32> {
     let max_step = max((end - start) / INTERVAL_STEPS, 1.0);
+    // A one-way line stopping light from beyond it ends the interval
+    // there, with nothing getting through; one before the interval starts
+    // hides all of it.
+    let stop = one_way_cut(origin, dir, 0.0, end);
+    if stop < start {
+        return vec4(0.0);
+    }
     var light = vec3(0.0);
     var through = 1.0;
     var t = start;
-    for (var i = 0; i < MAX_STEPS && t < end; i++) {
+    for (var i = 0; i < MAX_STEPS && t < stop; i++) {
         let p = origin + dir * t;
         if !in_grid(p) {
             break;
@@ -47,7 +56,7 @@ fn trace(origin: vec2<f32>, dir: vec2<f32>, start: f32, end: f32) -> vec4<f32> {
             return vec4(light + through * e, 0.0);
         }
         // Never step past the nearest occluder, so thin walls aren't skipped.
-        let dt = min(clamp(d, 1.0, max_step), end - t);
+        let dt = min(clamp(d, 1.0, max_step), stop - t);
         let mid = (p + dir * (dt * 0.5)) / vec2<f32>(grid.size);
         let m = textureSampleLevel(emission, emission_sampler, mid, log2(dt));
         let absorbed = 1.0 - exp(-grid.extinction * dt);
@@ -55,7 +64,7 @@ fn trace(origin: vec2<f32>, dir: vec2<f32>, start: f32, end: f32) -> vec4<f32> {
         through *= 1.0 - absorbed;
         t += dt;
     }
-    return vec4(light, through);
+    return vec4(light, select(through, 0.0, stop < end));
 }
 
 /// Average of the 4 directions in cascade `block`'s probe that refine
@@ -71,7 +80,8 @@ fn upper_probe(probe: vec2<i32>, k: u32, block: u32) -> vec3<f32> {
 }
 
 /// What the next cascade up sees past this interval, interpolated between
-/// its four probes nearest `origin`.
+/// its four probes nearest `origin`. Probes a one-way line stops light from
+/// are left out, as the line is too thin to keep them apart otherwise.
 fn merge(origin: vec2<f32>, k: u32, block: u32) -> vec3<f32> {
     let probes = vec2<i32>(grid.size / block);
     let g = origin / f32(block) - 0.5;
@@ -80,11 +90,32 @@ fn merge(origin: vec2<f32>, k: u32, block: u32) -> vec3<f32> {
     let hi = probes - 1;
     let p00 = clamp(base, vec2(0), hi);
     let p11 = clamp(base + 1, vec2(0), hi);
-    let a = upper_probe(p00, k, block);
-    let b = upper_probe(vec2(p11.x, p00.y), k, block);
-    let c = upper_probe(vec2(p00.x, p11.y), k, block);
-    let d = upper_probe(p11, k, block);
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    let p10 = vec2(p11.x, p00.y);
+    let p01 = vec2(p00.x, p11.y);
+    let w = vec4(
+        (1.0 - f.x) * (1.0 - f.y) * seen_from(p00, origin, block),
+        f.x * (1.0 - f.y) * seen_from(p10, origin, block),
+        (1.0 - f.x) * f.y * seen_from(p01, origin, block),
+        f.x * f.y * seen_from(p11, origin, block),
+    );
+    let total = w.x + w.y + w.z + w.w;
+    if total <= 0.0 {
+        return vec3(0.0);
+    }
+    let sum = w.x * upper_probe(p00, k, block) + w.y * upper_probe(p10, k, block)
+        + w.z * upper_probe(p01, k, block) + w.w * upper_probe(p11, k, block);
+    return sum / total;
+}
+
+/// 1 if light from upper probe `probe` reaches `origin` past one-way lines,
+/// otherwise 0.
+fn seen_from(probe: vec2<i32>, origin: vec2<f32>, block: u32) -> f32 {
+    let to = (vec2<f32>(probe) + 0.5) * f32(block) - origin;
+    let dist = length(to);
+    if dist < 1e-3 {
+        return 1.0;
+    }
+    return select(0.0, 1.0, one_way_cut(origin, to / dist, 0.0, dist) >= dist);
 }
 
 @compute @workgroup_size(8, 8)

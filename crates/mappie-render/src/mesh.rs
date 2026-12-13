@@ -6,7 +6,8 @@ use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
 use mappie_doc::{
-    Cave, Color, DropShadow, Level, Object, PathElement, Pattern, Portal, Tiles, Transform, Wall,
+    BlockedSide, Cave, Color, DropShadow, Level, Object, PathElement, Pattern, Portal, Tiles,
+    Transform, Wall,
 };
 
 use mappie_assets::RecolorRule;
@@ -216,8 +217,12 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
     let mut mesh = SceneMesh::default();
     let (closed, open): (Vec<Portal>, Vec<Portal>) =
         level.portals.iter().cloned().partition(|p| p.closed);
+    // One-way walls and paths aren't in the mask, which stops light both
+    // ways; the lighting checks them as lines ([`one_way_occluders`]).
     for w in level.walls.iter().filter(|w| w.blocks.light()) {
-        wall(&mut mesh, w, &open, size(&w.texture));
+        if !w.blocked_side.one_way() {
+            wall(&mut mesh, w, &open, size(&w.texture));
+        }
     }
     for p in closed.iter().filter(|p| p.wall.is_none()) {
         let half = size(&p.texture) * 0.5;
@@ -225,7 +230,9 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
         mesh.quad(kind, &p.texture, &p.transform, half, false, Color::WHITE);
     }
     for p in level.paths.iter().filter(|p| p.blocks.light()) {
-        path(&mut mesh, p, size(&p.texture));
+        if !p.blocked_side.one_way() {
+            path(&mut mesh, p, size(&p.texture));
+        }
     }
     for o in level.objects.iter().filter(|o| o.blocks.light()) {
         let half = size(&o.texture) * 0.5;
@@ -233,6 +240,37 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
         mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
     }
     mesh
+}
+
+/// Walls and paths that stop light one way, as lines in world space whose
+/// points run so that the side they stop is on the right (y down). Walls
+/// are cut where open doors are, as in [`build_occluders`].
+pub fn one_way_occluders(level: &Level) -> Vec<Vec<Vec2>> {
+    let open: Vec<Portal> = level
+        .portals
+        .iter()
+        .filter(|p| !p.closed)
+        .cloned()
+        .collect();
+    let mut out = Vec::new();
+    for w in level.walls.iter().filter(|w| w.blocks.light()) {
+        if w.blocked_side.one_way() {
+            let gaps = wall_gaps(w, &open);
+            for line in crate::vtt::wall_lines(w, &gaps) {
+                out.push(blocked_on_right(line, w.blocked_side));
+            }
+        }
+    }
+    for p in level.paths.iter().filter(|p| p.blocks.light()) {
+        if p.blocked_side.one_way() {
+            let mut line = path_centerline(p);
+            if p.closed && line.len() > 2 {
+                line.push(line[0]);
+            }
+            out.push(blocked_on_right(line, p.blocked_side));
+        }
+    }
+    out
 }
 
 /// How wide a cave's rock band is without a wall texture, in cells.
@@ -898,6 +936,16 @@ pub fn path_centerline(p: &PathElement) -> Vec<Vec2> {
     }
 }
 
+/// `points`, a wall's or path's line in the order its points were drawn,
+/// running so that the side `side` stops is on the right (y down). Lines
+/// that block both ways keep their order.
+pub fn blocked_on_right(mut points: Vec<Vec2>, side: BlockedSide) -> Vec<Vec2> {
+    if side == BlockedSide::Left {
+        points.reverse();
+    }
+    points
+}
+
 /// A pattern's polygon in world space.
 pub fn pattern_outline(p: &Pattern) -> Vec<Vec2> {
     p.outline()
@@ -1225,6 +1273,7 @@ mod tests {
                 normalize_uv: false,
                 shadow: false,
                 blocks: Blocks::LightAndVision,
+                blocked_side: Default::default(),
             }],
             ..Default::default()
         };
@@ -1280,6 +1329,7 @@ mod tests {
             grow: false,
             shrink: false,
             blocks: Blocks::None,
+            blocked_side: Default::default(),
         };
         let mut level = Level {
             paths: vec![fence],
@@ -1317,6 +1367,7 @@ mod tests {
             normalize_uv: false,
             shadow: false,
             blocks: Blocks::LightAndVision,
+            blocked_side: Default::default(),
         };
         let level = Level {
             walls: vec![wall],
@@ -1354,6 +1405,7 @@ mod tests {
             normalize_uv: false,
             shadow: false,
             blocks: Blocks::LightAndVision,
+            blocked_side: Default::default(),
         };
         let corner_points = |joint| {
             let level = Level {
@@ -1392,6 +1444,7 @@ mod tests {
             normalize_uv: false,
             shadow: false,
             blocks: Blocks::LightAndVision,
+            blocked_side: Default::default(),
         };
         let door = |wall| Portal {
             id: 8,

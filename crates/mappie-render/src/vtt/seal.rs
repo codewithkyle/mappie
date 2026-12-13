@@ -36,6 +36,8 @@ pub(super) struct Piece {
     pub blocks: Blocks,
     /// An object's outline, which has its own list.
     pub object: bool,
+    /// It stops only what's on its right.
+    pub one_way: bool,
 }
 
 /// A loose end that comes close to a line without touching it, in world
@@ -286,6 +288,7 @@ mod tests {
                 .collect(),
             blocks: Blocks::LightAndVision,
             object: false,
+            one_way: false,
         }
     }
 

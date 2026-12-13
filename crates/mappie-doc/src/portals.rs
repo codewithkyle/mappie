@@ -162,6 +162,7 @@ mod tests {
             normalize_uv: false,
             shadow: false,
             blocks: Blocks::LightAndVision,
+            blocked_side: Default::default(),
         });
         level
     }

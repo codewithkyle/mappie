@@ -4,7 +4,10 @@
 //! What blocks light here is the same as what Mappie lights with
 //! ([`crate::mesh::build_occluders`]): the same walls, the same openings in
 //! them, the same paths and cave edges. Things that block only vision go in
-//! Mappie's own `vision_only_line_of_sight` too.
+//! Mappie's own `vision_only_line_of_sight` (walls and paths) or
+//! `vision_only_objects_line_of_sight` (objects) too, and walls and paths
+//! that block one way in `one_way_line_of_sight`, their points running so
+//! that the side they stop is on the right.
 //!
 //! Loose ends just short of another line are moved onto it, and ones a
 //! little further off are reported ([`seal`]).
@@ -18,7 +21,7 @@ use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::edit::{ElementRef, Kind};
 use mappie_doc::vtt::{self, Line, Point, Uvtt};
-use mappie_doc::{Blocks, Grid, Level, Lighting, Object, Portal, Wall, area};
+use mappie_doc::{BlockedSide, Blocks, Grid, Level, Lighting, Object, Portal, Wall, area};
 
 use crate::mesh::{self, path_centerline};
 use crate::textures::AlphaMask;
@@ -113,7 +116,7 @@ pub fn build<'a>(
         for w in &level.walls {
             let gaps = mesh::wall_gaps(w, &level.portals);
             for line in wall_lines(w, &gaps) {
-                out.add(w.blocks, &line, false);
+                out.add(w.blocks, w.blocked_side, line, false);
             }
         }
         if let Some(cave) = &level.cave
@@ -125,21 +128,17 @@ pub fn build<'a>(
                 if closed {
                     line.push(line[0]);
                 }
-                out.add(cave.blocks, &line, false);
+                out.add(cave.blocks, BlockedSide::Both, line, false);
             }
         }
     }
     if options.paths_and_objects {
         for p in &level.paths {
-            let mut line = path_centerline(p);
-            if p.closed && line.len() > 2 && line.first() != line.last() {
-                line.push(line[0]);
-            }
-            out.add(p.blocks, &line, false);
+            out.add(p.blocks, p.blocked_side, path_line(p), false);
         }
         for o in level.objects.iter().filter(|o| o.blocks != Blocks::None) {
             for ring in object_outlines(o, sprite(&o.texture)) {
-                out.add(o.blocks, &ring, true);
+                out.add(o.blocks, BlockedSide::Both, ring, true);
             }
         }
     }
@@ -196,11 +195,7 @@ pub fn vision_only_lines<'a>(
     }
     for p in level.paths.iter().filter(|p| vision(p.blocks)) {
         if shown(Kind::Path, p.id) {
-            let mut line = path_centerline(p);
-            if p.closed && line.len() > 2 && line.first() != line.last() {
-                line.push(line[0]);
-            }
-            out.push(line);
+            out.push(path_line(p));
         }
     }
     for o in level.objects.iter().filter(|o| vision(o.blocks)) {
@@ -220,6 +215,39 @@ pub fn vision_only_lines<'a>(
         }
     }
     out
+}
+
+/// Walls and paths that block one way, as lines in world space whose
+/// points run so that the side they stop is on the right (y down), for
+/// showing which way in the editor. `show` picks which. Walls are whole,
+/// doors and all.
+pub fn one_way_lines(level: &Level, show: impl Fn(ElementRef) -> bool) -> Vec<Vec<Vec2>> {
+    let shown = |kind, id| show(ElementRef { kind, id });
+    let mut out = Vec::new();
+    for w in &level.walls {
+        if w.blocks != Blocks::None && w.blocked_side.one_way() && shown(Kind::Wall, w.id) {
+            let mut line = w.points.clone();
+            if w.closed && line.len() > 2 {
+                line.push(line[0]);
+            }
+            out.push(mesh::blocked_on_right(line, w.blocked_side));
+        }
+    }
+    for p in &level.paths {
+        if p.blocks != Blocks::None && p.blocked_side.one_way() && shown(Kind::Path, p.id) {
+            out.push(mesh::blocked_on_right(path_line(p), p.blocked_side));
+        }
+    }
+    out
+}
+
+/// `p`'s centre line in world space, back to its start if it's closed.
+fn path_line(p: &mappie_doc::PathElement) -> Vec<Vec2> {
+    let mut line = path_centerline(p);
+    if p.closed && line.len() > 2 && line.first() != line.last() {
+        line.push(line[0]);
+    }
+    line
 }
 
 impl crate::Renderer {
@@ -250,21 +278,24 @@ struct Lists {
 }
 
 impl Lists {
-    /// `points` (world space) blocking what `blocks` says. `object` lines
-    /// are objects' outlines, which have their own list.
-    fn add(&mut self, blocks: Blocks, points: &[Vec2], object: bool) {
+    /// `points` (world space) blocking what `blocks` says, on the side
+    /// `side` says. `object` lines are objects' outlines, which have their
+    /// own list.
+    fn add(&mut self, blocks: Blocks, side: BlockedSide, points: Vec<Vec2>, object: bool) {
         if points.len() >= 2 && blocks != Blocks::None {
             self.pieces.push(Piece {
-                points: points.to_vec(),
+                points: mesh::blocked_on_right(points, side),
                 blocks,
                 object,
+                one_way: side.one_way(),
             });
         }
     }
 }
 
-/// Puts `piece` in `file`'s lists by what it blocks. A vision-only line
-/// written for everyone too is written the same both times.
+/// Puts `piece` in `file`'s lists by what it blocks, and in the one-way
+/// list too if it blocks one way. A line in more than one list is written
+/// the same each time.
 fn out_line(file: &mut Uvtt, piece: &Piece, cell: f32, vision_only_as_walls: bool) {
     let mut line: Line = piece
         .points
@@ -275,11 +306,17 @@ fn out_line(file: &mut Uvtt, piece: &Piece, cell: f32, vision_only_as_walls: boo
     if line.len() < 2 {
         return;
     }
-    let everyone = if piece.object {
-        &mut file.objects_line_of_sight
+    let (everyone, vision_only) = if piece.object {
+        (
+            &mut file.objects_line_of_sight,
+            &mut file.vision_only_objects_line_of_sight,
+        )
     } else {
-        &mut file.line_of_sight
+        (&mut file.line_of_sight, &mut file.vision_only_line_of_sight)
     };
+    if piece.one_way && !piece.object && piece.blocks != Blocks::None {
+        file.one_way_line_of_sight.push(line.clone());
+    }
     match piece.blocks {
         Blocks::None => {}
         Blocks::LightAndVision => everyone.push(line),
@@ -287,7 +324,7 @@ fn out_line(file: &mut Uvtt, piece: &Piece, cell: f32, vision_only_as_walls: boo
             if vision_only_as_walls {
                 everyone.push(line.clone());
             }
-            file.vision_only_line_of_sight.push(line);
+            vision_only.push(line);
         }
     }
 }
@@ -297,7 +334,7 @@ fn out_line(file: &mut Uvtt, piece: &Piece, cell: f32, vision_only_as_walls: boo
 /// the end of its last opening round to the start of its first, then the
 /// rest, as Dungeondraft writes it; without openings it ends on its first
 /// point.
-fn wall_lines(w: &Wall, gaps: &[(f32, f32)]) -> Vec<Vec<Vec2>> {
+pub(crate) fn wall_lines(w: &Wall, gaps: &[(f32, f32)]) -> Vec<Vec<Vec2>> {
     let n = w.points.len();
     if n < 2 {
         return Vec::new();
@@ -505,7 +542,7 @@ fn signed_area(ring: &[Vec2]) -> f32 {
 
 /// An open polyline with points dropped wherever that moves it less than
 /// `tolerance` (Douglas-Peucker). The ends stay.
-fn simplify_line(line: &[Vec2], tolerance: f32) -> Vec<Vec2> {
+pub(crate) fn simplify_line(line: &[Vec2], tolerance: f32) -> Vec<Vec2> {
     let n = line.len();
     if n < 3 {
         return line.to_vec();
@@ -568,6 +605,7 @@ mod tests {
             normalize_uv: true,
             shadow: false,
             blocks: Blocks::LightAndVision,
+            blocked_side: Default::default(),
         }
     }
 
@@ -602,6 +640,7 @@ mod tests {
             grow: false,
             shrink: false,
             blocks,
+            blocked_side: Default::default(),
         }
     }
 
@@ -794,6 +833,88 @@ mod tests {
         f.write(&mut json).unwrap();
         let json = String::from_utf8(json).unwrap();
         assert!(json.contains(r#""vision_only_line_of_sight":[]"#), "{json}");
+        assert!(
+            json.contains(r#""vision_only_objects_line_of_sight":[]"#),
+            "{json}"
+        );
+        assert!(json.contains(r#""one_way_line_of_sight":[]"#), "{json}");
+    }
+
+    /// A one-way line is in its usual list and ours with the same points,
+    /// running so the side it stops is on the right.
+    #[test]
+    fn one_way_lines_run_with_the_stopped_side_on_the_right() {
+        // Drawn left to right: on screen (y down) its left is above.
+        let drawn = [(1.0, 1.0), (3.0, 1.0)];
+        for (side, expect) in [
+            (BlockedSide::Right, [(1.0, 1.0), (3.0, 1.0)]),
+            (BlockedSide::Left, [(3.0, 1.0), (1.0, 1.0)]),
+        ] {
+            let mut p = path(&drawn, false, Blocks::LightAndVision);
+            p.blocked_side = side;
+            let mut w = wall(1, &[(5.0, 5.0), (6.0, 5.0)], false);
+            w.blocks = Blocks::Vision;
+            w.blocked_side = side;
+            let level = Level {
+                paths: vec![p],
+                walls: vec![w],
+                ..Default::default()
+            };
+            let f = file(&level, Options::default());
+            assert_eq!(f.one_way_line_of_sight.len(), 2);
+            for line in &f.one_way_line_of_sight {
+                assert!(f.line_of_sight.contains(line), "{side:?}");
+            }
+            assert!(
+                f.vision_only_line_of_sight
+                    .contains(&f.one_way_line_of_sight[0])
+            );
+            assert_eq!(points(&f.one_way_line_of_sight[1]), expect, "{side:?}");
+
+            // Left out of the usual list, it still matches ours.
+            let options = Options {
+                vision_only_as_walls: false,
+                ..Default::default()
+            };
+            let f = file(&level, options);
+            assert_eq!(
+                f.vision_only_line_of_sight,
+                [f.one_way_line_of_sight[0].clone()]
+            );
+        }
+
+        // Both ways is the usual line, as drawn, and not in our list.
+        let level = Level {
+            paths: vec![path(&drawn, false, Blocks::LightAndVision)],
+            ..Default::default()
+        };
+        let f = file(&level, Options::default());
+        assert!(f.one_way_line_of_sight.is_empty());
+        assert_eq!(points(&f.line_of_sight[0]), [(1.0, 1.0), (3.0, 1.0)]);
+    }
+
+    #[test]
+    fn one_way_lines_are_found_for_the_editor() {
+        let mut w = wall(1, &[(1.0, 1.0), (3.0, 1.0)], false);
+        w.blocked_side = BlockedSide::Left;
+        let mut p = path(&[(1.0, 2.0), (2.0, 2.0)], false, Blocks::None);
+        p.blocked_side = BlockedSide::Right;
+        let level = Level {
+            walls: vec![w, wall(2, &[(5.0, 5.0), (6.0, 5.0)], false)],
+            paths: vec![p],
+            ..Default::default()
+        };
+        let all = one_way_lines(&level, |_| true);
+        assert_eq!(
+            all.len(),
+            1,
+            "both-ways walls and paths blocking nothing aren't"
+        );
+        assert_eq!(
+            all[0],
+            [Vec2::new(3.0, 1.0) * CELL, Vec2::new(1.0, 1.0) * CELL]
+        );
+        assert!(one_way_lines(&level, |r| r.kind == Kind::Path).is_empty());
     }
 
     #[test]
@@ -810,6 +931,7 @@ mod tests {
         assert_eq!(points(&f.line_of_sight[0]), [(1.0, 1.0), (3.0, 1.0)]);
         assert!(f.objects_line_of_sight.is_empty());
         assert!(f.vision_only_line_of_sight.is_empty());
+        assert!(f.vision_only_objects_line_of_sight.is_empty());
     }
 
     #[test]
@@ -883,10 +1005,24 @@ mod tests {
         };
         let f = file(&level, Options::default());
         assert_eq!(
-            points(&f.vision_only_line_of_sight[0]),
+            points(&f.vision_only_objects_line_of_sight[0]),
             [(3.5, 3.5), (4.5, 3.5), (4.5, 4.5), (3.5, 4.5), (3.5, 3.5)]
         );
-        assert_eq!(f.objects_line_of_sight, f.vision_only_line_of_sight);
+        assert_eq!(f.objects_line_of_sight, f.vision_only_objects_line_of_sight);
+        // Objects have their own vision-only list, apart from the walls'.
+        assert!(f.vision_only_line_of_sight.is_empty());
+        assert!(f.line_of_sight.is_empty());
+
+        let f = file(
+            &level,
+            Options {
+                vision_only_as_walls: false,
+                ..Default::default()
+            },
+        );
+        assert!(f.objects_line_of_sight.is_empty());
+        assert_eq!(f.vision_only_objects_line_of_sight.len(), 1);
+        assert!(f.vision_only_line_of_sight.is_empty());
     }
 
     #[test]

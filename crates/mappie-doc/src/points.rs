@@ -337,6 +337,7 @@ mod tests {
                 normalize_uv: false,
                 shadow: false,
                 blocks: Blocks::LightAndVision,
+                blocked_side: Default::default(),
             }],
             portals: vec![Portal {
                 id: 3,
@@ -453,6 +454,7 @@ mod tests {
                 grow: false,
                 shrink: false,
                 blocks: Blocks::None,
+                blocked_side: Default::default(),
             }],
             ..Default::default()
         }

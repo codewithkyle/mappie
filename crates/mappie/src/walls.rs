@@ -124,5 +124,6 @@ fn wall(texture: &str, points: Vec<Vec2>, closed: bool) -> Wall {
         normalize_uv: true,
         shadow: false,
         blocks: mappie_doc::Blocks::LightAndVision,
+        blocked_side: Default::default(),
     }
 }

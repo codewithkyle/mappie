@@ -193,6 +193,7 @@ impl PathTool {
             grow: false,
             shrink: false,
             blocks: mappie_doc::Blocks::None,
+            blocked_side: Default::default(),
         }
     }
 

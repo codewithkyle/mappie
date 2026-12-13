@@ -221,6 +221,7 @@ impl Importer {
                 normalize_uv: w.normalize_uv,
                 shadow: w.shadow,
                 blocks: Blocks::LightAndVision,
+                blocked_side: Default::default(),
             })
             .collect();
 
@@ -349,6 +350,7 @@ impl Importer {
                     grow: p.grow,
                     shrink: p.shrink,
                     blocks: p.block_light.into(),
+                    blocked_side: Default::default(),
                 })
                 .collect(),
             objects: l
