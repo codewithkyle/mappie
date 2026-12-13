@@ -23,7 +23,7 @@ pub struct Region {
 }
 
 impl Region {
-    fn spanning(low: UVec2, high: UVec2) -> Self {
+    pub(crate) fn spanning(low: UVec2, high: UVec2) -> Self {
         Self {
             x: low.x,
             y: low.y,
@@ -269,7 +269,7 @@ pub struct Brush {
 
 impl Brush {
     /// How much it covers something `distance` from its center, 0..1.
-    fn coverage(&self, distance: f32) -> f32 {
+    pub(crate) fn coverage(&self, distance: f32) -> f32 {
         let fade = (self.radius * self.softness).max(1e-3);
         let t = ((self.radius - distance) / fade).clamp(0.0, 1.0);
         self.strength * t * t * (3.0 - 2.0 * t)

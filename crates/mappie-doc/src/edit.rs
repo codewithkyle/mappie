@@ -6,6 +6,7 @@
 
 use glam::Vec2;
 
+use crate::cave::CaveChange;
 use crate::resize::Resize;
 use crate::terrain::TerrainChange;
 use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Tiles, Wall};
@@ -333,6 +334,7 @@ pub struct Edit {
     pub level: usize,
     changes: Vec<Change>,
     terrain: Option<TerrainChange>,
+    cave: Option<CaveChange>,
     resize: Option<Resize>,
 }
 
@@ -344,6 +346,19 @@ impl Edit {
             level,
             changes: Vec::new(),
             terrain: Some(change),
+            cave: None,
+            resize: None,
+        }
+    }
+
+    /// A step that changed only the cave, which has already been applied.
+    pub fn cave(label: impl Into<String>, level: usize, change: CaveChange) -> Self {
+        Self {
+            label: label.into(),
+            level,
+            changes: Vec::new(),
+            terrain: None,
+            cave: Some(change),
             resize: None,
         }
     }
@@ -355,6 +370,7 @@ impl Edit {
             level,
             changes: Vec::new(),
             terrain: None,
+            cave: None,
             resize: Some(change),
         }
     }
@@ -367,8 +383,15 @@ impl Edit {
         self.terrain.is_some()
     }
 
+    pub fn changes_cave(&self) -> bool {
+        self.cave.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.terrain.is_none() && self.resize.is_none()
+        self.changes.is_empty()
+            && self.terrain.is_none()
+            && self.cave.is_none()
+            && self.resize.is_none()
     }
 
     fn redo(&self, doc: &mut Document) {
@@ -381,6 +404,9 @@ impl Edit {
         }
         if let Some(t) = &self.terrain {
             t.apply(level, &doc.grid, false);
+        }
+        if let Some(c) = &self.cave {
+            c.apply(level, false);
         }
     }
 
@@ -396,6 +422,9 @@ impl Edit {
         }
         if let Some(t) = &self.terrain {
             t.apply(level, &doc.grid, true);
+        }
+        if let Some(c) = &self.cave {
+            c.apply(level, true);
         }
     }
 
@@ -433,6 +462,7 @@ impl<'a> EditBuilder<'a> {
                 level,
                 changes: Vec::new(),
                 terrain: None,
+                cave: None,
                 resize: None,
             },
         }
@@ -555,6 +585,13 @@ impl History {
             && last.touched(true) == edit.touched(true)
         {
             last.changes.extend(edit.changes);
+            if let (
+                Some(CaveChange::Replaced { after, .. }),
+                Some(CaveChange::Replaced { after: now, .. }),
+            ) = (&mut last.cave, edit.cave)
+            {
+                *after = now;
+            }
             self.next_serial += 1;
             *serial = self.next_serial;
             return;

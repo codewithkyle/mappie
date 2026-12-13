@@ -14,6 +14,7 @@ use mappie_doc::{Document, PackRef};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
+use crate::caves::CaveTool;
 use crate::doors::DoorTool;
 use crate::export;
 use crate::help;
@@ -74,10 +75,14 @@ pub struct App {
     pub(crate) doors: DoorTool,
     pub(crate) lights: LightTool,
     pub(crate) terrain: TerrainTool,
+    pub(crate) caves: CaveTool,
     /// Floor tilesets, wall textures and path textures the tools offer.
     pub(crate) tilesets: Vec<Asset>,
     pub(crate) wall_textures: Vec<Asset>,
     pub(crate) path_textures: Vec<Asset>,
+    /// Cave floors and walls the cave tool offers.
+    pub(crate) cave_floors: Vec<Asset>,
+    pub(crate) cave_walls: Vec<Asset>,
     /// Search text for changing the selection's art.
     pub(crate) art_query: String,
     /// The menu for changing the selection's art was showing last frame, and
@@ -163,6 +168,7 @@ pub(crate) enum Tool {
     Object,
     Light,
     Terrain,
+    Cave,
 }
 
 /// A tool as the rail and shortcuts offer it.
@@ -190,7 +196,7 @@ const fn info(
     }
 }
 
-pub(crate) const TOOLS: [ToolInfo; 9] = [
+pub(crate) const TOOLS: [ToolInfo; 10] = [
     info(
         Tool::Select,
         "Select",
@@ -247,6 +253,13 @@ pub(crate) const TOOLS: [ToolInfo; 9] = [
         "T",
         icon::PAINT_BRUSH,
         "Paint the ground",
+    ),
+    info(
+        Tool::Cave,
+        "Cave",
+        "C",
+        icon::MOUNTAINS,
+        "Paint caves: a floor with rock walls along its edge",
     ),
 ];
 
@@ -325,6 +338,8 @@ impl App {
             tilesets,
             walls: wall_textures,
             paths: path_textures,
+            cave_floors,
+            cave_walls,
         } = packs::load(&wanted);
         let thumbs = Thumbnails::new(assets.clone(), cc.egui_ctx.clone());
         let catalog_job = {
@@ -360,9 +375,12 @@ impl App {
             doors: DoorTool::default(),
             lights: LightTool::default(),
             terrain: TerrainTool::default(),
+            caves: CaveTool::default(),
             tilesets,
             wall_textures,
             path_textures,
+            cave_floors,
+            cave_walls,
             art_query: String::new(),
             art_was_open: false,
             art_menu_open: false,
@@ -453,6 +471,7 @@ impl App {
         self.patterns.cancel();
         self.lights.cancel();
         self.terrain.forget();
+        self.caves.cancel();
         self.objects.forget();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
@@ -560,7 +579,10 @@ impl App {
     /// A tool is partway through something that undo or switching tools
     /// would disturb.
     pub(crate) fn is_busy(&self) -> bool {
-        self.select.is_busy() || self.terrain.is_busy() || self.objects.is_busy()
+        self.select.is_busy()
+            || self.terrain.is_busy()
+            || self.caves.is_busy()
+            || self.objects.is_busy()
     }
 
     /// A dialog is waiting for an answer, so the map shouldn't react.
@@ -868,6 +890,8 @@ impl App {
         self.tilesets = library.tilesets;
         self.wall_textures = library.walls;
         self.path_textures = library.paths;
+        self.cave_floors = library.cave_floors;
+        self.cave_walls = library.cave_walls;
         self.thumbs = Thumbnails::new(self.assets.clone(), ctx.clone());
         // Still working from the old packs, if it's not done.
         self.catalog_job = None;
@@ -880,6 +904,7 @@ impl App {
         self.doors.assets_changed(&self.assets);
         self.lights.assets_changed(&self.assets);
         self.terrain.assets_changed();
+        self.caves.assets_changed(&self.assets);
         {
             let mut renderer = self.render_state.renderer.write();
             let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
@@ -894,6 +919,7 @@ impl App {
         }
         self.room.cancel();
         self.lights.cancel();
+        self.caves.cancel();
         self.tool = tool;
         self.side_tab = SideTab::Properties;
     }
@@ -975,6 +1001,10 @@ impl eframe::App for App {
                     let level = &open.doc.levels[self.level];
                     self.patterns.choose_defaults(level, &self.tilesets);
                 }
+                if self.tool == Tool::Cave {
+                    self.caves
+                        .choose_defaults(&self.cave_floors, &self.cave_walls);
+                }
                 if self.tool == Tool::Wall {
                     let level = &open.doc.levels[self.level];
                     self.walls.choose_defaults(level, &self.wall_textures);
@@ -1028,6 +1058,7 @@ impl eframe::App for App {
                             .ui(ui, &response, &view, panning, &mut target, &mut self.thumbs)
                     }
                     Tool::Terrain => self.terrain.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Cave => self.caves.ui(ui, &response, &view, panning, &mut target),
                 }
             })
             .inner;

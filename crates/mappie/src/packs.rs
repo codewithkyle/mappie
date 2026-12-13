@@ -81,6 +81,8 @@ pub struct Library {
     pub tilesets: Vec<Asset>,
     pub walls: Vec<Asset>,
     pub paths: Vec<Asset>,
+    pub cave_floors: Vec<Asset>,
+    pub cave_walls: Vec<Asset>,
 }
 
 /// Looks through every folder for packs, then reads Dungeondraft's own assets
@@ -140,6 +142,7 @@ pub fn load(wanted: &Wanted) -> Library {
         }
     }
     let (tilesets, walls, paths) = line_assets(&lib);
+    let (cave_floors, cave_walls) = crate::caves::cave_assets(&lib, &tilesets);
     Library {
         assets: Arc::new(lib),
         errors,
@@ -148,6 +151,8 @@ pub fn load(wanted: &Wanted) -> Library {
         tilesets,
         walls,
         paths,
+        cave_floors,
+        cave_walls,
     }
 }
 

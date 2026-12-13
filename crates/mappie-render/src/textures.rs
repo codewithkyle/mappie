@@ -93,7 +93,18 @@ pub struct TextureCache {
     pub missing: GpuTexture,
     /// Mid-gray, for unused slots.
     pub neutral: GpuTexture,
+    /// Textures Mappie makes itself, by their [`BUILT_IN`] names.
+    built_in: Vec<(&'static str, GpuTexture)>,
 }
+
+/// Plain white, for areas drawn in a plain colour.
+pub const WHITE: &str = "mappie:white";
+/// Opaque in the middle fading to clear at v = 1 and clear before the
+/// middle: a strip of it along an edge shades one side of it.
+pub const EDGE_SHADE: &str = "mappie:edge-shade";
+
+/// Every texture name that starts with this is one of Mappie's own.
+const BUILT_IN: &str = "mappie:";
 
 impl TextureCache {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
@@ -144,12 +155,36 @@ impl TextureCache {
             "neutral",
             &prepare(gray, 4, TextureKind::Color),
         );
+        let white = RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
+        const SHADE_HEIGHT: u32 = 64;
+        let shade = RgbaImage::from_fn(4, SHADE_HEIGHT, |_, y| {
+            let v = (y as f32 + 0.5) / SHADE_HEIGHT as f32;
+            let t = ((1.0 - v) * 2.0).clamp(0.0, 1.0);
+            let a = if v < 0.5 { 0.0 } else { t * t };
+            image::Rgba([255, 255, 255, (a * 255.0).round() as u8])
+        });
+        let built_in = [(WHITE, white), (EDGE_SHADE, shade)]
+            .into_iter()
+            .map(|(name, img)| {
+                let size = img.width().max(img.height());
+                let tex = upload(
+                    device,
+                    queue,
+                    &layout,
+                    &samplers,
+                    name,
+                    &prepare(img, size, TextureKind::Color),
+                );
+                (name, tex)
+            })
+            .collect();
         Self {
             layout,
             samplers,
             textures: HashMap::new(),
             missing,
             neutral,
+            built_in,
         }
     }
 
@@ -158,6 +193,12 @@ impl TextureCache {
     }
 
     pub fn get(&self, kind: TextureKind, path: &str) -> Option<&GpuTexture> {
+        if path.starts_with(BUILT_IN) {
+            return (kind == TextureKind::Color)
+                .then(|| self.built_in.iter().find(|(n, _)| *n == path))
+                .flatten()
+                .map(|(_, t)| t);
+        }
         self.textures.get(&(kind, path.to_owned()))
     }
 

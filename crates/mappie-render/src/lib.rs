@@ -628,9 +628,16 @@ impl Renderer {
 
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
         let rule = |p: &str| assets.recolor_rule(p);
-        let mesh = mesh::build_level_with(level, shadow, size, rule);
+        let cell = doc.grid.cell_size;
+        let cave = level.cave.as_ref().filter(|c| c.area.fits(&doc.grid));
+        let mut mesh = cave.map_or_else(SceneMesh::default, |c| mesh::build_cave(c, cell, size));
+        mesh.append(mesh::build_level_with(level, shadow, size, rule));
         let mesh = GpuMesh::new(device, mesh);
-        let occluders = GpuMesh::new(device, mesh::build_occluders(level, size));
+        let mut occluders = mesh::build_occluders(level, size);
+        if let Some(c) = cave {
+            occluders.append(mesh::build_cave_occluders(c, cell, size));
+        }
+        let occluders = GpuMesh::new(device, occluders);
         if let Some(scene) = &mut self.scene {
             scene.mesh = mesh;
             scene.occluders = occluders;
@@ -999,6 +1006,10 @@ fn sprite_textures(level: &Level) -> BTreeSet<&str> {
     out.extend(level.objects.iter().map(|o| o.texture.as_str()));
     out.extend(level.walls.iter().map(|w| w.texture.as_str()));
     out.extend(level.portals.iter().map(|p| p.texture.as_str()));
+    if let Some(cave) = &level.cave {
+        out.extend(cave.texture.as_deref());
+        out.extend(cave.wall_texture.as_deref());
+    }
     out.extend(
         level
             .tiles

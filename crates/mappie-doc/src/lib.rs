@@ -7,6 +7,8 @@
 //! Asset references stay as Dungeondraft `res://` paths so they resolve
 //! against the same asset packs.
 
+pub mod area;
+pub mod cave;
 mod color;
 pub mod edit;
 mod import;
@@ -249,17 +251,51 @@ impl Tiles {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// A level's cave: a floor painted anywhere on the map, with a band of
+/// rock along its edge that blocks light.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cave {
-    /// Dungeondraft's encoding, not yet decoded.
-    #[serde(with = "base64_bytes")]
-    pub dd_bitmap: Vec<u8>,
-    #[serde(with = "base64_bytes")]
-    pub dd_entrance_bitmap: Vec<u8>,
+    /// Where the cave floor is.
+    pub area: area::Mask,
+    /// Where the edge is left open, without rock and letting light through.
+    pub entrances: area::Mask,
+    /// The floor's texture; without one the floor is plain `ground_color`.
+    pub texture: Option<AssetPath>,
+    /// The rock along the edge; without one, a plain band of `wall_color`.
+    pub wall_texture: Option<AssetPath>,
     pub ground_color: Color,
     pub wall_color: Color,
-    pub texture: Option<AssetPath>,
+    /// How much the floor darkens towards the walls, 0..1.
+    pub shading: f32,
+    pub block_light: bool,
+    /// Outside the cave is solid rock (`wall_color`) instead of whatever's
+    /// beneath.
+    pub fill_outside: bool,
+    /// Dungeondraft's own cave data, kept as it was imported in case our
+    /// reading of it ([`cave::from_dungeondraft`]) turns out wrong.
+    #[serde(with = "base64_bytes", skip_serializing_if = "Vec::is_empty")]
+    pub dd_bitmap: Vec<u8>,
+    #[serde(with = "base64_bytes", skip_serializing_if = "Vec::is_empty")]
+    pub dd_entrance_bitmap: Vec<u8>,
+}
+
+impl Default for Cave {
+    fn default() -> Self {
+        Self {
+            area: area::Mask::default(),
+            entrances: area::Mask::default(),
+            texture: None,
+            wall_texture: None,
+            ground_color: cave::DEFAULT_COLOR,
+            wall_color: cave::DEFAULT_COLOR,
+            shading: 0.5,
+            block_light: true,
+            fill_outside: false,
+            dd_bitmap: Vec::new(),
+            dd_entrance_bitmap: Vec::new(),
+        }
+    }
 }
 
 /// A textured polygon (floors, rugs...).
@@ -396,7 +432,11 @@ impl Level {
     pub fn assets(&self) -> impl Iterator<Item = &str> {
         let terrain = self.terrain.iter().flat_map(|t| t.slots.iter().flatten());
         terrain
-            .chain(self.cave.iter().flat_map(|c| &c.texture))
+            .chain(
+                self.cave
+                    .iter()
+                    .flat_map(|c| c.texture.iter().chain(&c.wall_texture)),
+            )
             .chain(self.tiles.iter().map(|t| &t.tileset))
             .chain(self.patterns.iter().map(|p| &p.texture))
             .chain(self.walls.iter().map(|w| &w.texture))

@@ -60,6 +60,13 @@ impl Margins {
             if let Some(terrain) = &mut level.terrain {
                 terrain.resize(&doc.grid, self);
             }
+            if let Some(cave) = &mut level.cave {
+                cave.area.resize(&doc.grid, self);
+                cave.entrances.resize(&doc.grid, self);
+                // Dungeondraft's own data no longer fits the map.
+                cave.dd_bitmap.clear();
+                cave.dd_entrance_bitmap.clear();
+            }
         }
         let size = self.size(&doc.grid).as_uvec2();
         doc.grid.width = size.x;

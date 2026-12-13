@@ -2690,3 +2690,135 @@ fn the_pattern_tool_fills_a_shape_with_tiles() {
     }
     assert!(current_level(&h).patterns.is_empty());
 }
+
+/// The cave of the level showing.
+fn cave_of(h: &Harness<App>) -> Option<mappie_doc::Cave> {
+    let app = h.state();
+    app.doc.as_ref().unwrap().doc.levels[app.level].cave.clone()
+}
+
+/// Whether the cave covers screen point `p`.
+fn in_cave(h: &Harness<App>, p: Pos2) -> bool {
+    let app = h.state();
+    let view = app.viewport.last_view.unwrap();
+    let doc = &app.doc.as_ref().unwrap().doc;
+    cave_of(h).is_some_and(|c| c.area.contains(view.to_world(p), doc.grid.cell_size))
+}
+
+fn undo_label(h: &Harness<App>) -> Option<String> {
+    let open = h.state().doc.as_ref().unwrap();
+    open.history.undo_label().map(str::to_owned)
+}
+
+/// Drags with the right button.
+fn right_drag(h: &mut Harness<App>, from: Pos2, to: Pos2) {
+    let button = |h: &Harness<App>, p: Pos2, pressed: bool| {
+        h.event(Event::PointerButton {
+            pos: p,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    };
+    h.hover_at(from);
+    h.step();
+    button(h, from, true);
+    h.step();
+    for i in 1..=8 {
+        h.hover_at(from + (to - from) * (i as f32 / 8.0));
+        h.step();
+    }
+    button(h, to, false);
+    h.step();
+    h.step();
+}
+
+#[test]
+fn cave_tool_paints_erases_fills_and_undoes() {
+    let Some(mut h) = harness() else {
+        return;
+    };
+    // The Outpost has no cave.
+    assert!(cave_of(&h).is_none());
+    key(&mut h, Modifiers::NONE, Key::C);
+    assert_eq!(h.state().tool, crate::app::Tool::Cave);
+    assert_eq!(
+        h.state().caves.floor,
+        "res://textures/caves/rocky/floor.png"
+    );
+    assert_eq!(h.state().caves.wall, "res://textures/caves/rocky/wall.png");
+
+    // A stroke makes the cave, with the chosen floor and walls.
+    let (from, to) = (Pos2::new(560.0, 330.0), Pos2::new(820.0, 420.0));
+    let mid = from + (to - from) * 0.5;
+    drag(&mut h, from, to);
+    let painted = cave_of(&h).expect("a cave");
+    assert_eq!(
+        painted.texture.as_deref(),
+        Some("res://textures/caves/rocky/floor.png")
+    );
+    assert!(in_cave(&h, mid));
+    assert!(!in_cave(&h, Pos2::new(560.0, 700.0)));
+    assert_eq!(undo_label(&h).as_deref(), Some("Paint cave"));
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "cave-painted");
+
+    // Undo takes the whole cave away again, and redo brings it back.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(cave_of(&h).is_none());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(cave_of(&h).unwrap().area, painted.area);
+
+    // A second stroke is undone on its own.
+    drag(&mut h, mid, Pos2::new(700.0, 600.0));
+    assert!(in_cave(&h, Pos2::new(700.0, 590.0)));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(cave_of(&h).unwrap().area, painted.area);
+
+    // Right-dragging erases.
+    right_drag(&mut h, Pos2::new(690.0, 250.0), Pos2::new(690.0, 500.0));
+    assert!(!in_cave(&h, Pos2::new(690.0, 375.0)));
+    assert!(in_cave(&h, from + egui::vec2(20.0, 10.0)));
+    assert_eq!(undo_label(&h).as_deref(), Some("Paint cave"));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(cave_of(&h).unwrap().area, painted.area);
+
+    // Shape mode fills a dragged rectangle.
+    h.state_mut().caves.mode = crate::caves::Mode::Shape;
+    let corner = Pos2::new(900.0, 550.0);
+    drag(&mut h, corner, corner + egui::vec2(150.0, 120.0));
+    assert!(in_cave(&h, corner + egui::vec2(75.0, 60.0)));
+    assert_eq!(undo_label(&h).as_deref(), Some("Fill cave"));
+
+    // Entrances are painted on their own mask.
+    h.state_mut().caves.mode = crate::caves::Mode::Entrance;
+    drag(&mut h, Pos2::new(540.0, 360.0), Pos2::new(590.0, 380.0));
+    assert!(!cave_of(&h).unwrap().entrances.is_blank());
+    assert_eq!(undo_label(&h).as_deref(), Some("Paint cave entrance"));
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "cave-shapes");
+
+    // Settings are undoable.
+    h.get_by_label("Blocks light").click();
+    h.run_steps(3);
+    assert!(!cave_of(&h).unwrap().block_light);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(cave_of(&h).unwrap().block_light);
+
+    // It's all kept in the saved map.
+    let cave = cave_of(&h).unwrap();
+    let path = scratch_file("cave.mappie");
+    assert!(h.state_mut().save_to(path.clone()));
+    let back = mappie_doc::Document::open(&path).unwrap();
+    let saved = back.levels[0].cave.as_ref().unwrap();
+    assert_eq!(saved.area, cave.area);
+    assert_eq!(saved.entrances, cave.entrances);
+
+    // Removing the cave takes it away, as one step.
+    button(&mut h, "\u{E4A6} Remove cave");
+    assert!(cave_of(&h).is_none());
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(cave_of(&h).unwrap().area, cave.area);
+}

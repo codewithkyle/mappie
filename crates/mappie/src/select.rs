@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
 use glam::Vec2;
+use mappie_doc::cave::CaveChange;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
 use mappie_doc::points::{self, Vertex};
 use mappie_doc::portals::{self, Search};
 use mappie_doc::terrain::{Region, TerrainChange};
-use mappie_doc::{Document, ElementId, Level, Light, Terrain};
+use mappie_doc::{Cave, Document, ElementId, Level, Light, Terrain};
 use mappie_render::mesh::{PATH_SUBDIVISIONS, path_centerline};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
@@ -190,6 +191,27 @@ impl Target<'_> {
             lighting: true,
             ..Changed::default()
         }
+    }
+
+    /// Records a cave stroke or fill that has already been applied.
+    pub(crate) fn commit_cave(&mut self, label: &str, change: CaveChange) -> Changed {
+        self.history.push(Edit::cave(label, self.level, change));
+        Changed::EDIT
+    }
+
+    /// Replaces the level's cave (or takes it away) as one undo step;
+    /// `merge` folds it into the last step if that was the same kind of
+    /// change, as when dragging a slider.
+    pub fn set_cave(&mut self, cave: Option<Cave>, label: &str, merge: bool) -> Changed {
+        let level = &mut self.doc.levels[self.level];
+        let before = std::mem::replace(&mut level.cave, cave.clone());
+        let change = CaveChange::Replaced {
+            before,
+            after: cave,
+        };
+        self.history
+            .push_merging(Edit::cave(label, self.level, change), merge);
+        Changed::EDIT
     }
 
     /// Replaces the level's terrain as one undo step.

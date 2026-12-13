@@ -6,12 +6,12 @@ use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
 use mappie_doc::{
-    Color, DropShadow, Level, Object, PathElement, Pattern, Portal, Tiles, Transform, Wall,
+    Cave, Color, DropShadow, Level, Object, PathElement, Pattern, Portal, Tiles, Transform, Wall,
 };
 
 use mappie_assets::RecolorRule;
 
-use crate::textures::{TextureKind, Wrap};
+use crate::textures::{EDGE_SHADE, TextureKind, WHITE, Wrap};
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -212,6 +212,268 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
     mesh
 }
 
+/// How wide a cave's rock band is without a wall texture, in cells.
+const PLAIN_CAVE_WALL: f32 = 0.35;
+/// How far a cave's floor darkens in from its walls, in cells.
+const CAVE_SHADE_REACH: f32 = 0.75;
+/// How much of a cave's rock band blocks light, from its middle out.
+const CAVE_OCCLUDER_SHARE: f32 = 0.5;
+/// The most a cave's edge goes between checks for entrances, in cells.
+const CAVE_EDGE_STEP: f32 = 0.125;
+
+/// A level's cave, drawn on the ground under floors and everything else:
+/// rock outside it if it's filled, its floor, the floor darkening towards
+/// the walls, then the band of rock along its edge, which is left out at
+/// entrances.
+pub fn build_cave(
+    cave: &Cave,
+    cell_size: f32,
+    texture_size: impl Fn(&str) -> Option<UVec2>,
+) -> SceneMesh {
+    let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
+    let mut mesh = SceneMesh::default();
+    let loops = cave.area.outlines(cell_size);
+    if loops.is_empty() {
+        return mesh;
+    }
+    if cave.fill_outside {
+        let spacing = cave.area.spacing(cell_size);
+        let map = Vec2::new(cave.area.width as f32, cave.area.height as f32) * spacing;
+        let t = Transform {
+            position: map * 0.5,
+            ..Default::default()
+        };
+        mesh.quad(
+            TextureKind::Color,
+            WHITE,
+            &t,
+            map * 0.5,
+            false,
+            cave.wall_color,
+        );
+    }
+    let floor = cave.texture.as_deref().unwrap_or(WHITE);
+    for (outer, holes) in nest(&loops) {
+        filled(
+            &mut mesh,
+            floor,
+            outer,
+            &holes,
+            size(floor),
+            cave.ground_color,
+        );
+    }
+    let edges = cave_edges(cave, &loops, cell_size);
+    if cave.shading > 0.0 {
+        let reach = CAVE_SHADE_REACH * cell_size;
+        let tint = Color::rgba(
+            0,
+            0,
+            0,
+            (cave.shading.clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+        for (run, closed) in &edges {
+            mesh.strip(
+                EDGE_SHADE,
+                run,
+                *closed,
+                reach * 2.0,
+                cell_size,
+                tint,
+                &[],
+                false,
+            );
+        }
+    }
+    let (wall, width, repeat) = cave_wall(cave, cell_size, &size);
+    for (run, closed) in &edges {
+        mesh.strip(
+            wall,
+            run,
+            *closed,
+            width,
+            repeat,
+            cave.wall_color,
+            &[],
+            false,
+        );
+    }
+    mesh
+}
+
+/// What blocks light in a cave: the middle of its rock band, apart from
+/// entrances.
+pub fn build_cave_occluders(
+    cave: &Cave,
+    cell_size: f32,
+    texture_size: impl Fn(&str) -> Option<UVec2>,
+) -> SceneMesh {
+    let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
+    let mut mesh = SceneMesh::default();
+    if !cave.block_light {
+        return mesh;
+    }
+    let loops = cave.area.outlines(cell_size);
+    let (_, width, _) = cave_wall(cave, cell_size, &size);
+    let width = (width * CAVE_OCCLUDER_SHARE).max(cell_size * 0.25);
+    for (run, closed) in cave_edges(cave, &loops, cell_size) {
+        mesh.strip(
+            WHITE,
+            &run,
+            closed,
+            width,
+            cell_size,
+            Color::WHITE,
+            &[],
+            false,
+        );
+    }
+    mesh
+}
+
+/// The texture of a cave's rock band, how wide it is and how often it repeats.
+fn cave_wall<'a>(
+    cave: &'a Cave,
+    cell_size: f32,
+    size: &impl Fn(&str) -> Vec2,
+) -> (&'a str, f32, f32) {
+    match cave.wall_texture.as_deref() {
+        Some(t) => {
+            let s = size(t);
+            (t, s.y, s.x)
+        }
+        None => (WHITE, PLAIN_CAVE_WALL * cell_size, cell_size),
+    }
+}
+
+/// The parts of a cave's outline that are walls, not entrances, each with
+/// whether it goes all the way round.
+fn cave_edges(cave: &Cave, loops: &[Vec<Vec2>], cell_size: f32) -> Vec<(Vec<Vec2>, bool)> {
+    let step = CAVE_EDGE_STEP * cell_size;
+    let mut out = Vec::new();
+    for ring in loops {
+        // Points close enough together that entrances start and end near
+        // where they're painted.
+        let mut points = Vec::new();
+        for (i, &a) in ring.iter().enumerate() {
+            let b = ring[(i + 1) % ring.len()];
+            let pieces = (a.distance(b) / step).ceil().max(1.0) as usize;
+            points.extend((0..pieces).map(|k| a.lerp(b, k as f32 / pieces as f32)));
+        }
+        let open: Vec<bool> = points
+            .iter()
+            .map(|&p| cave.is_entrance(p, cell_size))
+            .collect();
+        let Some(first_open) = open.iter().position(|&o| o) else {
+            out.push((points, true));
+            continue;
+        };
+        // Go round from an entrance, so every wall run is in one piece.
+        let n = points.len();
+        let mut run = Vec::new();
+        for k in 1..=n {
+            let i = (first_open + k) % n;
+            if open[i] {
+                if run.len() >= 2 {
+                    out.push((std::mem::take(&mut run), false));
+                }
+                run.clear();
+            } else {
+                run.push(points[i]);
+            }
+        }
+    }
+    out
+}
+
+/// Twice the area `ring` encloses, positive one way round, negative the other.
+fn signed_area(ring: &[Vec2]) -> f32 {
+    (0..ring.len())
+        .map(|i| ring[i].perp_dot(ring[(i + 1) % ring.len()]))
+        .sum()
+}
+
+fn ring_contains(ring: &[Vec2], p: Vec2) -> bool {
+    let mut inside = false;
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Sorts outlines into outer edges, each with the holes inside it. Outer
+/// edges all go round the same way as the biggest one; holes the other.
+fn nest(loops: &[Vec<Vec2>]) -> Vec<(&[Vec2], Vec<&[Vec2]>)> {
+    let areas: Vec<f32> = loops.iter().map(|l| signed_area(l)).collect();
+    let Some(biggest) = (0..loops.len()).max_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs()))
+    else {
+        return Vec::new();
+    };
+    let outward = areas[biggest].signum();
+    let mut outers: Vec<(&[Vec2], Vec<&[Vec2]>)> = Vec::new();
+    let mut outer_areas = Vec::new();
+    for (l, &a) in loops.iter().zip(&areas) {
+        if a.signum() == outward {
+            outers.push((l, Vec::new()));
+            outer_areas.push(a.abs());
+        }
+    }
+    for (l, &a) in loops.iter().zip(&areas) {
+        if a.signum() == outward {
+            continue;
+        }
+        // The smallest outer edge around it.
+        let around = (0..outers.len())
+            .filter(|&i| ring_contains(outers[i].0, l[0]))
+            .min_by(|&x, &y| outer_areas[x].total_cmp(&outer_areas[y]));
+        if let Some(i) = around {
+            outers[i].1.push(l);
+        }
+    }
+    outers
+}
+
+/// A polygon with holes filled with `texture`, one texel per world unit.
+fn filled(
+    mesh: &mut SceneMesh,
+    texture: &str,
+    outer: &[Vec2],
+    holes: &[&[Vec2]],
+    tex_size: Vec2,
+    tint: Color,
+) {
+    let points: Vec<Vec2> = outer
+        .iter()
+        .chain(holes.iter().copied().flatten())
+        .copied()
+        .collect();
+    let mut starts = Vec::new();
+    let mut at = outer.len() as u32;
+    for h in holes {
+        starts.push(at);
+        at += h.len() as u32;
+    }
+    let mut tris: Vec<u32> = Vec::new();
+    earcut::Earcut::new().earcut(points.iter().map(|v| [v.x, v.y]), &starts, &mut tris);
+    if tris.is_empty() {
+        return;
+    }
+    mesh.begin(TextureKind::Color, texture, Wrap::Repeat);
+    let base = mesh.vertices.len() as u32;
+    let color = premultiplied(tint);
+    mesh.vertices.extend(points.iter().map(|&pos| Vertex {
+        pos: pos.into(),
+        uv: (pos / tex_size).into(),
+        color,
+        ..Default::default()
+    }));
+    mesh.indices.extend(tris.iter().map(|&i| base + i));
+    mesh.end();
+}
+
 /// Tints are authored in sRGB and the scene is blended in sRGB terms, so
 /// they're used as-is.
 fn premultiplied(c: Color) -> [f32; 4] {
@@ -228,6 +490,19 @@ fn apply(t: &Transform, local: Vec2) -> Vec2 {
 }
 
 impl SceneMesh {
+    /// Adds `other`'s geometry after this mesh's, to draw on top of it.
+    pub fn append(&mut self, other: SceneMesh) {
+        let (vertices, indices) = (self.vertices.len() as u32, self.indices.len() as u32);
+        self.vertices.extend(other.vertices);
+        self.indices
+            .extend(other.indices.iter().map(|i| i + vertices));
+        self.batches
+            .extend(other.batches.into_iter().map(|b| Batch {
+                indices: b.indices.start + indices..b.indices.end + indices,
+                ..b
+            }));
+    }
+
     /// Starts geometry for `texture`, merging with the previous batch if possible.
     fn begin(&mut self, kind: TextureKind, texture: &str, wrap: Wrap) {
         let at = self.indices.len() as u32;

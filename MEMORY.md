@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-11-09. Last commit: changing the art of walls and paths (item 24).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-13: the cave tool (item 27), not yet committed.
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 186 tests; includes naga validation of every WGSL shader
+cargo test                       # 213 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -208,7 +208,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Shrinking removes only what has nothing left on the map**, and the dialog says how much first. Objects, lights and freestanding doors count by their centre; floors, walls, paths and patterns by their bounds. Anything partly on stays whole, so it overhangs the edge in the editor and is cut off by exports. Doors in walls go with the wall.
    - **New terrain** is all the one texture most of the old edge was, so a repainted or imported base carries on. Painted ground running off the old edge meets it with a hard line.
    - **Undo:** `Edit.resize` keeps every level whole (a resize touches everything) and redo recomputes it. `App::undo` does a full `load_level` and re-fits the view.
-   - Not moved: cave bitmaps and `unmodeled` DD data (roofs, water, text), which aren't drawn yet. When those get implemented, resized maps will need handling.
+   - Not moved: `unmodeled` DD data (roofs, water, text), which aren't drawn yet. When those get implemented, resized maps will need handling.
 24. **Wall and path tools; "Doors" became "Portals" in the UI** (doors and windows; the code still says `Tool::Door`/`DoorTool`). `mappie/src/line.rs` is the point-by-point drawing they share (drag = a finished straight run, clicks = any shape, Enter or double-click on the last point finishes, click the first point closes; a sloppy drag mid-line counts as a click). `walls.rs` (W, snaps to half cells, walls not owned by a room) and `paths.rs` (P, no snapping by default).
    - **Path defaults:** width is the art's own height until changed (matches the sample maps: 256 and 1024 wide on art that tall), smoothness 1.0 as DD's paths have, layer 100 like objects. Choosing another texture resets the width.
    - **Sides matter** (a cliff has a top and a bottom): the v = 0 edge is on the left of the drawing direction, so left to right puts the art's top up. F flips while drawing, and F in Select swaps a finished path's sides, both by reversing the points. The preview is a see-through ribbon of the real art, cut at each repeat because egui previews clamp.
@@ -231,6 +231,19 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - `Pattern::shape()` / `outline()` (mappie-doc) give the world polygon; `Transform::apply_all` is public.
    - **Selected:** "Change artwork" offers the tileset grid (`inspector::art` / `with_art`). Point editing (`points.rs`) covers patterns: the outline is one closed ring through `shape()`, snapping to half cells like floors.
    - **Picking:** the Patterns filter is now **on by default**, so the user can select what they draw. That also makes imported DD patterns clickable.
+
+27. **Cave tool** (C, after Terrain on the rail; Part A of `specs/02-caves-and-water.md`). `mappie/src/caves.rs` (tool), `mappie-doc/src/area.rs` (painted areas), `mappie-doc/src/cave.rs` (cave model, undo, DD reading), `mesh::build_cave` / `build_cave_occluders`.
+   - **Painted areas** (`area::Mask`, the shared foundation water will reuse): 8 samples per cell, a byte each (0 out, 255 in), saved run-length encoded plus base64. `Stroke` paints/erases/smooths like the terrain brush (max coverage per sample, blends from the start of the stroke); `fill` fills or empties a polygon, anti-aliased so the outline follows it exactly. `outlines` is marching squares at 127.5 then Douglas-Peucker (0.2 sample): closed loops with the **inside on the right** (y down), so outer edges and holes go opposite ways. Square corners round off by about half a sample. Outlines are rebuilt whole on every change (no 16×16 tiling yet); fine on sample-sized maps.
+   - **`Cave`**: `area` and `entrances` masks, `texture` (floor), `wall_texture`, `ground_color`, `wall_color`, `shading`, `block_light` (default on), `fill_outside`. A mask that doesn't fit the grid isn't drawn; the tool fits it (as an undo step) before painting.
+   - **Drawing** (all in the scene mesh, before tiles, so under floors, patterns and everything else): optional solid rock quad (wall colour), floor polygons with holes (earcut, one texel per unit, tinted), an edge-shade strip (built-in `mappie:edge-shade` texture, black at the edge fading inward over ¾ cell, alpha = `shading`), then the wall strip: **DD's own cave wall art** (`res://textures/caves/{rocky,colorable}/wall.png`) at its native height, v = 0 outside, so the art's pebbles and shadow face into the cave. No wall texture = plain band of wall colour (`mappie:white`). Built-in textures live in `TextureCache` under the `mappie:` prefix. The spec's procedural jagged band was replaced by the wall art.
+   - **Entrances**: the outline is resampled every ⅛ cell; points where the entrance mask is ≥ half are open, and the wall, shading and light blocking skip them (runs end square).
+   - **Light**: `build_cave_occluders` is a white strip half the wall's width (at least ¼ cell) along the non-entrance edge. Headless test `mappie-render/tests/caves.rs`: inside brightness 99 unblocked, 0 walled, 98 with an entrance facing the light.
+   - **Tool**: modes Paint / Erase / Smooth / Shape (the room tool's polygon drawing; Alt when finishing cuts) / Entrance. Right-drag or Alt does the opposite. `[ ]` size, Esc takes back a stroke. Asset column: Floor (DD cave floors, then every simple tileset) and Walls (DD cave walls); default rocky. Properties: brush, then the cave's colours, shading, Blocks light, Solid rock outside, Remove cave. Colour and slider drags merge into one undo step (`History::push_merging` now also merges `CaveChange::Replaced`).
+   - **Undo**: `Edit::cave` with `CaveChange::Painted { part, MaskChange }` (only the touched samples) or `Replaced` (settings, creating the cave on the first stroke, removing it).
+   - **Resize** moves both masks with the map and drops the raw DD bitmaps.
+   - **DD import is a guess, unverified**: the bitmap is 1 bit per sample on a (4w+3)×(4h+3) grid (the only fit for both sample maps' byte counts, 1692 and 2507), read as quarter-cell corner samples with a 1-sample border, LSB first like Godot's `BitMap`. Both sample maps' caves are empty, so it's never been seen working. Imports warn and keep the raw bitmaps. **Needs a DD map with a known cave shape and entrance to check.** DD floors `…/floor.png` get the matching `…/wall.png`.
+   - Decisions on the spec's open questions (made without the user, revisit if wanted): 8 samples per cell; caves cover terrain rather than cutting it.
+   - Not done from Part A: selecting the cave with the Select tool (its settings are in the Cave tool's Properties), "fill room", per-tile outline caching, tapered wall ends at entrances, a texture for "solid rock outside" (it's a flat colour).
 
 ## Format knowledge (learned the hard way)
 
@@ -269,7 +282,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - `cells` is a row-major PoolIntArray; -1 means empty. `colors` holds one colour per cell.
   - `lookup` maps an index to a tileset path and is a full palette: Outpost has 343 entries but no painted cells.
   - `tilesets/simple/...` is a seamless texture. `tilesets/smart/...` and `smart_double/...` are edge-aware sheets whose **layout is still unknown**.
-- **Caves** are kept as raw bitmaps. The encoding isn't decoded yet; we need a map that has caves.
+- **Caves:** `bitmap` and `entrance_bitmap` are PoolByteArrays sized for (4w+3)×(4h+3) bits. How they're laid out is a guess (item 27); the raw bytes are kept.
 - **Light blocking:** paths and objects can have `block_light`, and portals have a closed or open state.
 - **Rooms (`level.shapes`):** `polygons` (PoolVector2Array strings) plus `walls` (decimal wall node ids). DD draws tiles **only inside these polygons**, cut exactly along them; painted cells outside any room (left over from deleted rooms) stay hidden. Imported as `Tiles` elements (item 11).
 - **Wall `joint`:** 1 = bevel (outer corner cut, each segment ends square on the outside, inner side mitered). Both sample maps use 1. Other values draw mitered.
@@ -298,7 +311,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - Its size is padded to a multiple of 2^cascades. Outpost gives 1280×640 with 5 cascades.
   - The grid is rebaked only when something changes (`Renderer::relight`).
 - **Occluder mask** (`mesh::build_occluders`):
-  - Walls are drawn with only their *open* portals cut out. Closed freestanding portals and `block_light` paths and objects are added.
+  - Walls are drawn with only their *open* portals cut out. Closed freestanding portals, `block_light` paths and objects, and cave edges (minus entrances) are added.
   - A texel is covered where alpha > 0.5 (`fs_mask` in `sprite.wgsl`).
   - A jump-flood pass turns the mask into a distance field (SDF).
 - **Direct light:**
@@ -335,7 +348,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 - **Not drawn yet:**
   - Smart tilesets.
-  - Caves, water, roofs, text, shapes.
+  - Water, roofs, text, shapes. (Caves are drawn since item 27, but DD's cave data is read by a guess.)
   - Wall end caps.
   - `wall_shadow`.
 - **Cosmetic:**
@@ -351,6 +364,8 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 - **Editing limits:** no tool yet for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). Object scatter uses one asset at a time. Points of tiles, patterns, walls and paths can be edited; there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
 
 ## Next up
+
+**Specs for the next features are in `specs/`** (2026-12-13, ranked): tabletop export (Universal VTT), caves and water, copy/paste and prefabs. Each has open questions to settle with the user before building. Caves (Part A of spec 2) are built (item 27); water (Part B) is next and reuses `area::Mask`.
 
 The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) and New Map, recent maps and adding packs (item 22) are done too. Candidates (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: copy/paste, layer up/down commands, selection lock/hide, per-layer filter.
 

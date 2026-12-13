@@ -155,6 +155,55 @@ impl Importer {
         })
     }
 
+    /// A level's cave, if it has one painted. Dungeondraft's bitmaps are
+    /// kept as they were too, since how we read them is still a guess.
+    fn cave(&mut self, id: i32, c: &dd::Cave, world: &dd::World) -> Option<Cave> {
+        let grid = Grid {
+            cell_size: CELL_SIZE,
+            width: world.width,
+            height: world.height,
+            color: Color::BLACK,
+            texture: None,
+        };
+        let area = crate::cave::from_dungeondraft(&c.bitmap, &grid);
+        let painted = c.bitmap.iter().any(|&b| b != 0);
+        if !painted {
+            return None;
+        }
+        let Some(area) = area else {
+            self.warn(format!(
+                "level {id}: the cave's data isn't the size expected, so it isn't drawn; kept for later"
+            ));
+            return Some(Cave {
+                dd_bitmap: c.bitmap.clone(),
+                dd_entrance_bitmap: c.entrance_bitmap.clone(),
+                ..Cave::default()
+            });
+        };
+        self.warn(format!(
+            "level {id}: reading Dungeondraft caves is new and untested; check the cave's shape"
+        ));
+        let entrances = crate::cave::from_dungeondraft(&c.entrance_bitmap, &grid)
+            .unwrap_or_else(|| crate::area::Mask::new(&grid));
+        let texture = c.texture.clone();
+        // Dungeondraft's cave floors come with matching walls.
+        let wall_texture = texture
+            .as_deref()
+            .filter(|t| t.starts_with("res://textures/caves/") && t.ends_with("/floor.png"))
+            .map(|t| t.replace("/floor.png", "/wall.png"));
+        Some(Cave {
+            area,
+            entrances,
+            texture,
+            wall_texture,
+            ground_color: c.ground_color.into(),
+            wall_color: c.wall_color.into(),
+            dd_bitmap: c.bitmap.clone(),
+            dd_entrance_bitmap: c.entrance_bitmap.clone(),
+            ..Cave::default()
+        })
+    }
+
     fn level(&mut self, id: i32, l: &dd::Level, world: &dd::World) -> Level {
         let cells = (world.width * world.height) as usize;
 
@@ -264,13 +313,7 @@ impl Importer {
                 .collect(),
             terrain,
             tiles,
-            cave: l.cave.as_ref().map(|c| Cave {
-                dd_bitmap: c.bitmap.clone(),
-                dd_entrance_bitmap: c.entrance_bitmap.clone(),
-                ground_color: c.ground_color.into(),
-                wall_color: c.wall_color.into(),
-                texture: c.texture.clone(),
-            }),
+            cave: l.cave.as_ref().and_then(|c| self.cave(id, c, world)),
             patterns: l
                 .patterns
                 .iter()

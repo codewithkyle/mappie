@@ -330,6 +330,20 @@ impl App {
                     self.edit(|t| t.set_terrain(terrain, label));
                 }
             }
+            Tool::Cave => {
+                let Some(open) = &self.doc else { return };
+                let cave = open.doc.levels[self.level].cave.as_ref();
+                let edited = self.caves.assets_ui(
+                    ui,
+                    &self.cave_floors,
+                    &self.cave_walls,
+                    &mut self.thumbs,
+                    cave,
+                );
+                if let Some((cave, label)) = edited {
+                    self.edit(|t| t.set_cave(Some(cave), label, false));
+                }
+            }
         }
     }
 
@@ -391,6 +405,13 @@ impl App {
                     .options_ui(ui, level.terrain.as_ref(), &open.doc.grid);
                 if let Some((terrain, label)) = edited {
                     self.edit(|t| t.set_terrain(terrain, label));
+                }
+            }
+            Tool::Cave => {
+                let Some(open) = &self.doc else { return };
+                let cave = open.doc.levels[self.level].cave.as_ref();
+                if let Some((cave, label, merge)) = self.caves.options_ui(ui, cave) {
+                    self.edit(|t| t.set_cave(cave, label, merge));
                 }
             }
         }
@@ -938,6 +959,25 @@ impl App {
                 "Drag to paint  ·  1-9 change layer  ·  [ ] brush size  ·  Alt+click picks the \
                  layer under the cursor"
             }
+            Tool::Cave => match self.caves.mode {
+                crate::caves::Mode::Shape => {
+                    "Drag for a rectangle  ·  Click corners for any shape  ·  Alt when finishing \
+                     cuts it out"
+                }
+                crate::caves::Mode::Entrance => {
+                    "Brush over the cave's edge to open it  ·  Right-drag or Alt closes it  ·  \
+                     [ ] brush size"
+                }
+                crate::caves::Mode::Erase => {
+                    "Drag to erase  ·  Right-drag or Alt paints  ·  [ ] brush size"
+                }
+                crate::caves::Mode::Smooth => {
+                    "Drag over the cave's edge to round it off  ·  [ ] brush size"
+                }
+                crate::caves::Mode::Paint => {
+                    "Drag to paint  ·  Right-drag or Alt erases  ·  [ ] brush size"
+                }
+            },
         }
     }
 }
