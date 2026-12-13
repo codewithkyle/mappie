@@ -2264,6 +2264,54 @@ fn a_selected_walls_art_can_be_changed() {
 }
 
 #[test]
+fn a_selected_floors_art_can_be_changed() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let start = current_level(&h);
+    let room = &start.tiles[0];
+    let me = ElementRef {
+        kind: Kind::Tiles,
+        id: room.id,
+    };
+    let new = h
+        .state()
+        .tilesets
+        .iter()
+        .find(|a| a.path != room.tileset && a.name.to_lowercase().contains("marble tiles a"))
+        .map(|a| (a.name.clone(), a.path.clone()))
+        .expect("a marble tileset");
+    let (name, path) = new;
+
+    let view = h.state().viewport.last_view.unwrap();
+    let at = view.to_screen(bare_floor(&h, room));
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [me]);
+    assert!(h.query_by_label(&name).is_none(), "no list in the panel");
+
+    open_art_menu(&mut h);
+    h.state_mut().art_query = name.clone();
+    h.run_steps(3);
+    shot(&mut h, "art-floor-menu");
+    h.get_by_label(&name).click();
+    h.run_steps(3);
+    assert!(!h.state().art_menu_open, "picking closes the menu");
+    shot(&mut h, "art-floor-changed");
+
+    let changed = current_level(&h);
+    assert_eq!(changed.tiles[0].tileset, path);
+    assert_eq!(changed.tiles[0].outline, room.outline);
+    assert_eq!(changed.tiles[0].origin, room.origin);
+    assert_eq!(changed.tiles[0].wall, room.wall);
+    assert_eq!(changed.walls, start.walls, "the room's wall is left alone");
+    assert_eq!(selection(&h), [me], "still selected");
+    no_art_failed(&h);
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).tiles, start.tiles);
+}
+
+#[test]
 fn the_art_menu_gets_out_of_the_way() {
     let Some(mut h) = harness() else { return };
     let start = current_level(&h);
@@ -2331,7 +2379,7 @@ fn a_selected_paths_art_can_be_changed() {
 }
 
 #[test]
-fn only_walls_or_paths_offer_a_change_of_art() {
+fn only_floors_walls_or_paths_offer_a_change_of_art() {
     let Some(mut h) = harness() else { return };
     assert!(h.query_by_label_contains("Artwork:").is_none());
     select_kind(&mut h, Kind::Object);

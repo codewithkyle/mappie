@@ -13,8 +13,9 @@ use crate::theme;
 pub type Edited = (Element, &'static str, bool);
 
 /// The art of `e`, if it's something that can be swapped for other art.
-pub fn line_art(e: &Element) -> Option<&str> {
+pub fn art(e: &Element) -> Option<&str> {
     match e {
+        Element::Tiles(t) => Some(&t.tileset),
         Element::Wall(w) => Some(&w.texture),
         Element::Path(p) => Some(&p.texture),
         _ => None,
@@ -26,6 +27,7 @@ pub fn line_art(e: &Element) -> Option<&str> {
 pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>) -> Element {
     let mut out = e.clone();
     match &mut out {
+        Element::Tiles(t) => t.tileset = texture.to_owned(),
         Element::Wall(w) => w.texture = texture.to_owned(),
         Element::Path(p) => {
             if let (Some(old), Some(new)) = (height(&p.texture), height(texture))
@@ -59,8 +61,8 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
         .rsplit_once('.')
         .map_or(file, |(s, _)| s)
         .replace('_', " ");
-    // Walls and paths have the button for changing their art instead.
-    if line_art(e).is_none() {
+    // Floors, walls and paths have the button for changing their art instead.
+    if art(e).is_none() {
         ui.add(egui::Label::new(name).truncate())
             .on_hover_text(texture);
     }

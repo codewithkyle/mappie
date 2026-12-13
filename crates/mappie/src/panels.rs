@@ -406,15 +406,16 @@ impl App {
             [one] => theme::section(ui, &format!("Selected {}", one.kind().name())),
             _ => theme::section(ui, "Selected"),
         }
-        // Walls or paths, all of one kind, can have their art swapped.
+        // Floors, walls or paths, all of one kind, can have their art swapped.
         let art_list = match selected.first().map(Element::kind) {
-            Some(Kind::Wall) => Some(&self.wall_textures),
-            Some(Kind::Path) => Some(&self.path_textures),
+            Some(Kind::Tiles) => Some((&self.tilesets, Form::Thumb)),
+            Some(Kind::Wall) => Some((&self.wall_textures, Form::Strip)),
+            Some(Kind::Path) => Some((&self.path_textures, Form::Strip)),
             _ => None,
         }
         .filter(|_| selected.iter().all(|e| e.kind() == selected[0].kind()));
-        let new_art = art_list.and_then(|list| {
-            let arts: BTreeSet<&str> = selected.iter().filter_map(inspector::line_art).collect();
+        let new_art = art_list.and_then(|(list, form)| {
+            let arts: BTreeSet<&str> = selected.iter().filter_map(inspector::art).collect();
             let current = match arts.iter().collect::<Vec<_>>().as_slice() {
                 [only] => **only,
                 _ => "",
@@ -423,6 +424,7 @@ impl App {
             let art = art_menu(
                 ui,
                 list,
+                form,
                 current,
                 &mut self.art_query,
                 &mut open,
@@ -475,7 +477,7 @@ impl App {
             Some(art) => {
                 let mut heights = BTreeMap::new();
                 let measured = selected.iter().filter(|e| e.kind() == Kind::Path);
-                let measured = measured.filter_map(inspector::line_art);
+                let measured = measured.filter_map(inspector::art);
                 for texture in measured.chain([art.as_str()]) {
                     heights.entry(texture.to_owned()).or_insert_with(|| {
                         let image = self.assets.load_image(texture).ok();
@@ -932,10 +934,12 @@ const ART_MENU_HEIGHT: f32 = 480.0;
 const ART_MENU: &str = "art menu";
 
 /// A button showing `current` (empty if there's a mix) and the menu it opens
-/// to choose from `list`. Returns what was chosen.
+/// to choose from `list`, shown as `form`. Returns what was chosen.
+#[allow(clippy::too_many_arguments)]
 fn art_menu(
     ui: &mut egui::Ui,
     list: &[Asset],
+    form: Form,
     current: &str,
     query: &mut String,
     open: &mut bool,
@@ -947,8 +951,7 @@ fn art_menu(
         None if current.is_empty() => "Mixed artwork".to_owned(),
         None => file_name(current),
     };
-    let button =
-        browser::choice(ui, current, &name, Form::Strip, thumbs).on_hover_text("Change artwork");
+    let button = browser::choice(ui, current, &name, form, thumbs).on_hover_text("Change artwork");
     if button.clicked() {
         *open = !*open;
         *focus = *open;
@@ -974,7 +977,7 @@ fn art_menu(
                 query,
                 list,
                 &mut chosen,
-                Form::Strip,
+                form,
                 thumbs,
                 ART_MENU_HEIGHT,
             );
