@@ -2589,3 +2589,104 @@ fn only_floors_walls_or_paths_offer_a_change_of_art() {
     select_kind(&mut h, Kind::Path);
     assert!(h.query_by_label_contains("Artwork:").is_some());
 }
+
+#[test]
+fn the_pattern_tool_fills_a_shape_with_tiles() {
+    let Some(mut h) = bare_app() else { return };
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    key(&mut h, Modifiers::NONE, Key::A);
+    assert_eq!(h.state().tool, crate::app::Tool::Pattern);
+    h.run_steps(2);
+    let tiles = h.state().patterns.tileset.clone();
+    assert!(!tiles.is_empty(), "floor tiles are chosen");
+    let cell = h.state().doc.as_ref().unwrap().doc.grid.cell_size;
+
+    // Corner by corner, with one slanted side, finishing on the first.
+    let (a, at_a) = around_middle(&h, Vec2::new(-4.0, -4.0));
+    let (b, at_b) = around_middle(&h, Vec2::new(1.0, -4.0));
+    let (c, at_c) = around_middle(&h, Vec2::new(-4.0, 0.5));
+    click(&mut h, at_a, Modifiers::NONE);
+    click(&mut h, at_b, Modifiers::NONE);
+    h.hover_at(at_c);
+    h.run_steps(2);
+    shot(&mut h, "pattern-drawing");
+    click(&mut h, at_c, Modifiers::NONE);
+    assert!(h.state().patterns.is_busy());
+    click(&mut h, at_a, Modifiers::NONE);
+    assert!(!h.state().patterns.is_busy());
+    let level = current_level(&h);
+    assert_eq!(level.patterns.len(), 1);
+    let pattern = level.patterns[0].clone();
+    assert_eq!(pattern.outline(), [a, b, c]);
+    assert_eq!(pattern.texture, tiles);
+    let me = ElementRef {
+        kind: Kind::Pattern,
+        id: pattern.id,
+    };
+    assert_eq!(selection(&h), [me], "the new pattern is selected");
+    h.run_steps(2);
+    shot(&mut h, "pattern-drawn");
+
+    // A drag is a rectangle.
+    let (d, at_d) = around_middle(&h, Vec2::new(2.0, 0.0));
+    let (e, at_e) = around_middle(&h, Vec2::new(5.0, 3.0));
+    drag(&mut h, at_d, at_e);
+    let rect = current_level(&h).patterns[1].outline();
+    assert_eq!(rect, [d, Vec2::new(e.x, d.y), e, Vec2::new(d.x, e.y)]);
+
+    // In Select, a click picks the pattern and its tiles can be swapped.
+    key(&mut h, Modifiers::NONE, Key::V);
+    let inside = a + Vec2::splat(cell);
+    let view = h.state().viewport.last_view.unwrap();
+    click(&mut h, view.to_screen(inside), Modifiers::NONE);
+    assert_eq!(selection(&h), [me]);
+    let (name, other) = h
+        .state()
+        .tilesets
+        .iter()
+        .find(|t| t.path != tiles)
+        .map(|t| (t.name.clone(), t.path.clone()))
+        .expect("another tileset");
+    open_art_menu(&mut h);
+    h.state_mut().art_query = name.clone();
+    h.run_steps(3);
+    h.get_by_label(&name).click();
+    h.run_steps(3);
+    let swapped = current_level(&h).patterns[0].clone();
+    assert_eq!(swapped.texture, other);
+    assert_eq!(swapped.outline(), pattern.outline());
+    no_art_failed(&h);
+
+    // Dragging it moves it by whole cells, its tiles with it.
+    let nudge = Vec2::new(1.4, 0.3) * cell;
+    drag(
+        &mut h,
+        view.to_screen(inside),
+        view.to_screen(inside + nudge),
+    );
+    let moved = current_level(&h).patterns[0].clone();
+    let step = Vec2::new(cell, 0.0);
+    assert_eq!(moved.transform.position, step);
+    assert_eq!(moved.outline(), [a + step, b + step, c + step]);
+
+    // Double-clicking it edits its points.
+    let view = h.state().viewport.last_view.unwrap();
+    double_click(&mut h, view.to_screen(inside + step));
+    assert_eq!(h.state().select.editing_points(), Some(me));
+    h.run_steps(2);
+    shot(&mut h, "pattern-points");
+    let (to, _) = around_middle(&h, Vec2::new(3.5, -2.5));
+    drag(&mut h, view.to_screen(b + step), view.to_screen(to));
+    let reshaped = current_level(&h).patterns[0].outline();
+    assert_eq!(reshaped, [a + step, to, c + step]);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    h.run_steps(2);
+    shot(&mut h, "pattern-reshaped");
+
+    for _ in 0..5 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    assert!(current_level(&h).patterns.is_empty());
+}

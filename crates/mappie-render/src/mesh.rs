@@ -572,8 +572,9 @@ fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
     let base = mesh.vertices.len() as u32;
     let color = premultiplied(p.color);
     for &v in &world {
-        // Texture tiles in world space at one texel per unit, rotated with the pattern.
-        let uv = rotate(v, -p.transform.rotation) / tex_size;
+        // One texel per unit, laid from the pattern's position and turned
+        // with it, so the tiles move with the pattern.
+        let uv = rotate(v - p.transform.position, -p.transform.rotation) / tex_size;
         mesh.vertices.push(Vertex {
             pos: v.into(),
             uv: uv.into(),
@@ -597,11 +598,7 @@ pub fn path_centerline(p: &PathElement) -> Vec<Vec2> {
 
 /// A pattern's polygon in world space.
 pub fn pattern_outline(p: &Pattern) -> Vec<Vec2> {
-    let shape = Transform {
-        rotation: p.shape_rotation,
-        ..p.transform
-    };
-    p.points.iter().map(|&pt| apply(&shape, pt)).collect()
+    p.outline()
 }
 
 fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
@@ -1167,6 +1164,31 @@ mod tests {
         let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.vertices[2].uv, [2.0, 2.0]);
+    }
+
+    #[test]
+    fn a_patterns_tiles_move_with_it() {
+        let p = Pattern {
+            id: 1,
+            transform: Transform {
+                position: Vec2::new(128.0, 0.0),
+                ..Transform::default()
+            },
+            shape_rotation: 0.0,
+            points: vec![Vec2::ZERO, Vec2::new(256.0, 0.0), Vec2::new(0.0, 256.0)],
+            layer: 100,
+            color: Color::WHITE,
+            outline: false,
+            texture: "p".into(),
+        };
+        let level = Level {
+            patterns: vec![p],
+            ..Default::default()
+        };
+        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
+        assert_eq!(mesh.vertices[0].pos, [128.0, 0.0]);
+        assert_eq!(mesh.vertices[0].uv, [0.0, 0.0]);
+        assert_eq!(mesh.vertices[1].uv, [1.0, 0.0]);
     }
 
     #[test]

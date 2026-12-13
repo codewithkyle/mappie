@@ -13,7 +13,7 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Everywhere",
             &[
-                ("V B W D P O L T", "Switch tools"),
+                ("V B A W D P O L T", "Switch tools"),
                 ("Ctrl+N", "New map"),
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
@@ -35,7 +35,10 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Editing points",
             &[
-                ("Double-click room, wall, path", "Start editing its points"),
+                (
+                    "Double-click room, pattern, wall, path",
+                    "Start editing its points",
+                ),
                 ("Drag a point", "Move it"),
                 ("Ctrl+drag", "Snap a path's point, free a wall's"),
                 ("Double-click an edge", "Add a point"),
@@ -66,12 +69,12 @@ const COLUMNS: [&[Group]; 3] = [
             ],
         ),
         (
-            "Room",
+            "Room and Pattern",
             &[
                 ("Drag", "Draw a rectangle"),
                 ("Click corners", "Draw any shape"),
                 ("Enter, double-click", "Finish the shape"),
-                ("Alt when finishing", "Cut the shape out instead"),
+                ("Alt when finishing", "Cut a room out instead"),
                 ("Backspace", "Remove the last corner"),
                 ("Esc", "Drop the shape"),
             ],

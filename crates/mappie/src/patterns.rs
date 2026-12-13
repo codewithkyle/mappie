@@ -1,0 +1,179 @@
+//! The pattern tool: fill a shape with floor tiles, as a pattern that can
+//! be moved, reshaped and given other tiles later, apart from any room.
+//!
+//! Drawing is the room tool's: drag for a rectangle, or click corners and
+//! finish on the first one. The tiles are cut along the shape's edges,
+//! whatever their angle.
+
+use eframe::egui;
+use glam::Vec2;
+use mappie_assets::AssetLibrary;
+use mappie_doc::edit::{EditBuilder, Element};
+use mappie_doc::{AssetPath, Color, Level, Pattern, Transform};
+
+use crate::line;
+use crate::objects::{DEFAULT_LAYER, layer_ui};
+use crate::polygon::Polygon;
+use crate::room::{Asset, picker};
+use crate::select::{ACCENT, Changed, Target};
+use crate::theme;
+use crate::thumbs::{Form, Thumbnails};
+use crate::viewport::View;
+
+pub struct PatternTool {
+    /// The floor tiles to fill with.
+    pub tileset: AssetPath,
+    pub layer: i32,
+    pub snap: bool,
+    /// Picker search text.
+    query: String,
+    shape: Polygon,
+}
+
+impl Default for PatternTool {
+    fn default() -> Self {
+        Self {
+            tileset: AssetPath::new(),
+            layer: DEFAULT_LAYER,
+            snap: true,
+            query: String::new(),
+            shape: Polygon::default(),
+        }
+    }
+}
+
+impl PatternTool {
+    /// A shape is being drawn.
+    pub fn is_busy(&self) -> bool {
+        self.shape.is_busy()
+    }
+
+    pub fn cancel(&mut self) {
+        self.shape.cancel();
+    }
+
+    /// The asset packs changed; what was chosen may be gone.
+    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+        if !assets.contains(&self.tileset) {
+            self.tileset.clear();
+        }
+    }
+
+    /// Picks tiles when none are chosen yet: the level's last pattern's, if
+    /// they're floor tiles, or else the first there are.
+    pub fn choose_defaults(&mut self, level: &Level, tilesets: &[Asset]) {
+        if self.tileset.is_empty() {
+            let last = level
+                .patterns
+                .last()
+                .filter(|p| tilesets.iter().any(|a| a.path == p.texture));
+            self.tileset = last
+                .map(|p| p.texture.clone())
+                .or_else(|| tilesets.first().map(|a| a.path.clone()))
+                .unwrap_or_default();
+        }
+    }
+
+    pub fn assets_ui(&mut self, ui: &mut egui::Ui, tilesets: &[Asset], thumbs: &mut Thumbnails) {
+        let height = ui.available_height();
+        picker(
+            ui,
+            "pattern tool",
+            &mut self.query,
+            tilesets,
+            &mut self.tileset,
+            Form::Thumb,
+            thumbs,
+            height,
+        );
+    }
+
+    /// How the next pattern will be drawn.
+    pub fn options_ui(&mut self, ui: &mut egui::Ui, level: &Level) {
+        theme::section(ui, "Drawing");
+        theme::form(ui, "pattern options", |ui| {
+            ui.label("Layer");
+            layer_ui(ui, &mut self.layer, level);
+            ui.end_row();
+        });
+        ui.checkbox(&mut self.snap, "Snap to grid")
+            .on_hover_text("Snap corners to half grid cells. Hold Ctrl to invert.");
+    }
+
+    /// Handles input over the map and draws the shape being drawn.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        view: &View,
+        panning: bool,
+        t: &mut Target,
+    ) -> Changed {
+        if self.tileset.is_empty() {
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            }
+            return Changed::default();
+        }
+        let step = line::step(ui, self.snap, t.doc.grid.cell_size);
+        let finished = self.shape.update(ui, response, view, panning, step);
+        self.shape.paint(ui, response, view, panning, step, ACCENT);
+        finished.map_or_else(Changed::default, |shape| self.build(t, shape))
+    }
+
+    /// Adds a pattern filling `shape` and selects it.
+    fn build(&self, t: &mut Target, shape: Vec<Vec2>) -> Changed {
+        let Some(pattern) = pattern(&self.tileset, self.layer, shape) else {
+            return Changed::default();
+        };
+        let mut b = EditBuilder::new(t.doc, t.level, "Add pattern");
+        let placed = b.add(Element::Pattern(pattern));
+        let edit = b.finish();
+        *t.selection = [placed].into_iter().collect();
+        t.commit(edit)
+    }
+}
+
+/// A pattern of `texture` filling `shape` (world space), or `None` if the
+/// shape has no area. Its tiles are laid from the world's origin, like a
+/// room's floor, so the two line up.
+pub fn pattern(texture: &str, layer: i32, shape: Vec<Vec2>) -> Option<Pattern> {
+    if area(&shape).abs() < 1.0 {
+        return None;
+    }
+    Some(Pattern {
+        id: 0,
+        transform: Transform::default(),
+        shape_rotation: 0.0,
+        points: shape,
+        layer,
+        color: Color::WHITE,
+        outline: false,
+        texture: texture.to_owned(),
+    })
+}
+
+/// Signed area of a polygon (shoelace).
+fn area(points: &[Vec2]) -> f32 {
+    let n = points.len();
+    (0..n)
+        .map(|i| points[i].perp_dot(points[(i + 1) % n]))
+        .sum::<f32>()
+        / 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_needs_an_area() {
+        let line = vec![Vec2::ZERO, Vec2::new(256.0, 0.0), Vec2::new(512.0, 0.0)];
+        assert!(pattern("stone", 100, line).is_none());
+        let triangle = vec![Vec2::ZERO, Vec2::new(256.0, 0.0), Vec2::new(0.0, 256.0)];
+        let p = pattern("stone", 100, triangle.clone()).unwrap();
+        assert_eq!(p.outline(), triangle);
+        assert_eq!(p.texture, "stone");
+        assert_eq!(p.transform.position, Vec2::ZERO);
+    }
+}

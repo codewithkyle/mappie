@@ -4,7 +4,7 @@
 //! corner (or double-click, or Enter). Holding Alt when finishing cuts the
 //! shape out instead. Corners snap to half cells; Ctrl inverts snapping.
 
-use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Sense, Stroke};
+use eframe::egui::{self, Color32, Sense};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::AssetPath;
@@ -13,7 +13,9 @@ use mappie_doc::rooms::{self, RoomStyle, WallStyle};
 use mappie_doc::{Color, Level};
 
 use crate::browser::{self, ROW};
-use crate::select::{ACCENT, Changed, HANDLE_GRAB, HANDLE_RADIUS, Target};
+use crate::line;
+use crate::polygon::Polygon;
+use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
@@ -65,10 +67,7 @@ pub struct RoomTool {
     /// Picker search text.
     tileset_query: String,
     wall_query: String,
-    /// Corners placed so far.
-    corners: Vec<Vec2>,
-    /// Where a rectangle drag started.
-    drag: Option<Vec2>,
+    shape: Polygon,
 }
 
 impl Default for RoomTool {
@@ -80,8 +79,7 @@ impl Default for RoomTool {
             snap: true,
             tileset_query: String::new(),
             wall_query: String::new(),
-            corners: Vec::new(),
-            drag: None,
+            shape: Polygon::default(),
         }
     }
 }
@@ -95,16 +93,13 @@ impl RoomTool {
 
     /// A room is being drawn.
     pub fn is_busy(&self) -> bool {
-        self.drag.is_some() || !self.corners.is_empty()
+        self.shape.is_busy()
     }
 
     pub fn cancel(&mut self) {
-        self.drag = None;
-        self.corners.clear();
+        self.shape.cancel();
     }
 
-    /// Picks what to build with when nothing's chosen yet: more of the
-    /// level's last room, or else the first of each.
     /// The asset packs changed; defaults replace anything that's gone.
     pub fn assets_changed(&mut self, assets: &AssetLibrary) {
         for path in [&mut self.tileset, &mut self.wall] {
@@ -114,6 +109,8 @@ impl RoomTool {
         }
     }
 
+    /// Picks what to build with when nothing's chosen yet: more of the
+    /// level's last room, or else the first of each.
     pub fn choose_defaults(&mut self, level: &Level, tilesets: &[Asset], walls: &[Asset]) {
         let last = rooms::last_style(level);
         if self.tileset.is_empty() {
@@ -199,122 +196,12 @@ impl RoomTool {
         panning: bool,
         t: &mut Target,
     ) -> Changed {
-        let mut changed = Changed::default();
-        let modifiers = ui.input(|i| i.modifiers);
-        let step = t.doc.grid.cell_size * 0.5;
-        let snapping = self.snap != modifiers.command;
-        let snap = |p: Vec2| {
-            if snapping {
-                (p / step).round() * step
-            } else {
-                p
-            }
-        };
-        let pointer = ui.input(|i| i.pointer.latest_pos());
-        let at = pointer.map(|p| snap(view.to_world(p)));
-        // Close enough to the first corner to finish there.
-        let closing = |corners: &[Vec2], p: Option<Pos2>| {
-            corners.len() >= 3
-                && p.is_some_and(|p| view.to_screen(corners[0]).distance(p) <= HANDLE_GRAB)
-        };
-
-        if !panning && !ui.ctx().egui_wants_keyboard_input() {
-            let key = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-            if self.is_busy() && key(Key::Escape) {
-                self.cancel();
-            }
-            if key(Key::Backspace) {
-                self.corners.pop();
-            }
-            if self.corners.len() >= 3 && ui.input(|i| i.key_pressed(Key::Enter)) {
-                let corners = std::mem::take(&mut self.corners);
-                changed.merge(self.build(t, &corners, modifiers.alt));
-            }
-        }
-
-        if let Some(start) = self.drag {
-            if !response.dragged_by(PointerButton::Primary) {
-                self.drag = None;
-                if let Some(end) = at {
-                    let (lo, hi) = (start.min(end), start.max(end));
-                    if (hi - lo).min_element() > 0.0 {
-                        let rect = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)];
-                        changed.merge(self.build(t, &rect, modifiers.alt));
-                    }
-                }
-            }
-        } else if !panning
-            && self.corners.is_empty()
-            && response.drag_started_by(PointerButton::Primary)
-        {
-            let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
-            self.drag = origin.map(|p| snap(view.to_world(p)));
-        } else if !panning
-            && response.clicked_by(PointerButton::Primary)
-            && let Some(p) = response.interact_pointer_pos()
-        {
-            // egui counts any two quick clicks as a double-click, so only
-            // one on the corner just placed finishes.
-            let on_last = self
-                .corners
-                .last()
-                .is_some_and(|&c| view.to_screen(c).distance(p) <= HANDLE_GRAB);
-            let finish = closing(&self.corners, Some(p))
-                || (response.double_clicked() && on_last && self.corners.len() >= 3);
-            if finish {
-                let corners = std::mem::take(&mut self.corners);
-                changed.merge(self.build(t, &corners, modifiers.alt));
-            } else {
-                let corner = snap(view.to_world(p));
-                if self.corners.last() != Some(&corner) {
-                    self.corners.push(corner);
-                }
-            }
-        }
-
-        if response.hovered() && !panning {
-            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-        }
-
-        // Overlay.
-        let painter = ui.painter_at(view.rect);
-        let color = if modifiers.alt { CUT } else { ACCENT };
-        let stroke = Stroke::new(1.5, color);
-        let screen = |p: Vec2| view.to_screen(p);
-        if let (Some(start), Some(end)) = (self.drag, at) {
-            let rect = egui::Rect::from_two_pos(screen(start), screen(end));
-            painter.rect(
-                rect,
-                0.0,
-                color.gamma_multiply(0.2),
-                stroke,
-                egui::StrokeKind::Middle,
-            );
-        } else if !self.corners.is_empty() {
-            let mut line: Vec<Pos2> = self.corners.iter().map(|&p| screen(p)).collect();
-            let finishing = closing(&self.corners, pointer);
-            if let Some(p) = at.filter(|_| !finishing) {
-                line.push(screen(p));
-            }
-            if line.len() >= 3 {
-                // Where the room will close.
-                let back = [*line.last().unwrap(), line[0]];
-                painter.line_segment(back, Stroke::new(1.0, color.gamma_multiply(0.5)));
-            }
-            painter.add(egui::Shape::line(line, stroke));
-            for (i, &c) in self.corners.iter().enumerate() {
-                let fill = if i == 0 && finishing {
-                    color
-                } else {
-                    Color32::WHITE
-                };
-                painter.circle(screen(c), HANDLE_RADIUS, fill, Stroke::new(1.0, color));
-            }
-        }
-        if let Some(p) = at.filter(|_| response.hovered() && !panning) {
-            painter.circle_stroke(screen(p), 3.0, stroke);
-        }
-        changed
+        let cut = ui.input(|i| i.modifiers.alt);
+        let step = line::step(ui, self.snap, t.doc.grid.cell_size);
+        let finished = self.shape.update(ui, response, view, panning, step);
+        let color = if cut { CUT } else { ACCENT };
+        self.shape.paint(ui, response, view, panning, step, color);
+        finished.map_or_else(Changed::default, |shape| self.build(t, &shape, cut))
     }
 
     /// Builds the room `shape`, or cuts it out if `cut`, and selects the

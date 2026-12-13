@@ -269,10 +269,10 @@ impl Target<'_> {
     }
 
     /// How far copies go from their originals: a whole cell when floor
-    /// tiles are copied, so the copies' tiles stay on the grid too.
+    /// tiles or patterns are copied, so the copies' tiles stay on the grid.
     pub fn duplicate_offset(&self) -> Vec2 {
         let cell = self.doc.grid.cell_size;
-        let floors = self.selected().iter().any(|(_, e)| e.kind() == Kind::Tiles);
+        let floors = self.selected().iter().any(|(_, e)| is_ground(e.kind()));
         Vec2::splat(if floors { cell } else { cell * 0.5 })
     }
 
@@ -479,7 +479,8 @@ impl SelectTool {
                          also moves with its wall.",
                     ),
                     Kind::Pattern => r.on_hover_text(
-                        "Painted ground patches. Off by default, because they cover the map.",
+                        "Shapes filled with floor tiles, drawn with the Pattern tool or brought \
+                         in from Dungeondraft.",
                     ),
                     _ => r,
                 };
@@ -489,8 +490,8 @@ impl SelectTool {
             }
         });
         ui.checkbox(&mut self.snap, "Snap to grid").on_hover_text(
-            "Snap moves to half grid cells, and floor tiles to whole cells so they stay \
-             on the grid. Hold Ctrl while dragging to invert.",
+            "Snap moves to half grid cells, and floors and patterns to whole cells so \
+             their tiles stay on the grid. Hold Ctrl while dragging to invert.",
         );
     }
 
@@ -1143,11 +1144,13 @@ fn grab(
             grabbed = *copy;
         }
     }
-    // Floor tiles snap to whole cells, keeping them on the grid; anything
-    // else snaps to half cells by the grabbed element's position.
+    // Floor tiles and patterns snap to whole cells, keeping their tiles on
+    // the grid; anything else snaps to half cells by the grabbed element's
+    // position.
     let cell = t.doc.grid.cell_size;
     let floor = t.selected().into_iter().find_map(|(_, e)| match e {
         Element::Tiles(f) => Some(f.origin),
+        Element::Pattern(p) => Some(p.transform.position),
         _ => None,
     });
     let (anchor, step) = match floor {

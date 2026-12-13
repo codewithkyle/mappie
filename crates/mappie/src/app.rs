@@ -23,6 +23,7 @@ use crate::objects::{Catalog, ObjectTool};
 use crate::packs::{self, Available, Catalogs, Library, Wanted};
 use crate::panels::{self, SideTab};
 use crate::paths::PathTool;
+use crate::patterns::PatternTool;
 use crate::pick::Sprite;
 use crate::room::{Asset, RoomTool};
 use crate::select::{Changed, SelectTool, Selection, Target};
@@ -68,6 +69,7 @@ pub struct App {
     pub(crate) room: RoomTool,
     pub(crate) walls: WallTool,
     pub(crate) paths: PathTool,
+    pub(crate) patterns: PatternTool,
     pub(crate) objects: ObjectTool,
     pub(crate) doors: DoorTool,
     pub(crate) lights: LightTool,
@@ -154,6 +156,7 @@ impl OpenDoc {
 pub(crate) enum Tool {
     Select,
     Room,
+    Pattern,
     Wall,
     Door,
     Path,
@@ -187,7 +190,7 @@ const fn info(
     }
 }
 
-pub(crate) const TOOLS: [ToolInfo; 8] = [
+pub(crate) const TOOLS: [ToolInfo; 9] = [
     info(
         Tool::Select,
         "Select",
@@ -201,6 +204,13 @@ pub(crate) const TOOLS: [ToolInfo; 8] = [
         "B",
         icon::HOUSE_LINE,
         "Draw rooms with floors and walls",
+    ),
+    info(
+        Tool::Pattern,
+        "Pattern",
+        "A",
+        icon::CHECKERBOARD,
+        "Fill any shape with floor tiles, apart from rooms",
     ),
     info(
         Tool::Wall,
@@ -345,6 +355,7 @@ impl App {
             room: RoomTool::default(),
             walls: WallTool::default(),
             paths: PathTool::default(),
+            patterns: PatternTool::default(),
             objects: ObjectTool::default(),
             doors: DoorTool::default(),
             lights: LightTool::default(),
@@ -439,6 +450,7 @@ impl App {
         self.room.cancel();
         self.walls.cancel();
         self.paths.cancel();
+        self.patterns.cancel();
         self.lights.cancel();
         self.terrain.forget();
         self.objects.forget();
@@ -863,6 +875,7 @@ impl App {
         self.room.assets_changed(&self.assets);
         self.walls.assets_changed(&self.assets);
         self.paths.assets_changed(&self.assets);
+        self.patterns.assets_changed(&self.assets);
         self.objects.assets_changed(&self.assets);
         self.doors.assets_changed(&self.assets);
         self.lights.assets_changed(&self.assets);
@@ -958,6 +971,10 @@ impl eframe::App for App {
                     self.room
                         .choose_defaults(level, &self.tilesets, &self.wall_textures);
                 }
+                if self.tool == Tool::Pattern {
+                    let level = &open.doc.levels[self.level];
+                    self.patterns.choose_defaults(level, &self.tilesets);
+                }
                 if self.tool == Tool::Wall {
                     let level = &open.doc.levels[self.level];
                     self.walls.choose_defaults(level, &self.wall_textures);
@@ -983,6 +1000,7 @@ impl eframe::App for App {
                             .ui(ui, &response, &view, panning, &mut target, &sprites)
                     }
                     Tool::Room => self.room.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Pattern => self.patterns.ui(ui, &response, &view, panning, &mut target),
                     Tool::Wall => self.walls.ui(ui, &response, &view, panning, &mut target),
                     Tool::Path => {
                         self.paths

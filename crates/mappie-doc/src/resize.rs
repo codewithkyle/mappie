@@ -208,7 +208,8 @@ fn shift(level: &mut Level, by: Vec2) {
 }
 
 impl Transform {
-    pub(crate) fn apply_all(&self, points: &[Vec2]) -> Vec<Vec2> {
+    /// `points` taken from this transform's space into the world.
+    pub fn apply_all(&self, points: &[Vec2]) -> Vec<Vec2> {
         let turn = Vec2::from_angle(self.rotation);
         points
             .iter()

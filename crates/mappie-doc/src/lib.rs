@@ -276,6 +276,23 @@ pub struct Pattern {
     pub texture: AssetPath,
 }
 
+impl Pattern {
+    /// How `points` sit in the world. The texture is laid from
+    /// `transform` (its position and turn) and keeps its size, so it moves
+    /// and turns with the pattern but isn't scaled.
+    pub fn shape(&self) -> Transform {
+        Transform {
+            rotation: self.shape_rotation,
+            ..self.transform
+        }
+    }
+
+    /// The polygon in world space.
+    pub fn outline(&self) -> Vec<Vec2> {
+        self.shape().apply_all(&self.points)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Wall {
     pub id: ElementId,

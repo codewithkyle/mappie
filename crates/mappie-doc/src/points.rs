@@ -1,4 +1,4 @@
-//! Editing the points of tiled areas, walls and paths.
+//! Editing the points of tiled areas, patterns, walls and paths.
 //!
 //! A room's floor and the wall built around it share corners, so moving,
 //! adding or removing a point on one does the same to the other wherever
@@ -23,7 +23,7 @@ pub struct Vertex {
 
 /// Whether `kind` has points to edit.
 pub fn editable(kind: Kind) -> bool {
-    matches!(kind, Kind::Tiles | Kind::Wall | Kind::Path)
+    matches!(kind, Kind::Tiles | Kind::Pattern | Kind::Wall | Kind::Path)
 }
 
 /// An element's point rings in world space, and whether each closes back
@@ -34,6 +34,7 @@ pub fn rings(e: &Element) -> Vec<(Vec<Vec2>, bool)> {
             .chain(&t.holes)
             .map(|r| (r.clone(), true))
             .collect(),
+        Element::Pattern(p) => vec![(p.outline(), true)],
         Element::Wall(w) => vec![(w.points.clone(), w.closed)],
         Element::Path(p) => vec![(p.transform.apply_all(&p.points), p.closed)],
         _ => Vec::new(),
@@ -45,17 +46,19 @@ fn rings_mut(e: &mut Element) -> Vec<&mut Vec<Vec2>> {
         Element::Tiles(t) => std::iter::once(&mut t.outline)
             .chain(t.holes.iter_mut())
             .collect(),
+        Element::Pattern(p) => vec![&mut p.points],
         Element::Wall(w) => vec![&mut w.points],
         Element::Path(p) => vec![&mut p.points],
         _ => Vec::new(),
     }
 }
 
-/// World point `p` as `e` stores its points: paths keep theirs relative to
-/// their transform.
+/// World point `p` as `e` stores its points: paths and patterns keep
+/// theirs relative to their transform.
 fn stored(e: &Element, p: Vec2) -> Vec2 {
     match e {
         Element::Path(path) => local(&path.transform, p),
+        Element::Pattern(pattern) => local(&pattern.shape(), p),
         _ => p,
     }
 }
@@ -292,7 +295,7 @@ pub(crate) fn angle(v: Vec2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Color, PathElement, Tiles, WallAttachment};
+    use crate::{Color, PathElement, Pattern, Tiles, WallAttachment};
 
     const FLOOR: ElementRef = ElementRef {
         kind: Kind::Tiles,
@@ -508,6 +511,69 @@ mod tests {
         apply(&mut level, |l| remove_point(l, v(1)));
         assert_eq!(level.paths[0].points.len(), 2, "an open line can be two");
         assert!(remove_point(&level, v(0)).is_empty());
+    }
+
+    /// A triangle pattern whose shape is turned a quarter and doubled in
+    /// size, while its texture is turned another way.
+    fn pattern_level() -> Level {
+        Level {
+            patterns: vec![Pattern {
+                id: 5,
+                transform: Transform {
+                    position: Vec2::new(100.0, 50.0),
+                    rotation: 1.0,
+                    scale: Vec2::splat(2.0),
+                },
+                shape_rotation: std::f32::consts::FRAC_PI_2,
+                points: vec![Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(0.0, 100.0)],
+                layer: 100,
+                color: Color::WHITE,
+                outline: false,
+                texture: "stone".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_patterns_points_are_edited_where_they_show() {
+        const PATTERN: ElementRef = ElementRef {
+            kind: Kind::Pattern,
+            id: 5,
+        };
+        assert!(editable(Kind::Pattern));
+        let mut level = pattern_level();
+        let shown = |l: &Level| rings(&l.element(PATTERN).unwrap()).swap_remove(0);
+        let (points, closed) = shown(&level);
+        assert!(closed);
+        let start = [
+            Vec2::new(100.0, 50.0),
+            Vec2::new(100.0, 250.0),
+            Vec2::new(-100.0, 50.0),
+        ];
+        assert_near(&points, &start);
+
+        let to = Vec2::new(300.0, 260.0);
+        let v = |index| Vertex {
+            element: PATTERN,
+            ring: 0,
+            index,
+        };
+        apply(&mut level, |l| move_point(l, v(1), to));
+        assert_near(&shown(&level).0, &[start[0], to, start[2]]);
+
+        let at = Vec2::new(0.0, 0.0);
+        apply(&mut level, |l| insert_point(l, PATTERN, 0, 2, at));
+        assert_near(&shown(&level).0, &[start[0], to, start[2], at]);
+        apply(&mut level, |l| remove_point(l, v(3)));
+        assert!(
+            remove_point(&level, v(0)).is_empty(),
+            "a pattern keeps three"
+        );
+        assert_eq!(
+            level.patterns[0].transform,
+            pattern_level().patterns[0].transform
+        );
     }
 
     #[test]

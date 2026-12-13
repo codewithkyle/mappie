@@ -292,6 +292,10 @@ impl App {
                 self.room
                     .assets_ui(ui, &self.tilesets, &self.wall_textures, &mut self.thumbs);
             }
+            Tool::Pattern => {
+                self.patterns
+                    .assets_ui(ui, &self.tilesets, &mut self.thumbs);
+            }
             Tool::Wall => {
                 self.walls
                     .assets_ui(ui, &self.wall_textures, &mut self.thumbs);
@@ -348,6 +352,10 @@ impl App {
         match self.tool {
             Tool::Select => self.select.options_ui(ui),
             Tool::Room => self.room.options_ui(ui),
+            Tool::Pattern => {
+                let Some(open) = &self.doc else { return };
+                self.patterns.options_ui(ui, &open.doc.levels[self.level]);
+            }
             Tool::Wall => self.walls.options_ui(ui),
             Tool::Path => {
                 let Some(open) = &self.doc else { return };
@@ -406,9 +414,10 @@ impl App {
             [one] => theme::section(ui, &format!("Selected {}", one.kind().name())),
             _ => theme::section(ui, "Selected"),
         }
-        // Floors, walls or paths, all of one kind, can have their art swapped.
+        // Floors, patterns, walls or paths, all of one kind, can have their art
+        // swapped.
         let art_list = match selected.first().map(Element::kind) {
-            Some(Kind::Tiles) => Some((&self.tilesets, Form::Thumb)),
+            Some(Kind::Tiles | Kind::Pattern) => Some((&self.tilesets, Form::Thumb)),
             Some(Kind::Wall) => Some((&self.wall_textures, Form::Strip)),
             Some(Kind::Path) => Some((&self.path_textures, Form::Strip)),
             _ => None,
@@ -897,6 +906,12 @@ impl App {
                 "Drag for a rectangle  ·  Click corners for any shape  ·  Draw over a room to \
                  join it"
             }
+            Tool::Pattern if self.patterns.tileset.is_empty() => "Choose floor tiles from the list",
+            Tool::Pattern if self.patterns.is_busy() => {
+                "Click the next corner  ·  Finish on the first corner, double-click or Enter  ·  \
+                 Backspace undoes a corner"
+            }
+            Tool::Pattern => "Drag for a rectangle  ·  Click corners for any shape",
             Tool::Wall if self.walls.is_drawing() => {
                 "Click the next point  ·  Enter or double-click finishes  ·  Click the first \
                  point to close it  ·  Backspace undoes a point"

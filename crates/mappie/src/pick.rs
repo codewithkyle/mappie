@@ -32,12 +32,10 @@ const WALL_LAYER: i32 = 600;
 pub struct Filter([bool; Kind::ALL.len()]);
 
 impl Default for Filter {
-    /// Floors (patterns) are off: they cover most of a map, so clicking
-    /// "empty" ground would grab one. Tiles only cover rooms.
+    /// Everything can be picked. Dragging unselected ground (floors and
+    /// patterns) box-selects, so it doesn't get in the way.
     fn default() -> Self {
-        let mut f = Self([true; Kind::ALL.len()]);
-        f.set(Kind::Pattern, false);
-        f
+        Self([true; Kind::ALL.len()])
     }
 }
 
