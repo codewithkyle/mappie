@@ -2822,3 +2822,419 @@ fn cave_tool_paints_erases_fills_and_undoes() {
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(cave_of(&h).unwrap().area, cave.area);
 }
+
+fn objects_of(h: &Harness<App>) -> Vec<mappie_doc::Object> {
+    current_level(h).objects
+}
+
+#[test]
+fn copy_and_paste_follows_the_mouse_until_clicked() {
+    let Some(mut h) = harness() else { return };
+    let (obj, at) = clickable_object(&h);
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [obj]);
+    let original = objects_of(&h).into_iter().find(|o| o.id == obj.id).unwrap();
+
+    h.event(Event::Copy);
+    h.run_steps(2);
+    let text = h.state().clip_text.clone().expect("copied");
+    assert!(text.contains("mappie_clip"));
+    let before = objects_of(&h).len();
+
+    // Somewhere else on the map, then paste: it follows the mouse.
+    let (target, screen) = around_middle(&h, Vec2::new(3.0, 2.0));
+    h.hover_at(screen);
+    h.step();
+    h.event(Event::Paste(text));
+    h.run_steps(2);
+    assert!(h.state().pasting.is_some(), "waits to be put down");
+    assert_eq!(objects_of(&h).len(), before, "nothing added yet");
+    shot(&mut h, "paste-preview");
+
+    click(&mut h, screen, Modifiers::NONE);
+    assert!(h.state().pasting.is_none());
+    let objects = objects_of(&h);
+    assert_eq!(objects.len(), before + 1);
+    let copy = objects.last().unwrap();
+    assert_ne!(copy.id, obj.id);
+    assert_eq!(copy.texture, original.texture);
+    assert!(
+        copy.transform.position.distance(target) < 256.0,
+        "{:?} landed near {target:?}",
+        copy.transform.position
+    );
+    let pasted = ElementRef {
+        kind: Kind::Object,
+        id: copy.id,
+    };
+    assert_eq!(selection(&h), [pasted], "the paste is selected");
+    assert_eq!(undo_label(&h).as_deref(), Some("Paste"));
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(objects_of(&h).len(), before, "one undo takes it away");
+
+    // Esc drops a paste that's following the mouse.
+    h.event(Event::Paste(h.state().clip_text.clone().unwrap()));
+    h.run_steps(2);
+    assert!(h.state().pasting.is_some());
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().pasting.is_none());
+    assert_eq!(objects_of(&h).len(), before);
+}
+
+#[test]
+fn paste_in_place_and_cut() {
+    let Some(mut h) = harness() else { return };
+    let (obj, at) = clickable_object(&h);
+    click(&mut h, at, Modifiers::NONE);
+    let original = position(&h, obj);
+    let before = objects_of(&h).len();
+
+    key(&mut h, Modifiers::COMMAND, Key::C);
+    assert!(h.state().clip_text.is_some());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+    assert!(h.state().pasting.is_none(), "goes straight down");
+    let objects = objects_of(&h);
+    assert_eq!(objects.len(), before + 1);
+    assert_eq!(objects.last().unwrap().transform.position, original);
+
+    // Cutting takes the selection (the copy) away and keeps it to paste.
+    let copy = selection(&h);
+    assert_eq!(copy.len(), 1);
+    h.event(Event::Cut);
+    h.run_steps(2);
+    assert_eq!(objects_of(&h).len(), before);
+    assert!(selection(&h).is_empty());
+    assert_eq!(undo_label(&h).as_deref(), Some("Cut"));
+}
+
+#[test]
+fn a_copy_pastes_into_another_map() {
+    let Some(mut h) = harness() else { return };
+    let (obj, at) = clickable_object(&h);
+    click(&mut h, at, Modifiers::NONE);
+    let original = objects_of(&h).into_iter().find(|o| o.id == obj.id).unwrap();
+    h.event(Event::Copy);
+    h.run_steps(2);
+    let text = h.state().clip_text.clone().unwrap();
+
+    let other = root().join("samples/Dune Reavers Hideout.dungeondraft_map");
+    if !other.exists() {
+        return;
+    }
+    h.state_mut().open(&other);
+    h.run_steps(3);
+    let before = objects_of(&h).len();
+    // With the mouse off the map, it goes where it was copied from.
+    h.hover_at(Pos2::new(5.0, 450.0));
+    h.step();
+    h.event(Event::Paste(text));
+    h.run_steps(2);
+    assert!(h.state().pasting.is_none());
+    let objects = objects_of(&h);
+    assert_eq!(objects.len(), before + 1);
+    let copy = objects.last().unwrap();
+    assert_eq!(copy.texture, original.texture);
+    assert_eq!(copy.transform.position, original.transform.position);
+
+    // Text that isn't a Mappie copy is ignored.
+    h.event(Event::Paste("just some words".into()));
+    h.run_steps(2);
+    assert_eq!(objects_of(&h).len(), before + 1);
+}
+
+#[test]
+fn a_paste_asks_for_the_packs_it_needs() {
+    let Some(mut h) = bare_app() else { return };
+    let samples = root().join("samples");
+    if !samples.exists() {
+        return;
+    }
+    h.state_mut().add_pack_sources(vec![samples]);
+    wait_for_packs(&mut h);
+    let (pack_id, pack_name) = {
+        let p = &h.state().packs_available[0];
+        (p.id.clone(), p.name.clone())
+    };
+    h.state_mut()
+        .show_document(mappie_doc::Document::new(10, 10), None, Vec::new());
+    h.run_steps(2);
+
+    let object = |pack: &str| mappie_doc::Object {
+        id: 1,
+        transform: mappie_doc::Transform {
+            position: Vec2::splat(512.0),
+            ..Default::default()
+        },
+        mirror: false,
+        texture: format!("res://packs/{pack}/textures/objects/thing.png"),
+        layer: 100,
+        shadow: true,
+        block_light: false,
+        custom_color: None,
+    };
+    let pack_ref = |id: &str, name: &str| mappie_doc::PackRef {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        version: String::new(),
+        author: String::new(),
+    };
+    let clip = mappie_doc::clip::Clip {
+        mappie_clip: 1,
+        anchor: Vec2::splat(512.0),
+        cell_size: 256.0,
+        packs: vec![
+            pack_ref(&pack_id, &pack_name),
+            pack_ref("NOWHERE", "Long Lost Pack"),
+        ],
+        layers: Vec::new(),
+        elements: mappie_doc::clip::Elements {
+            objects: vec![object(&pack_id), object("NOWHERE")],
+            ..Default::default()
+        },
+    };
+    h.state_mut()
+        .paste_text(&clip.to_json(), crate::place::PasteMode::InPlace);
+    h.run_steps(3);
+    assert_eq!(objects_of(&h).len(), 2, "pasted anyway");
+    assert!(h.query_by_label("Turn on the pack it needs?").is_some());
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(notice.contains("Long Lost Pack"), "{notice}");
+    shot(&mut h, "paste-packs");
+    button(&mut h, "Turn On");
+    wait_for_packs(&mut h);
+    assert_eq!(h.state().settings.turned_on, [pack_id]);
+}
+
+#[test]
+fn a_prefab_is_saved_found_and_placed_again_and_again() {
+    let Some(mut h) = harness() else { return };
+    let library = scratch_file("prefabs");
+    let _ = std::fs::remove_dir_all(&library);
+    h.state_mut().settings.prefab_folder = Some(library.clone());
+    h.state_mut().scan_prefabs();
+    wait_until(&mut h, |app| {
+        app.prefab_job.is_none() && app.prefab_library.is_some()
+    });
+    assert!(
+        h.state()
+            .prefab_library
+            .as_ref()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    // Two objects near each other.
+    let (first, _) = clickable_object(&h);
+    let at = position(&h, first);
+    let level = current_level(&h);
+    let second = level
+        .objects
+        .iter()
+        .filter(|o| o.id != first.id)
+        .min_by(|a, b| {
+            let d = |o: &mappie_doc::Object| o.transform.position.distance(at);
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap();
+    let second = ElementRef {
+        kind: Kind::Object,
+        id: second.id,
+    };
+    h.state_mut().doc.as_mut().unwrap().selection = [first, second].into_iter().collect();
+    h.run_steps(2);
+
+    h.state_mut().open_save_prefab();
+    h.run_steps(2);
+    assert!(h.query_by_label("Save as Prefab").is_some());
+    {
+        let dialog = h.state_mut().save_prefab.as_mut().unwrap();
+        dialog.name = "Two Things".into();
+        dialog.folder = "Furniture/ Test ".into();
+    }
+    h.run_steps(2);
+    shot(&mut h, "save-prefab");
+    button(&mut h, "Save");
+    assert!(h.state().save_prefab.is_none());
+    let file = library.join("Furniture/Test/Two Things.mappie_prefab");
+    let prefab =
+        mappie_doc::clip::Prefab::from_json(&std::fs::read(&file).expect("saved")).unwrap();
+    assert_eq!(prefab.name, "Two Things");
+    assert_eq!(prefab.clip.elements.objects.len(), 2);
+    assert!(!prefab.clip.packs.is_empty(), "notes the packs it needs");
+
+    // Its picture is see-through around the pieces.
+    let picture = image::load_from_memory(&prefab.thumbnail)
+        .expect("a picture")
+        .to_rgba8();
+    assert!(picture.width().max(picture.height()) == 256);
+    assert_eq!(picture.get_pixel(0, 0).0[3], 0, "a clear corner");
+    assert!(picture.pixels().any(|p| p.0[3] == 255), "something solid");
+    if let Ok(dir) = std::env::var("MAPPIE_SHOT_DIR") {
+        picture
+            .save(Path::new(&dir).join("prefab-picture.png"))
+            .unwrap();
+    }
+
+    wait_until(&mut h, |app| {
+        app.prefab_job.is_none()
+            && app
+                .prefab_library
+                .as_ref()
+                .is_some_and(|l| l.entries.len() == 1)
+    });
+
+    // The prefab tool finds it by what's in it.
+    key(&mut h, Modifiers::NONE, Key::K);
+    assert_eq!(h.state().tool, crate::app::Tool::Prefab);
+    h.run_steps(3);
+    shot(&mut h, "prefab-tool");
+    h.get_by_role_and_label(Role::Button, "Two Things").click();
+    h.run_steps(3);
+    assert_eq!(h.state().prefabs.chosen.as_deref(), Some(file.as_path()));
+
+    let before = objects_of(&h).len();
+    // Close enough to see the preview.
+    h.state_mut().viewport.zoom_by(4.0);
+    h.run_steps(2);
+    let (_, a) = around_middle(&h, Vec2::new(-3.0, 3.0));
+    let (_, b) = around_middle(&h, Vec2::new(3.0, 3.0));
+    h.hover_at(a);
+    // Its pictures load in the background.
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    shot(&mut h, "prefab-preview");
+    click(&mut h, a, Modifiers::NONE);
+    click(&mut h, b, Modifiers::NONE);
+    let objects = objects_of(&h);
+    assert_eq!(objects.len(), before + 4, "placed twice");
+    assert_eq!(selection(&h).len(), 2, "the last one placed is selected");
+    assert_eq!(undo_label(&h).as_deref(), Some("Place prefab"));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(objects_of(&h).len(), before + 2);
+
+    // Renamed, it's still the one chosen.
+    h.state_mut()
+        .prefab_action(crate::prefabs::Action::Rename(file.clone(), "Pair".into()));
+    let renamed = library.join("Furniture/Test/Pair.mappie_prefab");
+    assert!(renamed.exists() && !file.exists());
+    assert_eq!(h.state().prefabs.chosen.as_deref(), Some(renamed.as_path()));
+    h.state_mut()
+        .prefab_action(crate::prefabs::Action::Delete(renamed.clone()));
+    assert!(!renamed.exists());
+    assert!(h.state().prefabs.chosen.is_none());
+}
+
+#[test]
+fn a_room_with_a_light_is_a_lit_prefab_that_stays_a_room() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let library = scratch_file("prefabs-room");
+    let _ = std::fs::remove_dir_all(&library);
+    h.state_mut().settings.prefab_folder = Some(library.clone());
+    h.state_mut().scan_prefabs();
+
+    let level = current_level(&h);
+    let room = level
+        .tiles
+        .iter()
+        .find(|t| t.wall.is_some())
+        .expect("a room");
+    if level.lights.is_empty() {
+        let light = mappie_doc::Light {
+            id: 999_999,
+            position: room.outline[0] + Vec2::splat(300.0),
+            rotation: 0.0,
+            range: 4.0,
+            intensity: 1.0,
+            color: mappie_doc::Color::WHITE,
+            texture: "res://textures/lights/point.png".into(),
+            shadows: true,
+        };
+        let app = h.state_mut();
+        let level = app.level;
+        app.doc.as_mut().unwrap().doc.levels[level]
+            .lights
+            .push(light);
+    }
+    let level = current_level(&h);
+    let room = level.tiles.iter().find(|t| t.wall.is_some()).unwrap();
+    let wall = room.wall.unwrap();
+    let doors = level
+        .portals
+        .iter()
+        .filter(|p| p.wall.is_some_and(|at| at.wall == wall))
+        .count();
+    let light = &level.lights[0];
+    let picked = [
+        ElementRef {
+            kind: Kind::Tiles,
+            id: room.id,
+        },
+        ElementRef {
+            kind: Kind::Light,
+            id: light.id,
+        },
+    ];
+    h.state_mut().doc.as_mut().unwrap().selection = picked.into_iter().collect();
+    h.state_mut().open_save_prefab();
+    h.run_steps(2);
+    h.state_mut().save_prefab.as_mut().unwrap().name = "Lit room".into();
+    button(&mut h, "Save");
+    let file = library.join("Lit room.mappie_prefab");
+    let prefab = mappie_doc::clip::Prefab::from_json(&std::fs::read(&file).unwrap()).unwrap();
+    let elements = &prefab.clip.elements;
+    assert_eq!(elements.tiles.len(), 1);
+    assert_eq!(elements.walls.len(), 1, "the room's wall comes along");
+    assert_eq!(elements.portals.len(), doors, "and the wall's doors");
+    let picture = image::load_from_memory(&prefab.thumbnail)
+        .unwrap()
+        .to_rgba8();
+    assert!(picture.pixels().all(|p| p.0[3] == 255), "lit, so solid");
+    if let Ok(dir) = std::env::var("MAPPIE_SHOT_DIR") {
+        picture
+            .save(Path::new(&dir).join("prefab-room.png"))
+            .unwrap();
+    }
+
+    // On a new map, it's still a room with its doors in its wall.
+    h.state_mut()
+        .show_document(mappie_doc::Document::new(40, 30), None, Vec::new());
+    h.run_steps(2);
+    wait_until(&mut h, |app| {
+        app.prefab_job.is_none()
+            && app
+                .prefab_library
+                .as_ref()
+                .is_some_and(|l| l.entries.len() == 1)
+    });
+    h.state_mut().set_tool(crate::app::Tool::Prefab);
+    h.state_mut()
+        .prefab_action(crate::prefabs::Action::Chose(file.clone()));
+    h.run_steps(2);
+    let (_, at) = around_middle(&h, Vec2::ZERO);
+    click(&mut h, at, Modifiers::NONE);
+    let level = current_level(&h);
+    assert_eq!(level.tiles.len(), 1);
+    assert_eq!(level.walls.len(), 1);
+    assert_eq!(level.lights.len(), 1);
+    assert_eq!(level.portals.len(), doors);
+    let wall = level.walls[0].id;
+    assert_eq!(level.tiles[0].wall, Some(wall));
+    let kinds: Vec<Kind> = selection(&h).iter().map(|r| r.kind).collect();
+    assert_eq!(
+        kinds,
+        [Kind::Tiles, Kind::Light],
+        "the wall and doors go along"
+    );
+    assert!(level.portals.iter().all(|p| p.wall.unwrap().wall == wall));
+    // Floors snap to whole cells, so the tiles stay on the grid.
+    let cell = 256.0;
+    let origin = level.tiles[0].origin - prefab.clip.elements.tiles[0].origin;
+    assert_eq!((origin / cell).round() * cell, origin);
+    shot(&mut h, "prefab-room-placed");
+}

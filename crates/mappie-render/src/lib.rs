@@ -219,6 +219,8 @@ pub struct Renderer {
     light: Option<LightMap>,
     scene: Option<Scene>,
     offscreen: Option<Offscreen>,
+    /// What's drawn where there's nothing, sRGB-encoded.
+    background: wgpu::Color,
 }
 
 impl Renderer {
@@ -442,7 +444,15 @@ impl Renderer {
             light: None,
             scene: None,
             offscreen: None,
+            background: BACKGROUND,
         }
+    }
+
+    /// Draws `rgb` (sRGB-encoded, 0..1) where there's nothing instead of the
+    /// usual dark gray, or the usual again if `None`. Drawing over black and
+    /// then white tells how see-through each pixel is.
+    pub fn set_background(&mut self, rgb: Option<[f64; 3]>) {
+        self.background = rgb.map_or(BACKGROUND, |[r, g, b]| wgpu::Color { r, g, b, a: 1.0 });
     }
 
     /// Lets go of every loaded texture because the asset packs changed.
@@ -794,7 +804,7 @@ impl Renderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(BACKGROUND),
+                    load: wgpu::LoadOp::Clear(self.background),
                     store: wgpu::StoreOp::Store,
                 },
             })],

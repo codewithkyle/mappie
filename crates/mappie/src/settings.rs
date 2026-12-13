@@ -19,6 +19,10 @@ pub struct Settings {
     pub turned_on: Vec<String>,
     /// Maps opened or saved lately, latest first.
     pub recent: Vec<PathBuf>,
+    /// Where prefabs are kept, if not in the usual place
+    /// ([`Settings::default_prefab_folder`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefab_folder: Option<PathBuf>,
 }
 
 impl Settings {
@@ -35,6 +39,30 @@ impl Settings {
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
         Some(config.join("mappie/settings.json"))
+    }
+
+    /// Where prefabs are kept unless another folder is chosen: Mappie's data
+    /// folder (`~/.local/share/mappie/prefabs`, honouring `$XDG_DATA_HOME`,
+    /// or `%APPDATA%\mappie\prefabs` on Windows). Tests never touch it.
+    pub fn default_prefab_folder() -> Option<PathBuf> {
+        if cfg!(test) {
+            return None;
+        }
+        if cfg!(windows) {
+            return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("mappie/prefabs"));
+        }
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+        Some(data.join("mappie/prefabs"))
+    }
+
+    /// Where prefabs are kept.
+    pub fn prefabs(&self) -> Option<PathBuf> {
+        self.prefab_folder
+            .clone()
+            .or_else(Self::default_prefab_folder)
     }
 
     /// Reads `path`. It not being there yet is fine: nothing's been saved.
@@ -110,6 +138,7 @@ mod tests {
             packs: vec!["/packs".into()],
             turned_on: vec!["ABC123".into()],
             recent: vec!["/maps/a.mappie".into()],
+            prefab_folder: Some("/prefabs".into()),
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), Ok(settings));

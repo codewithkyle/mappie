@@ -11,6 +11,8 @@ use mappie_doc::{AssetPath, Color, Document};
 use crate::app::{App, Pending, TOOLS, Tool};
 use crate::browser;
 use crate::inspector;
+use crate::place::PasteMode;
+use crate::prefabs;
 use crate::room::{Asset, file_name, picker, search_id};
 use crate::select::Changed;
 use crate::theme::{self, icon};
@@ -123,11 +125,33 @@ impl App {
                 self.undo(true);
             }
             ui.separator();
+            if item(ui, selected, "Cut", "Ctrl+X") {
+                self.copy(ui.ctx(), true);
+            }
+            if item(ui, selected, "Copy", "Ctrl+C") {
+                self.copy(ui.ctx(), false);
+            }
+            let copied = has_doc && self.clip_text.is_some();
+            if item(ui, copied, "Paste", "Ctrl+V")
+                && let Some(text) = self.clip_text.clone()
+            {
+                self.paste_text(&text, PasteMode::Follow);
+            }
+            if item(ui, copied, "Paste in Place", "Ctrl+Shift+V")
+                && let Some(text) = self.clip_text.clone()
+            {
+                self.paste_text(&text, PasteMode::InPlace);
+            }
+            ui.separator();
             if item(ui, selected, "Duplicate", "Ctrl+D") {
                 self.edit(|t| t.duplicate(t.duplicate_offset()));
             }
             if item(ui, selected, "Delete", "Del") {
                 self.edit(|t| t.delete());
+            }
+            ui.separator();
+            if item(ui, selected, "Save Selection as Prefab…", "") {
+                self.open_save_prefab();
             }
             ui.separator();
             if item(ui, has_doc, "Resize Map…", "") {
@@ -344,6 +368,13 @@ impl App {
                     self.edit(|t| t.set_cave(Some(cave), label, false));
                 }
             }
+            Tool::Prefab => {
+                let loading = self.prefab_job.is_some();
+                let library = self.prefab_library.as_mut();
+                if let Some(action) = self.prefabs.assets_ui(ui, library, loading) {
+                    self.prefab_action(action);
+                }
+            }
         }
     }
 
@@ -363,6 +394,22 @@ impl App {
 
     /// How the current tool is set up, then what's selected.
     fn properties_tab(&mut self, ui: &mut egui::Ui) {
+        if let Some(pasting) = &mut self.pasting {
+            theme::section(ui, "Pasting");
+            ui.label(prefabs::contents(&pasting.clip));
+            let (assets, available) = (&self.assets, &self.packs_available);
+            let action = prefabs::packs_ui(ui, &pasting.clip, |id| {
+                prefabs::pack_state(assets, available, id)
+            });
+            prefabs::placer_ui(ui, &mut pasting.placer);
+            if let Some(action) = action {
+                self.prefab_action(action);
+            }
+            ui.add_space(4.0);
+            ui.weak("Click the map to put it down. Esc cancels.");
+            self.selection_section(ui);
+            return;
+        }
         match self.tool {
             Tool::Select => self.select.options_ui(ui),
             Tool::Room => self.room.options_ui(ui),
@@ -412,6 +459,19 @@ impl App {
                 let cave = open.doc.levels[self.level].cave.as_ref();
                 if let Some((cave, label, merge)) = self.caves.options_ui(ui, cave) {
                     self.edit(|t| t.set_cave(cave, label, merge));
+                }
+            }
+            Tool::Prefab => {
+                let root = self.settings.prefabs();
+                let (assets, available) = (&self.assets, &self.packs_available);
+                let action = self.prefabs.options_ui(
+                    ui,
+                    self.prefab_library.as_ref(),
+                    root.as_deref(),
+                    |id| prefabs::pack_state(assets, available, id),
+                );
+                if let Some(action) = action {
+                    self.prefab_action(action);
                 }
             }
         }
@@ -534,6 +594,14 @@ impl App {
                 lighting: true,
                 ..Changed::default()
             });
+        }
+        if !selected.is_empty()
+            && ui
+                .button(format!("{} Save as Prefab…", icon::PUZZLE_PIECE))
+                .on_hover_text("Keep these in the prefab library, to place again on any map")
+                .clicked()
+        {
+            self.open_save_prefab();
         }
         if to_points {
             self.set_tool(Tool::Select);
@@ -899,6 +967,14 @@ impl App {
             if ui.add(label).on_hover_text("Click to dismiss").clicked() {
                 self.error = None;
             }
+        } else if let Some(notice) = &self.notice {
+            let text = RichText::new(notice.as_str()).color(ui.visuals().warn_fg_color);
+            let label = egui::Label::new(text)
+                .truncate()
+                .sense(egui::Sense::click());
+            if ui.add(label).on_hover_text("Click to dismiss").clicked() {
+                self.notice = None;
+            }
         } else if self.doc.is_some() {
             ui.add(egui::Label::new(RichText::new(self.hint()).weak()).truncate());
         }
@@ -906,6 +982,10 @@ impl App {
 
     /// One line on what the current tool can do right now.
     fn hint(&self) -> &'static str {
+        if self.pasting.is_some() {
+            return "Click to put it down  ·  R turn  ·  Ctrl+wheel scale  ·  Alt+wheel turn  ·  \
+                    Hold Ctrl to place off the grid  ·  Esc cancels";
+        }
         match self.tool {
             Tool::Select if self.select.editing_points().is_some() => {
                 "Drag a point to move it  ·  Double-click an edge to add one  ·  Del removes  ·  \
@@ -958,6 +1038,14 @@ impl App {
             Tool::Terrain => {
                 "Drag to paint  ·  1-9 change layer  ·  [ ] brush size  ·  Alt+click picks the \
                  layer under the cursor"
+            }
+            Tool::Prefab if self.prefabs.chosen(self.prefab_library.as_ref()).is_none() => {
+                "Choose a prefab from the list  ·  Save new ones with Edit > Save Selection as \
+                 Prefab"
+            }
+            Tool::Prefab => {
+                "Click to place, again for more  ·  R turn  ·  Ctrl+wheel scale  ·  Alt+wheel \
+                 turn  ·  Hold Ctrl to place off the grid"
             }
             Tool::Cave => match self.caves.mode {
                 crate::caves::Mode::Shape => {

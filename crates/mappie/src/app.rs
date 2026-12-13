@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -26,6 +26,8 @@ use crate::panels::{self, SideTab};
 use crate::paths::PathTool;
 use crate::patterns::PatternTool;
 use crate::pick::Sprite;
+use crate::place::{self, PasteMode, Pasting};
+use crate::prefabs::{self, PrefabTool, SaveDialog};
 use crate::room::{Asset, RoomTool};
 use crate::select::{Changed, SelectTool, Selection, Target};
 use crate::settings::{self, Settings};
@@ -61,6 +63,10 @@ pub struct App {
     pub(crate) packs_search: String,
     /// The ids of packs that are off and the map just opened needs.
     pub(crate) map_packs: Vec<String>,
+    /// What needs `map_packs` if it isn't the map, e.g. "The prefab Bed".
+    pub(crate) packs_question: Option<String>,
+    /// Packs the user chose to leave off when asked, not to ask about again.
+    pub(crate) declined_packs: BTreeSet<String>,
     pub(crate) doc: Option<OpenDoc>,
     pub(crate) level: usize,
     pub(crate) viewport: Viewport,
@@ -76,6 +82,22 @@ pub struct App {
     pub(crate) lights: LightTool,
     pub(crate) terrain: TerrainTool,
     pub(crate) caves: CaveTool,
+    pub(crate) prefabs: PrefabTool,
+    /// The prefabs in the library folder, once read.
+    pub(crate) prefab_library: Option<prefabs::Library>,
+    /// The library being read.
+    pub(crate) prefab_job: Option<JoinHandle<prefabs::Library>>,
+    /// The library changed while it was being read, so read it again.
+    pub(crate) prefab_rescan: bool,
+    /// What the Save as Prefab window says, while it's showing.
+    pub(crate) save_prefab: Option<SaveDialog>,
+    /// Draws prefab pictures, apart from the map.
+    pub(crate) thumb_renderer: Option<Renderer>,
+    /// A paste following the mouse.
+    pub(crate) pasting: Option<Pasting>,
+    /// What was last copied, for the Edit menu's Paste (egui can't read the
+    /// system clipboard when asked).
+    pub(crate) clip_text: Option<String>,
     /// Floor tilesets, wall textures and path textures the tools offer.
     pub(crate) tilesets: Vec<Asset>,
     pub(crate) wall_textures: Vec<Asset>,
@@ -119,6 +141,8 @@ pub struct App {
     allow_close: bool,
     title: String,
     pub(crate) error: Option<String>,
+    /// Something worth knowing that isn't an error, until dismissed.
+    pub(crate) notice: Option<String>,
 }
 
 pub(crate) struct OpenDoc {
@@ -169,6 +193,7 @@ pub(crate) enum Tool {
     Light,
     Terrain,
     Cave,
+    Prefab,
 }
 
 /// A tool as the rail and shortcuts offer it.
@@ -196,7 +221,7 @@ const fn info(
     }
 }
 
-pub(crate) const TOOLS: [ToolInfo; 10] = [
+pub(crate) const TOOLS: [ToolInfo; 11] = [
     info(
         Tool::Select,
         "Select",
@@ -245,6 +270,13 @@ pub(crate) const TOOLS: [ToolInfo; 10] = [
         "O",
         icon::ARMCHAIR,
         "Place and scatter objects",
+    ),
+    info(
+        Tool::Prefab,
+        "Prefab",
+        "K",
+        icon::PUZZLE_PIECE,
+        "Place pieces saved from maps: furnished rooms, campfires, anything",
     ),
     info(Tool::Light, "Light", "L", icon::LIGHTBULB, "Place lights"),
     info(
@@ -361,6 +393,8 @@ impl App {
             packs_open: false,
             packs_search: String::new(),
             map_packs: Vec::new(),
+            packs_question: None,
+            declined_packs: BTreeSet::new(),
             doc: None,
             level: 0,
             viewport: Viewport::default(),
@@ -376,6 +410,14 @@ impl App {
             lights: LightTool::default(),
             terrain: TerrainTool::default(),
             caves: CaveTool::default(),
+            prefabs: PrefabTool::default(),
+            prefab_library: None,
+            prefab_job: None,
+            prefab_rescan: false,
+            save_prefab: None,
+            thumb_renderer: None,
+            pasting: None,
+            clip_text: None,
             tilesets,
             wall_textures,
             path_textures,
@@ -404,7 +446,9 @@ impl App {
             allow_close: false,
             title: String::new(),
             error: None,
+            notice: None,
         };
+        app.scan_prefabs();
         if let Some(map) = &args.map {
             app.open(map);
         }
@@ -448,6 +492,7 @@ impl App {
             saved_state: 0,
             settings_changed: false,
         });
+        self.pasting = None;
         self.load_level(0);
         self.viewport.fit_pending = true;
         self.error = None;
@@ -595,6 +640,8 @@ impl App {
             || self.packs_open
             || !self.map_packs.is_empty()
             || self.shortcuts_open
+            || self.save_prefab.is_some()
+            || self.prefabs.is_asking()
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -637,18 +684,7 @@ impl App {
             return false;
         };
         let assets = &self.assets;
-        open.doc.note_packs(|id| {
-            let meta = assets
-                .packs()
-                .iter()
-                .find_map(|p| p.meta.as_ref().filter(|m| m.id == id))?;
-            Some(PackRef {
-                id: meta.id.clone(),
-                name: meta.name.clone(),
-                version: meta.version.clone(),
-                author: meta.author.clone(),
-            })
-        });
+        open.doc.note_packs(|id| describe_pack(assets, id));
         match open.doc.save(&path) {
             Ok(()) => {
                 open.saved_state = open.history.state();
@@ -905,6 +941,7 @@ impl App {
         self.lights.assets_changed(&self.assets);
         self.terrain.assets_changed();
         self.caves.assets_changed(&self.assets);
+        self.thumb_renderer = None;
         {
             let mut renderer = self.render_state.renderer.write();
             let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
@@ -920,6 +957,10 @@ impl App {
         self.room.cancel();
         self.lights.cancel();
         self.caves.cancel();
+        self.pasting = None;
+        if tool == Tool::Prefab && self.tool != Tool::Prefab {
+            self.scan_prefabs();
+        }
         self.tool = tool;
         self.side_tab = SideTab::Properties;
     }
@@ -954,6 +995,7 @@ impl eframe::App for App {
         }
 
         self.collect_catalogs();
+        self.collect_prefabs();
         egui::Panel::top("menu").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         if self.doc.is_some() {
@@ -987,8 +1029,16 @@ impl eframe::App for App {
                     self.welcome(ui);
                     return Changed::default();
                 };
-                let wheel_zooms =
-                    self.tool != Tool::Object || modal || !self.objects.claim_wheel(ui);
+                let wheel_taken = !modal
+                    && match (&mut self.pasting, self.tool) {
+                        (Some(p), _) => p.placer.claim_wheel(ui),
+                        (None, Tool::Object) => self.objects.claim_wheel(ui),
+                        (None, Tool::Prefab) => {
+                            self.prefabs.claim_wheel(ui, self.prefab_library.as_ref())
+                        }
+                        _ => false,
+                    };
+                let wheel_zooms = !wheel_taken;
                 let (response, view) =
                     self.viewport
                         .ui(ui, open.doc.grid.world_size(), self.view, wheel_zooms);
@@ -1024,6 +1074,26 @@ impl eframe::App for App {
                     selection: &mut open.selection,
                 };
                 let panning = self.viewport.panning || modal;
+                if let Some(p) = &mut self.pasting {
+                    let cell = target.doc.grid.cell_size;
+                    let place = p.placer.ui(
+                        ui,
+                        &response,
+                        &view,
+                        panning,
+                        &p.clip,
+                        cell,
+                        &mut self.thumbs,
+                    );
+                    return match place {
+                        Some(place) => {
+                            let changed = place::paste(&mut target, &p.clip, &place, "Paste");
+                            self.pasting = None;
+                            changed
+                        }
+                        None => Changed::default(),
+                    };
+                }
                 match self.tool {
                     Tool::Select => {
                         self.select
@@ -1059,9 +1129,26 @@ impl eframe::App for App {
                     }
                     Tool::Terrain => self.terrain.ui(ui, &response, &view, panning, &mut target),
                     Tool::Cave => self.caves.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Prefab => self.prefabs.ui(
+                        ui,
+                        &response,
+                        &view,
+                        panning,
+                        &mut target,
+                        self.prefab_library.as_ref(),
+                        &mut self.thumbs,
+                    ),
                 }
             })
             .inner;
+        // Esc drops a paste following the mouse.
+        if self.pasting.is_some()
+            && !modal
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.pasting = None;
+        }
         // Esc with nothing left to cancel goes back to selecting.
         if self.tool != Tool::Select
             && !modal
@@ -1077,6 +1164,7 @@ impl eframe::App for App {
         self.export_dialog(&ctx);
         self.packs_dialog(&ctx);
         self.map_packs_dialog(&ctx);
+        self.save_prefab_dialog(&ctx);
         if self.shortcuts_open {
             self.shortcuts_open = help::shortcuts(&ctx);
         }
@@ -1119,6 +1207,7 @@ impl App {
         if key(Modifiers::COMMAND, Key::E) {
             self.open_export();
         }
+        self.clipboard_shortcuts(ctx);
         if key(Modifiers::NONE, Key::F1) {
             self.shortcuts_open = true;
         }
@@ -1136,6 +1225,67 @@ impl App {
             }
         }
     }
+}
+
+impl App {
+    /// Cut, copy and paste. The platform turns Ctrl+C, Ctrl+X and Ctrl+V
+    /// into events, a paste carrying the clipboard's text; where keys come
+    /// instead, Ctrl+V pastes what was last copied here.
+    fn clipboard_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key, Modifiers};
+        if self.doc.is_none() {
+            return;
+        }
+        let (events, shift) = ctx.input(|i| (i.events.clone(), i.modifiers.shift));
+        let paste_mode = |shift: bool| {
+            if shift {
+                PasteMode::InPlace
+            } else {
+                PasteMode::AtMouse
+            }
+        };
+        for event in events {
+            match event {
+                Event::Copy => self.copy(ctx, false),
+                Event::Cut => self.copy(ctx, true),
+                Event::Paste(text) => self.paste_text(&text, paste_mode(shift)),
+                _ => {}
+            }
+        }
+        let key = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if key(Modifiers::COMMAND, Key::C) {
+            self.copy(ctx, false);
+        }
+        if key(Modifiers::COMMAND, Key::X) {
+            self.copy(ctx, true);
+        }
+        for in_place in [true, false] {
+            let m = if in_place {
+                Modifiers::COMMAND | Modifiers::SHIFT
+            } else {
+                Modifiers::COMMAND
+            };
+            if key(m, Key::V)
+                && let Some(text) = self.clip_text.clone()
+            {
+                self.paste_text(&text, paste_mode(in_place));
+            }
+        }
+    }
+}
+
+/// A loaded pack's details from its id, to note on a map or clip.
+pub(crate) fn describe_pack(assets: &AssetLibrary, id: &str) -> Option<PackRef> {
+    let meta = assets
+        .packs()
+        .iter()
+        .find_map(|p| p.meta.as_ref().filter(|m| m.id == id))?;
+    Some(PackRef {
+        id: meta.id.clone(),
+        name: meta.name.clone(),
+        version: meta.version.clone(),
+        author: meta.author.clone(),
+    })
 }
 
 /// What a map is called until it's saved.

@@ -13,12 +13,15 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Everywhere",
             &[
-                ("V B A W D P O L T", "Switch tools"),
+                ("V B A W D P O K L T C", "Switch tools"),
                 ("Ctrl+N", "New map"),
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
                 ("Ctrl+E", "Export an image"),
                 ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+                ("Ctrl+C / Ctrl+X", "Copy / cut the selection"),
+                ("Ctrl+V", "Paste under the mouse"),
+                ("Ctrl+Shift+V", "Paste in place"),
                 ("Esc", "Cancel, or go back to Select"),
                 ("F1", "This window"),
             ],
@@ -103,6 +106,16 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Alt+wheel", "Turn it 5°"),
                 ("F", "Flip it"),
                 ("Esc", "Take back a scatter"),
+            ],
+        ),
+        (
+            "Prefab and pasting",
+            &[
+                ("Click", "Put it down (prefabs: again for more)"),
+                ("R / Shift+R", "Turn it 90° / −90°"),
+                ("Ctrl/Alt+wheel", "Scale / turn it"),
+                ("Ctrl", "Place it off the grid"),
+                ("Esc", "Drop a paste"),
             ],
         ),
         (

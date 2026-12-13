@@ -343,14 +343,7 @@ pub struct ObjectTool {
     /// The next object's dice.
     roll: Roll,
     stroke: Option<Stroke>,
-    /// Wheel movement, in notches, not yet turned into a change of scale or
-    /// rotation.
-    wheel: f32,
-    /// Notches taken this frame, signed, by `claim_wheel`.
-    notches: f32,
-    /// The wheel is ours until the scroll it started dies down, so egui's
-    /// smoothing doesn't zoom the map after Ctrl or Alt is let go.
-    wheel_held: bool,
+    wheel: Wheel,
 }
 
 /// A drag scattering objects.
@@ -377,9 +370,7 @@ impl Default for ObjectTool {
             spread: 0.5,
             roll: Roll::new(),
             stroke: None,
-            wheel: 0.0,
-            notches: 0.0,
-            wheel_held: false,
+            wheel: Wheel::default(),
         }
     }
 }
@@ -494,71 +485,22 @@ impl ObjectTool {
     /// Whether the mouse wheel changes the object about to be placed, rather
     /// than zooming the map: with Ctrl/Cmd (scale) or Alt (rotation) held.
     fn takes_wheel(&self, modifiers: Modifiers) -> bool {
-        self.chosen.is_some() && (modifiers.command || modifiers.alt)
+        self.chosen.is_some() && Wheel::takes(modifiers)
     }
 
     /// Takes this frame's Ctrl/Alt wheel notches, before the map sees them.
-    /// Returns whether the map must leave the wheel alone: from a notch this
-    /// takes until the scroll settles or a plain notch comes.
+    /// Returns whether the map must leave the wheel alone.
     pub fn claim_wheel(&mut self, ui: &egui::Ui) -> bool {
-        let (events, scrolling) = ui.input(|i| {
-            let events: Vec<(bool, f32)> = i
-                .raw
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        modifiers,
-                        ..
-                    } => {
-                        // Shift, or a sideways trackpad swipe, can put it on x.
-                        let d = if delta.y != 0.0 { delta.y } else { delta.x };
-                        let notches = match unit {
-                            egui::MouseWheelUnit::Line => d,
-                            egui::MouseWheelUnit::Point => d / WHEEL_POINTS,
-                            egui::MouseWheelUnit::Page => d * 3.0,
-                        };
-                        Some((self.takes_wheel(*modifiers), notches))
-                    }
-                    _ => None,
-                })
-                .collect();
-            (events, i.is_scrolling())
-        });
-        self.notches = 0.0;
-        if !scrolling {
-            self.wheel_held = false;
-        }
-        for (taken, notches) in events {
-            self.wheel_held = taken;
-            if taken {
-                self.notches += notches;
-            }
-        }
-        self.wheel_held
+        let chosen = self.chosen.is_some();
+        self.wheel.claim(ui, |m| chosen && Wheel::takes(m))
     }
 
-    /// Ctrl/Cmd + wheel scales the next object by 0.1 a notch, Alt + wheel
-    /// turns it 5° a notch. Up is bigger and clockwise.
+    /// Ctrl/Cmd + wheel scales the next object, Alt + wheel turns it.
     fn wheel_ui(&mut self, ui: &egui::Ui) {
         let modifiers = ui.input(|i| i.modifiers);
-        if !self.takes_wheel(modifiers) {
-            self.wheel = 0.0;
-            return;
-        }
-        self.wheel += std::mem::take(&mut self.notches);
-        let steps = self.wheel.trunc();
-        if steps == 0.0 {
-            return;
-        }
-        self.wheel -= steps;
-        if modifiers.command {
-            self.scale = wheel_scale(self.scale, steps);
-        } else {
-            self.rotation = wheel_rotation(self.rotation, steps);
-        }
+        let takes = self.takes_wheel(modifiers);
+        self.wheel
+            .apply(modifiers, takes, &mut self.scale, &mut self.rotation);
     }
 
     /// Handles input over the map and shows what's about to be placed.
@@ -768,8 +710,98 @@ impl ObjectTool {
     }
 }
 
-/// Picks one of the level's layers by name, or edits the number if the
-/// level doesn't name any.
+/// Ctrl/Cmd + wheel and Alt + wheel over the map, for changing the scale
+/// and turn of what's about to be placed instead of zooming.
+#[derive(Default)]
+pub struct Wheel {
+    /// Wheel movement, in notches, not yet turned into a change of scale or
+    /// rotation.
+    wheel: f32,
+    /// Notches taken this frame, signed, by `claim`.
+    notches: f32,
+    /// The wheel is ours until the scroll it started dies down, so egui's
+    /// smoothing doesn't zoom the map after Ctrl or Alt is let go.
+    held: bool,
+}
+
+impl Wheel {
+    /// Whether these keys make the wheel scale or turn.
+    pub fn takes(modifiers: Modifiers) -> bool {
+        modifiers.command || modifiers.alt
+    }
+
+    /// Takes this frame's notches that `takes` wants, before the map sees
+    /// them. Returns whether the map must leave the wheel alone: from a
+    /// notch this takes until the scroll settles or a plain notch comes.
+    /// Reads the raw events because egui spreads a notch over frames.
+    pub fn claim(&mut self, ui: &egui::Ui, takes: impl Fn(Modifiers) -> bool) -> bool {
+        let (events, scrolling) = ui.input(|i| {
+            let events: Vec<(bool, f32)> = i
+                .raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } => {
+                        // Shift, or a sideways trackpad swipe, can put it on x.
+                        let d = if delta.y != 0.0 { delta.y } else { delta.x };
+                        let notches = match unit {
+                            egui::MouseWheelUnit::Line => d,
+                            egui::MouseWheelUnit::Point => d / WHEEL_POINTS,
+                            egui::MouseWheelUnit::Page => d * 3.0,
+                        };
+                        Some((takes(*modifiers), notches))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (events, i.is_scrolling())
+        });
+        self.notches = 0.0;
+        if !scrolling {
+            self.held = false;
+        }
+        for (taken, notches) in events {
+            self.held = taken;
+            if taken {
+                self.notches += notches;
+            }
+        }
+        self.held
+    }
+
+    /// Turns the notches claimed into changes: Ctrl/Cmd scales by 0.1 a
+    /// notch, Alt turns 5° a notch. Up is bigger and clockwise. `takes` is
+    /// whether the wheel is wanted now at all.
+    pub fn apply(
+        &mut self,
+        modifiers: Modifiers,
+        takes: bool,
+        scale: &mut f32,
+        rotation: &mut f32,
+    ) {
+        if !takes {
+            self.wheel = 0.0;
+            return;
+        }
+        self.wheel += std::mem::take(&mut self.notches);
+        let steps = self.wheel.trunc();
+        if steps == 0.0 {
+            return;
+        }
+        self.wheel -= steps;
+        if modifiers.command {
+            *scale = wheel_scale(*scale, steps);
+        } else {
+            *rotation = wheel_rotation(*rotation, steps);
+        }
+    }
+}
+
 /// How far a trackpad moves for one wheel notch, in points.
 const WHEEL_POINTS: f32 = 50.0;
 
@@ -787,6 +819,8 @@ fn wheel_rotation(rotation: f32, steps: f32) -> f32 {
         .to_radians()
 }
 
+/// Picks one of the level's layers by name, or edits the number if the
+/// level doesn't name any.
 pub fn layer_ui(ui: &mut egui::Ui, layer: &mut i32, level: &Level) {
     if level.layers.is_empty() {
         ui.add(egui::DragValue::new(layer).speed(1.0));

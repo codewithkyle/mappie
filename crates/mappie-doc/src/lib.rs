@@ -9,6 +9,7 @@
 
 pub mod area;
 pub mod cave;
+pub mod clip;
 mod color;
 pub mod edit;
 mod import;
@@ -149,7 +150,7 @@ impl Grid {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackRef {
     pub id: String,
     pub name: String,
@@ -182,7 +183,7 @@ pub struct Level {
 }
 
 /// Elements draw in ascending layer order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub z: i32,
     pub name: String,

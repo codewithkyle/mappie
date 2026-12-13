@@ -230,8 +230,13 @@ impl Target<'_> {
     }
 
     pub fn delete(&mut self) -> Changed {
+        self.delete_as("Delete")
+    }
+
+    /// Deletes the selection and what goes with it, as an undo step called `label`.
+    pub fn delete_as(&mut self, label: &str) -> Changed {
         let refs: Vec<ElementRef> = self.selected().iter().map(|(_, e)| e.reference()).collect();
-        let mut b = EditBuilder::new(self.doc, self.level, "Delete");
+        let mut b = EditBuilder::new(self.doc, self.level, label);
         for r in refs {
             b.remove(r);
         }

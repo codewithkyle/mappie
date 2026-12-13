@@ -503,6 +503,7 @@ impl App {
     pub(crate) fn ask_about_map_packs(&mut self) {
         let Some(open) = &self.doc else { return };
         let used = open.doc.used_packs();
+        self.packs_question = None;
         self.map_packs = self
             .packs_available
             .iter()
@@ -516,14 +517,34 @@ impl App {
             return;
         }
         let mut choice = None;
+        let one = self.map_packs.len() == 1;
+        let (heading, said) = match &self.packs_question {
+            None if one => (
+                "Turn on this map's packs?".to_owned(),
+                "This map uses a pack that's off. Without it, some of the map will be missing."
+                    .to_owned(),
+            ),
+            None => (
+                "Turn on this map's packs?".to_owned(),
+                "This map uses packs that are off. Without them, some of the map will be missing."
+                    .to_owned(),
+            ),
+            Some(what) if one => (
+                "Turn on the pack it needs?".to_owned(),
+                format!("{what} uses a pack that's off. Without it, some pieces will be missing."),
+            ),
+            Some(what) => (
+                "Turn on the packs it needs?".to_owned(),
+                format!(
+                    "{what} uses packs that are off. Without them, some pieces will be missing."
+                ),
+            ),
+        };
         egui::Modal::new(egui::Id::unique("map packs")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading("Turn on this map's packs?");
+            ui.heading(heading);
             ui.add_space(4.0);
-            ui.label(match self.map_packs.len() {
-                1 => "This map uses a pack that's off. Without it, some of the map will be missing.",
-                _ => "This map uses packs that are off. Without them, some of the map will be missing.",
-            });
+            ui.label(said);
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .id_salt("map packs list")
@@ -549,8 +570,11 @@ impl App {
         });
         if let Some(turn_on) = choice {
             let ids = std::mem::take(&mut self.map_packs);
+            self.packs_question = None;
             if turn_on {
                 self.turn_packs(&ids, true);
+            } else {
+                self.declined_packs.extend(ids);
             }
         }
     }
