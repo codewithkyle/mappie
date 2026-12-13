@@ -46,7 +46,7 @@ impl Format {
         match self {
             Format::Png => "png",
             Format::WebP => "webp",
-            Format::Vtt => "dd2vtt",
+            Format::Vtt => "uvtt",
         }
     }
 
@@ -55,7 +55,7 @@ impl Format {
         match self {
             Format::Png => &["png"],
             Format::WebP => &["webp"],
-            Format::Vtt => &["dd2vtt", "uvtt"],
+            Format::Vtt => &["uvtt", "dd2vtt"],
         }
     }
 
@@ -469,6 +469,11 @@ mod tests {
         assert_eq!(dest("a/map v1.2"), ("a/map v1.2.png".into(), Format::Png));
         assert_eq!(dest("a/map.uvtt"), ("a/map.uvtt".into(), Format::Vtt));
         assert_eq!(dest("a/map.dd2vtt"), ("a/map.dd2vtt".into(), Format::Vtt));
+        // Tabletop files are .uvtt unless another name is typed.
+        let mut s = Settings::default();
+        s.for_tabletop(true);
+        let dest = |p: &str| s.destination(PathBuf::from(p));
+        assert_eq!(dest("a/map"), ("a/map.uvtt".into(), Format::Vtt));
     }
 
     #[test]
@@ -522,7 +527,7 @@ mod tests {
             assert_eq!(image::open(&path).unwrap().to_rgba8(), picture);
         }
         let file = Uvtt::new(glam::Vec2::new(3.0, 2.0), 1);
-        let path = dir.join("map.dd2vtt");
+        let path = dir.join("map.uvtt");
         save_vtt(file, &picture, &path).unwrap();
         let back = Uvtt::read(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let inside = image::load_from_memory(&back.picture().unwrap()).unwrap();

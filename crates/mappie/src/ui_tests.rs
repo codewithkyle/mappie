@@ -1390,11 +1390,11 @@ fn exports_for_tabletops_with_walls_doors_and_lights() {
     let dir = std::env::temp_dir().join(format!("mappie-ui-vtt-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     h.state_mut().export.tabletop.pixels_per_cell = 16;
-    h.state_mut().export_to(dir.join("map.dd2vtt"));
+    h.state_mut().export_to(dir.join("map.uvtt"));
     wait_for_export(&mut h);
     h.step();
     h.step();
-    let file = std::fs::read_to_string(dir.join("map.dd2vtt")).unwrap();
+    let file = std::fs::read_to_string(dir.join("map.uvtt")).unwrap();
     let file = mappie_doc::vtt::Uvtt::read(&file).unwrap();
     assert_eq!(file.resolution.pixels_per_grid, 16);
     assert_eq!(file.portals.len(), 7);
@@ -1410,7 +1410,7 @@ fn exports_for_tabletops_with_walls_doors_and_lights() {
             .unwrap();
     assert_eq!((picture.width(), picture.height()), (640, 320));
     let said = format!(
-        "Exported map.dd2vtt: {} sight lines, 7 doors, 10 lights",
+        "Exported map.uvtt: {} sight lines, 7 doors, 10 lights",
         file.line_of_sight.len()
     );
     assert!(h.query_by_label(&said).is_some(), "{said}");

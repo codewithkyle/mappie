@@ -1,5 +1,6 @@
-//! The Universal VTT file (`.dd2vtt`, `.uvtt`) that tabletop apps import: a
-//! picture of the map plus its walls, doors and lights, as one JSON file.
+//! The Universal VTT file (`.uvtt`, or `.dd2vtt` from Dungeondraft) that
+//! tabletop apps import: a picture of the map plus its walls, doors and
+//! lights, as one JSON file.
 //!
 //! Checked against Dungeondraft 1.2's exports. Positions are in grid cells
 //! from the map's top-left, colours are `aarrggbb` and angles are radians.
