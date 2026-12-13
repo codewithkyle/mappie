@@ -430,6 +430,7 @@ mod tests {
             texture: "door".into(),
             radius: 64.0,
             closed: true,
+            kind: None,
             wall: Some(WallAttachment { wall, segment, t }),
         }
     }

@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use mappie_doc::edit::{Element, Kind};
-use mappie_doc::{Blocks, Color, Transform};
+use mappie_doc::{Blocks, Color, PortalKind, Transform};
 
 use crate::theme;
 
@@ -143,8 +143,17 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 if p.wall.is_none() {
                     transform(ui, &mut p.transform, cell, &mut n);
                 }
-                ui.label("Closed");
-                n.note(ui.checkbox(&mut p.closed, ""), "Edit closed");
+                let label = ui.label("Closed");
+                n.note(
+                    ui.checkbox(&mut p.closed, "").labelled_by(label.id),
+                    "Edit closed",
+                );
+                ui.end_row();
+                let label = ui.label("Kind");
+                if let Some(k) = kind_ui(ui, p.kind(), label.id) {
+                    p.kind = Some(k);
+                    n.edit = Some(("Edit kind", false));
+                }
                 ui.end_row();
             }
             Element::Path(p) => {
@@ -189,6 +198,28 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
     }
 
     n.edit.map(|(label, merge)| (out, label, merge))
+}
+
+/// Chooses what a portal is; gives the choice if it changed.
+fn kind_ui(ui: &mut egui::Ui, current: PortalKind, label: egui::Id) -> Option<PortalKind> {
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("portal kind")
+        .selected_text(current.name())
+        .show_ui(ui, |ui| {
+            for k in PortalKind::ALL {
+                if ui.selectable_label(current == k, k.name()).clicked() && current != k {
+                    chosen = Some(k);
+                }
+            }
+        })
+        .response
+        .labelled_by(label)
+        .on_hover_text(
+            "For tabletop apps: a door opens and shuts, a window can be seen \
+             through, an archway is an opening with nothing in it. Guessed from \
+             the picture until chosen.",
+        );
+    chosen
 }
 
 /// The undo label for changing what something blocks.
@@ -526,6 +557,44 @@ mod tests {
         h.get_by_label("Vision only").click();
         h.run();
         assert_eq!(blocking(&[h.state().clone()]), [Blocks::Vision]);
+    }
+
+    #[test]
+    fn a_door_shows_its_guessed_kind_and_can_be_told() {
+        let door = Element::Portal(mappie_doc::Portal {
+            id: 3,
+            transform: Transform::default(),
+            direction: None,
+            texture: "res://packs/x/textures/portals/Doors/Door_Frames/Door_Frame_A_2x1.webp"
+                .into(),
+            radius: 128.0,
+            closed: false,
+            wall: Some(mappie_doc::WallAttachment {
+                wall: 1,
+                segment: 0,
+                t: 0.5,
+            }),
+            kind: None,
+        });
+        let mut h = Harness::new_ui_state(
+            |ui, e: &mut Element| {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0) {
+                    assert_eq!(label, "Edit kind");
+                    *e = edited;
+                }
+            },
+            door,
+        );
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Kind");
+        assert_eq!(combo.value().as_deref(), Some("Archway"));
+        combo.click();
+        h.run();
+        h.get_by_label("Window").click();
+        h.run();
+        let Element::Portal(p) = h.state() else {
+            unreachable!()
+        };
+        assert_eq!(p.kind, Some(PortalKind::Window));
     }
 
     #[test]

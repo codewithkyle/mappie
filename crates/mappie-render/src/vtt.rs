@@ -5,6 +5,13 @@
 //! ([`crate::mesh::build_occluders`]): the same walls, the same openings in
 //! them, the same paths and cave edges. Things that block only vision go in
 //! Mappie's own `vision_only_line_of_sight` too.
+//!
+//! Loose ends just short of another line are moved onto it, and ones a
+//! little further off are reported ([`seal`]).
+
+mod seal;
+
+pub use seal::{Gap, NEAR, SNAP};
 
 use glam::{UVec2, Vec2};
 use image::codecs::webp::WebPEncoder;
@@ -15,6 +22,7 @@ use mappie_doc::{Blocks, Grid, Level, Lighting, Object, Portal, Wall, area};
 
 use crate::mesh::{self, path_centerline};
 use crate::textures::AlphaMask;
+use seal::Piece;
 
 /// The longest side a WebP picture can have.
 pub const MAX_WEBP_SIDE: u32 = 16384;
@@ -68,26 +76,38 @@ pub struct Sprite<'a> {
     pub alpha: Option<&'a AlphaMask>,
 }
 
+/// A tabletop file and what was found making it.
+#[derive(Debug, Clone)]
+pub struct Export {
+    pub file: Uvtt,
+    /// How many loose ends were moved onto the line they nearly met.
+    pub sealed: usize,
+    /// Loose ends that come close to a line without meeting it.
+    pub gaps: Vec<Gap>,
+}
+
 /// `level` as a tabletop file, without its picture yet
 /// ([`Uvtt::set_picture`]). `sprite` gives what's loaded of a texture, for
 /// tracing objects' outlines.
+///
+/// With the map's lighting off, it's shown fully lit, so the file has white
+/// ambient light and no lights.
 pub fn build<'a>(
     level: &Level,
     grid: &Grid,
     lighting: &Lighting,
     options: &Options,
     sprite: impl Fn(&str) -> Option<Sprite<'a>>,
-) -> Uvtt {
+) -> Export {
     let cell = grid.cell_size;
     let size = Vec2::new(grid.width as f32, grid.height as f32);
     let mut file = Uvtt::new(size, options.pixels_per_grid);
-    file.environment.baked_lighting = options.baked_lighting;
-    file.environment.ambient_light = vtt::hex(level.ambient_light);
-    let mut out = Lists {
-        file: &mut file,
-        cell,
-        as_walls: options.vision_only_as_walls,
-    };
+    let lit = lighting.enabled;
+    file.environment.baked_lighting = options.baked_lighting && lit;
+    if lit {
+        file.environment.ambient_light = vtt::hex(level.ambient_light);
+    }
+    let mut out = Lists::default();
 
     if options.walls {
         for w in &level.walls {
@@ -123,20 +143,33 @@ pub fn build<'a>(
             }
         }
     }
+    let doors: Vec<(&Portal, Opening)> = level
+        .portals
+        .iter()
+        .filter_map(|p| Some((p, opening(p, level)?)))
+        .collect();
+    let ends: Vec<Vec2> = doors.iter().flat_map(|(_, o)| o.ends()).collect();
+    let map = size * cell;
+    let (sealed, gaps) = seal::seal(&mut out.pieces, &ends, map, cell);
+    for piece in &out.pieces {
+        out_line(&mut file, piece, cell, options.vision_only_as_walls);
+    }
+
     if options.portals {
-        let portals = level.portals.iter().filter_map(|p| portal(p, level, cell));
+        let portals = doors.iter().map(|(p, o)| portal(p, o, cell));
         file.portals.extend(portals);
     }
-    if options.lights {
+    if options.lights && lit {
         file.lights.extend(level.lights.iter().map(|l| vtt::Light {
             position: Point::cells(l.position, cell),
             range: vtt::round(l.range as f64),
             intensity: vtt::round((l.intensity * lighting.brightness) as f64),
             color: vtt::hex(l.color),
             shadows: l.shadows,
+            id: Some(l.id),
         }));
     }
-    file
+    Export { file, sealed, gaps }
 }
 
 /// Where things that block only vision are, as lines in world space, for
@@ -209,36 +242,52 @@ pub fn encode_webp(image: &RgbaImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Sorts lines into the file's lists by what they block.
-struct Lists<'f> {
-    file: &'f mut Uvtt,
-    cell: f32,
-    as_walls: bool,
+/// The lines of the export, before they're sealed and sorted into the
+/// file's lists.
+#[derive(Default)]
+struct Lists {
+    pieces: Vec<Piece>,
 }
 
-impl Lists<'_> {
+impl Lists {
     /// `points` (world space) blocking what `blocks` says. `object` lines
     /// are objects' outlines, which have their own list.
     fn add(&mut self, blocks: Blocks, points: &[Vec2], object: bool) {
-        let mut line: Line = points.iter().map(|&p| Point::cells(p, self.cell)).collect();
-        line.dedup();
-        if line.len() < 2 || blocks == Blocks::None {
-            return;
+        if points.len() >= 2 && blocks != Blocks::None {
+            self.pieces.push(Piece {
+                points: points.to_vec(),
+                blocks,
+                object,
+            });
         }
-        let everyone = if object {
-            &mut self.file.objects_line_of_sight
-        } else {
-            &mut self.file.line_of_sight
-        };
-        match blocks {
-            Blocks::None => {}
-            Blocks::LightAndVision => everyone.push(line),
-            Blocks::Vision => {
-                if self.as_walls {
-                    everyone.push(line.clone());
-                }
-                self.file.vision_only_line_of_sight.push(line);
+    }
+}
+
+/// Puts `piece` in `file`'s lists by what it blocks. A vision-only line
+/// written for everyone too is written the same both times.
+fn out_line(file: &mut Uvtt, piece: &Piece, cell: f32, vision_only_as_walls: bool) {
+    let mut line: Line = piece
+        .points
+        .iter()
+        .map(|&p| Point::cells(p, cell))
+        .collect();
+    line.dedup();
+    if line.len() < 2 {
+        return;
+    }
+    let everyone = if piece.object {
+        &mut file.objects_line_of_sight
+    } else {
+        &mut file.line_of_sight
+    };
+    match piece.blocks {
+        Blocks::None => {}
+        Blocks::LightAndVision => everyone.push(line),
+        Blocks::Vision => {
+            if vision_only_as_walls {
+                everyone.push(line.clone());
             }
+            file.vision_only_line_of_sight.push(line);
         }
     }
 }
@@ -317,8 +366,26 @@ fn slice(points: &[Vec2], along: &[f32], a: f32, b: f32) -> Vec<Vec2> {
     out
 }
 
-/// `p` as the file has it, or nothing if it's in a wall that blocks nothing.
-fn portal(p: &Portal, level: &Level, cell: f32) -> Option<vtt::Portal> {
+/// Where a portal opens, in world space.
+struct Opening {
+    center: Vec2,
+    /// Along it, from its first end to its second.
+    direction: Vec2,
+    radius: f32,
+    freestanding: bool,
+}
+
+impl Opening {
+    fn ends(&self) -> [Vec2; 2] {
+        [
+            self.center - self.direction * self.radius,
+            self.center + self.direction * self.radius,
+        ]
+    }
+}
+
+/// Where `p` opens, or nothing if it's in a wall that blocks nothing.
+fn opening(p: &Portal, level: &Level) -> Option<Opening> {
     let in_wall = p.wall.and_then(|at| {
         let w = level.walls.iter().find(|w| w.id == at.wall)?;
         let n = w.points.len();
@@ -338,16 +405,26 @@ fn portal(p: &Portal, level: &Level, cell: f32) -> Option<vtt::Portal> {
             (p.transform.position, Vec2::from_angle(angle), radius, true)
         }
     };
-    Some(vtt::Portal {
-        position: Point::cells(center, cell),
-        bounds: [
-            Point::cells(center - direction * radius, cell),
-            Point::cells(center + direction * radius, cell),
-        ],
-        rotation: vtt::round(direction.y.atan2(direction.x) as f64),
-        closed: p.closed,
+    Some(Opening {
+        center,
+        direction,
+        radius,
         freestanding,
     })
+}
+
+/// `p`, which opens at `o`, as the file has it.
+fn portal(p: &Portal, o: &Opening, cell: f32) -> vtt::Portal {
+    let [a, b] = o.ends();
+    vtt::Portal {
+        position: Point::cells(o.center, cell),
+        bounds: [Point::cells(a, cell), Point::cells(b, cell)],
+        rotation: vtt::round(o.direction.y.atan2(o.direction.x) as f64),
+        closed: p.closed,
+        freestanding: o.freestanding,
+        kind: Some(p.kind()),
+        id: Some(p.id),
+    }
 }
 
 /// The outline of what's drawn of `o`, as closed loops in world space: its
@@ -462,7 +539,7 @@ fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mappie_doc::{Cave, Color, Light, PathElement, Transform, WallAttachment};
+    use mappie_doc::{Cave, Color, Light, PathElement, PortalKind, Transform, WallAttachment};
 
     const CELL: f32 = 256.0;
 
@@ -502,6 +579,7 @@ mod tests {
             texture: "door".into(),
             radius: radius * CELL,
             closed,
+            kind: None,
             wall: Some(WallAttachment { wall, segment, t }),
         }
     }
@@ -544,7 +622,7 @@ mod tests {
     }
 
     fn file(level: &Level, options: Options) -> Uvtt {
-        build(level, &grid(), &Lighting::default(), &options, |_| None)
+        build(level, &grid(), &Lighting::default(), &options, |_| None).file
     }
 
     fn points(line: &Line) -> Vec<(f64, f64)> {
@@ -569,6 +647,55 @@ mod tests {
         assert_eq!(p.position, Point { x: 3.0, y: 2.0 });
         assert_eq!(p.bounds, [f.line_of_sight[0][1], f.line_of_sight[1][0]]);
         assert_eq!((p.rotation, p.closed, p.freestanding), (0.0, true, false));
+        assert_eq!((p.kind, p.id), (Some(PortalKind::Door), Some(100)));
+    }
+
+    #[test]
+    fn doors_say_what_they_are_as_set_or_by_their_picture() {
+        let mut window = door(1, 0, 0.25, 0.25, false);
+        window.texture = "res://packs/x/textures/portals/Windows/Window_Frame_A_1x1.webp".into();
+        let mut arch = door(1, 1, 0.5, 0.5, false);
+        arch.kind = Some(PortalKind::Archway);
+        let level = Level {
+            walls: vec![wall(1, &[(1.0, 2.0), (5.0, 2.0), (5.0, 6.0)], false)],
+            portals: vec![window, arch],
+            ..Default::default()
+        };
+        let f = file(&level, Options::default());
+        let kinds: Vec<_> = f.portals.iter().map(|p| (p.kind, p.id)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (Some(PortalKind::Window), Some(100)),
+                (Some(PortalKind::Archway), Some(101))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wall_stopping_just_short_of_another_is_closed_and_bigger_gaps_reported() {
+        let level = Level {
+            walls: vec![
+                wall(1, &[(1.0, 2.0), (8.0, 2.0)], false),
+                // Stops 0.05 cells short of the first.
+                wall(2, &[(4.0, 7.5), (4.0, 2.05)], false),
+                // Stops 1.5 cells short of the second.
+                wall(3, &[(8.0, 5.0), (5.5, 5.0)], false),
+            ],
+            ..Default::default()
+        };
+        let out = build(
+            &level,
+            &grid(),
+            &Lighting::default(),
+            &Options::default(),
+            |_| None,
+        );
+        assert_eq!(out.sealed, 1);
+        let end = *out.file.line_of_sight[1].last().unwrap();
+        assert!(end.y < 2.0 && end.y > 1.99, "{end:?}");
+        assert_eq!(out.gaps.len(), 1, "{:?}", out.gaps);
+        assert!((out.gaps[0].width(CELL) - 1.5).abs() < 1e-3);
     }
 
     #[test]
@@ -712,7 +839,8 @@ mod tests {
             &Lighting::default(),
             &Options::default(),
             |_| Some(sprite),
-        );
+        )
+        .file;
         assert!(f.line_of_sight.is_empty());
         assert_eq!(f.objects_line_of_sight.len(), 1);
         let ring = &f.objects_line_of_sight[0];
@@ -738,7 +866,8 @@ mod tests {
             &Lighting::default(),
             &Options::default(),
             |_| Some(sprite),
-        );
+        )
+        .file;
         assert!(
             f.objects_line_of_sight[0]
                 .iter()
@@ -784,7 +913,7 @@ mod tests {
             baked_lighting: true,
             ..Default::default()
         };
-        let f = build(&level, &grid(), &lighting, &options, |_| None);
+        let f = build(&level, &grid(), &lighting, &options, |_| None).file;
         assert_eq!(f.environment.ambient_light, "ff434343");
         assert!(f.environment.baked_lighting);
         let l = &f.lights[0];
@@ -796,9 +925,22 @@ mod tests {
             }
         );
         assert_eq!((l.range, l.intensity), (8.5, 1.4));
-        assert_eq!((l.color.as_str(), l.shadows), ("ffffad58", false));
+        assert_eq!(
+            (l.color.as_str(), l.shadows, l.id),
+            ("ffffad58", false, Some(1))
+        );
         assert_eq!(f.resolution.map_size, Point { x: 10.0, y: 8.0 });
         assert_eq!(f.resolution.pixels_per_grid, 140);
+
+        // With lighting off the map is seen fully lit, so the file says so.
+        let off = Lighting {
+            enabled: false,
+            ..lighting
+        };
+        let f = build(&level, &grid(), &off, &options, |_| None).file;
+        assert_eq!(f.environment.ambient_light, "ffffffff");
+        assert!(!f.environment.baked_lighting);
+        assert!(f.lights.is_empty());
     }
 
     #[test]

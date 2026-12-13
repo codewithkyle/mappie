@@ -477,6 +477,7 @@ mod tests {
             texture: "res://textures/portals/door.png".into(),
             radius: 100.0,
             closed: true,
+            kind: None,
             wall: wall.map(|wall| WallAttachment {
                 wall,
                 segment: 0,

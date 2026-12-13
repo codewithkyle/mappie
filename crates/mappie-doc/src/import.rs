@@ -391,6 +391,7 @@ impl Importer {
             texture: p.texture.clone(),
             radius: p.radius,
             closed: p.closed,
+            kind: None,
             wall,
         }
     }

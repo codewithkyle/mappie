@@ -318,7 +318,16 @@ impl Settings {
         ui.indent("include", |ui| {
             ui.checkbox(&mut t.walls, "Walls and cave rock");
             ui.checkbox(&mut t.doors, "Doors and windows");
-            ui.checkbox(&mut t.lights, "Lights");
+            let mut lights = t.lights && lit;
+            let lights_box = ui
+                .add_enabled(lit, egui::Checkbox::new(&mut lights, "Lights"))
+                .on_disabled_hover_text(
+                    "This map's lighting is off, so it's shown fully lit: the file \
+                     gets white ambient light and no lights.",
+                );
+            if lights_box.changed() {
+                t.lights = lights;
+            }
             ui.checkbox(&mut t.blockers, "Blocking paths and objects");
         });
         ui.add_space(4.0);
@@ -332,6 +341,56 @@ impl Settings {
             ui.radio_value(&mut t.vision_only_as_walls, true, "As full walls");
             ui.radio_value(&mut t.vision_only_as_walls, false, "Leave out");
         });
+    }
+}
+
+/// What making a level's tabletop file finds, for the dialog: kept while
+/// it's open, and made again when the settings change.
+pub struct Check {
+    pub options: vtt::Options,
+    pub level: usize,
+    /// Loose ends that will be moved onto the line they nearly meet.
+    pub sealed: usize,
+    pub gaps: Vec<vtt::Gap>,
+}
+
+impl Check {
+    /// Says what was found, under the dialog's settings.
+    pub fn ui(&self, ui: &mut egui::Ui) {
+        if self.sealed > 0 {
+            ui.label(format!(
+                "{} where a line stops just short of another will be closed.",
+                plural(self.sealed, "1 slit", "slits")
+            ))
+            .on_hover_text(format!(
+                "Line ends under {} cells from another line are moved onto it, \
+                 so sight can't slip through.",
+                vtt::SNAP
+            ));
+        }
+        if !self.gaps.is_empty() {
+            ui.colored_label(
+                crate::select::GAP,
+                format!(
+                    "{} where a line stops short of another, ringed on the map. \
+                     Sight gets through; close them if that's not meant.",
+                    plural(self.gaps.len(), "1 gap", "gaps")
+                ),
+            )
+            .on_hover_text(format!(
+                "Line ends between {} and {} cells from another line.",
+                vtt::SNAP,
+                vtt::NEAR
+            ));
+        }
+    }
+}
+
+/// "1 thing" or "n things": `one` is the whole phrase for one.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    match n {
+        1 => one.to_owned(),
+        n => format!("{n} {many}"),
     }
 }
 
@@ -356,15 +415,11 @@ pub fn summary(file: &Uvtt, options: &vtt::Options) -> String {
     if !options.vision_only_as_walls {
         lines += file.vision_only_line_of_sight.len();
     }
-    let plural = |n: usize, one: &str, many: &str| match n {
-        1 => format!("1 {one}"),
-        n => format!("{n} {many}"),
-    };
     format!(
         "{}, {}, {}",
-        plural(lines, "sight line", "sight lines"),
-        plural(file.portals.len(), "door", "doors"),
-        plural(file.lights.len(), "light", "lights")
+        plural(lines, "1 sight line", "sight lines"),
+        plural(file.portals.len(), "1 door", "doors"),
+        plural(file.lights.len(), "1 light", "lights")
     )
 }
 

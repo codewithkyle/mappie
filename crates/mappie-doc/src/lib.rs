@@ -493,6 +493,58 @@ pub struct Portal {
     pub radius: f32,
     pub closed: bool,
     pub wall: Option<WallAttachment>,
+    /// What it is, when someone has said; otherwise guessed from its
+    /// picture ([`Portal::kind`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PortalKind>,
+}
+
+/// What a portal is, for tabletop apps: a door opens and shuts, a window
+/// can be seen through, and an archway is an opening with nothing in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortalKind {
+    Door,
+    Window,
+    Archway,
+}
+
+impl PortalKind {
+    pub const ALL: [PortalKind; 3] = [PortalKind::Door, PortalKind::Window, PortalKind::Archway];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Door => "Door",
+            Self::Window => "Window",
+            Self::Archway => "Archway",
+        }
+    }
+
+    /// A guess from a picture's path, folders included: packs file windows
+    /// and arrow slits under "Windows", and empty door frames, arches and
+    /// thresholds are archways. Anything else is a door.
+    pub fn guess(texture: &str) -> Self {
+        let lower = texture.to_lowercase();
+        let path = lower
+            .split_once("/portals/")
+            .map_or(lower.as_str(), |(_, p)| p);
+        let words: Vec<&str> = path
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.iter().any(|w| w.starts_with("window")) {
+            Self::Window
+        } else if words.iter().any(|w| {
+            w.starts_with("arch")
+                || w.contains("frame")
+                || w.starts_with("doorway")
+                || w.starts_with("threshold")
+        }) {
+            Self::Archway
+        } else {
+            Self::Door
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

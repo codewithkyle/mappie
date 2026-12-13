@@ -318,6 +318,7 @@ mod tests {
             texture: "res://door.png".into(),
             radius: 128.0,
             closed: true,
+            kind: None,
             wall: wall.map(|wall| WallAttachment {
                 wall,
                 segment: 0,

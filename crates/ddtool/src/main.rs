@@ -388,7 +388,11 @@ fn export_vtt(
     let mut headless = mappie_render::headless::Headless::new().map_err(anyhow::Error::msg)?;
     headless.load_level(&doc, level, &assets);
     let r = headless.renderer();
-    let mut file = vtt::build(lvl, &doc.grid, &doc.lighting, options, |p| r.vtt_sprite(p));
+    let vtt::Export {
+        mut file,
+        sealed,
+        gaps,
+    } = vtt::build(lvl, &doc.grid, &doc.lighting, options, |p| r.vtt_sprite(p));
     let camera = mappie_render::Camera {
         center: doc.grid.world_size() * 0.5,
         zoom: options.pixels_per_grid as f32 / doc.grid.cell_size,
@@ -415,6 +419,21 @@ fn export_vtt(
         file.portals.len(),
         file.lights.len()
     );
+    if sealed > 0 {
+        println!(
+            "closed {sealed} slit(s) where a line stopped under {} cells short of another",
+            vtt::SNAP
+        );
+    }
+    let cell = doc.grid.cell_size;
+    for g in &gaps {
+        println!(
+            "gap: a line ends at ({:.2}, {:.2}), {:.2} cells short of another",
+            g.end.x / cell,
+            g.end.y / cell,
+            g.width(cell)
+        );
+    }
     Ok(())
 }
 

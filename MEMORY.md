@@ -52,7 +52,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 261 tests; includes naga validation of every WGSL shader
+cargo test                       # 274 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -279,7 +279,15 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **App:** File > Export for Tabletop… (Ctrl+Shift+E) opens the export dialog with "Universal VTT" as a third format (`export::Format::Vtt`; saves as `.uvtt` by default, as the user asked; `.dd2vtt` also accepted): own pixels per cell (default 140, `Tabletop`), Bake lighting (default off), Include (walls and cave rock, doors and windows, lights, blocking paths and objects), "Vision-only blockers in other apps: As full walls / Leave out". The geometry is built on the main thread (needs the renderer's masks), WebP + JSON + write on the export thread; the status bar says e.g. "Exported map.uvtt: 15 sight lines, 7 doors, 10 lights". **Export settings are now remembered between runs** (`settings.export`).
    - **ddtool export-vtt** `<map> -o out.uvtt [--ppc 140] [--baked] [--grid] [--leave-out-vision-only] [--level N]`.
    - **Checked against DD:** `mappie-render/tests/vtt.rs` imports both sample maps and matches DD's exports: every wall line (same order, within 1e-4), door and light, plus resolution and environment.
-   - Not done: one file per level for multi-level maps (exports the current level, like images); not yet tried in Foundry's importer or the user's own tabletop.
+   - Not done: one file per level for multi-level maps (exports the current level, like images); not yet tried in Foundry's importer.
+31. **Tabletop export, round 2** (feedback from the user's own tabletop app, Tabletopper, which imports our `.uvtt`; the user picked items 1–5 plus the lighting-off fix and **parked lossy WebP**, which would need libwebp).
+   - **Portal kind:** `mappie_doc::PortalKind` (Door / Window / Archway) in `Portal::kind: Option<PortalKind>` (None = guess, not saved); `Portal::kind()` falls back to `PortalKind::guess(texture)` on the path after `/portals/`. A "Kind" dropdown in Properties (undo "Edit kind"). Written as the portal's `kind`; `closed` unchanged.
+   - **Ids:** each exported portal and light carries its element `id` (stable across edits), so the tabletop can keep door state.
+   - **`software: "Mappie"`, `software_version`** at the top of the file (after `format`). `image` stays last (a test checks key order).
+   - **Sealing** (`mappie-render/src/vtt/seal.rs`): `vtt::build` now returns `vtt::Export { file, sealed, gaps }`. Loose ends under `SNAP` = 0.1 cells from a line (or their own line once ≥ 1 cell and 3× the distance round) move onto it (onto a vertex if about as near, else 0.002 cells across). Ends at door bounds, and ends whose last segment already crosses a line, stay put. Loose ends inside the map 0.1–`NEAR` (2) cells short are `Gap`s unless the line meets something within 2 cells of the end. The Hideout's rock-island cliff (an open DD path) is sealed; its left cliff's 1.48-cell hole at (9.79, 24) is reported. DD's sample walls need no sealing (the comparison test asserts `sealed == 0`).
+   - **App:** `App::tabletop_check` (`export::Check`) is rebuilt while the tabletop dialog is open when its options change; it says how many slits it closes and lists gaps in orange, ringed on the map (`select::paint_gaps`). ddtool prints them too.
+   - **Lighting off** → ambient `ffffffff`, no lights, `baked_lighting` false; the dialog's Lights box is greyed.
+   - Answers given to Tabletopper: `range` = radius where light ends; `intensity` scales brightness only; falloff is the light's texture (default `point`: ~1.00, .88, .55, .44, .38, .31, .25, .19, .13, .07, 0 at each tenth of the radius; `soft` linear); lights add to ambient in sRGB, ^2.2, multiply the map; light alpha ignored by Mappie.
 
 ## Format knowledge (learned the hard way)
 

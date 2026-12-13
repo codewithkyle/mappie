@@ -1116,6 +1116,23 @@ pub(crate) fn paint_vision_only(painter: &egui::Painter, view: &View, lines: &[V
     }
 }
 
+/// Where a sight line stops short of another, in the export dialog.
+pub(crate) const GAP: Color32 = Color32::from_rgb(255, 150, 40);
+
+/// Marks each gap (world space): a ring round the loose end and a line
+/// across to what it nearly meets, so it can be found at any zoom.
+pub(crate) fn paint_gaps(painter: &egui::Painter, view: &View, gaps: &[mappie_render::vtt::Gap]) {
+    let under = Stroke::new(4.0, Color32::from_black_alpha(160));
+    let over = Stroke::new(2.0, GAP);
+    for g in gaps {
+        let (end, near) = (view.to_screen(g.end), view.to_screen(g.near));
+        for stroke in [under, over] {
+            painter.line_segment([end, near], stroke);
+            painter.circle_stroke(end, 9.0, stroke);
+        }
+    }
+}
+
 /// Draws each light's icon, ringed if `highlighted`.
 pub(crate) fn paint_light_icons(
     painter: &egui::Painter,
@@ -1386,6 +1403,7 @@ mod tests {
             texture: "door".into(),
             radius: 64.0,
             closed: true,
+            kind: None,
             wall: Some(WallAttachment {
                 wall: 1,
                 segment: 0,

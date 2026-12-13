@@ -1380,6 +1380,33 @@ fn exports_for_tabletops_with_walls_doors_and_lights() {
         doc.levels[level].walls[0].blocks = Blocks::Vision;
     }
     h.run_steps(2);
+    // Dungeondraft's walls meet where they should.
+    let check = h.state().tabletop_check.as_ref().unwrap();
+    assert_eq!((check.sealed, check.gaps.len()), (0, 0));
+    // Two walls side by side, a cell apart, in a corner: each pair of ends
+    // is a gap, ringed on the map.
+    {
+        let app = h.state_mut();
+        let level = app.level;
+        let doc = &mut app.doc.as_mut().unwrap().doc;
+        let cell = doc.grid.cell_size;
+        let walls = &mut doc.levels[level].walls;
+        for (id, x) in [(90001, 1.0), (90002, 2.0)] {
+            let mut w = walls[1].clone();
+            w.id = id;
+            w.closed = false;
+            w.points = vec![Vec2::new(x, 1.0) * cell, Vec2::new(x, 3.0) * cell];
+            walls.push(w);
+        }
+        // The map can't change under the dialog; this one is made again.
+        app.tabletop_check = None;
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().tabletop_check.as_ref().unwrap().gaps.len(), 2);
+    assert!(
+        h.query_by_label_contains("2 gaps where a line stops short of another")
+            .is_some()
+    );
     shot(&mut h, "tabletop_dialog");
     key(&mut h, Modifiers::NONE, Key::Escape);
     // Ctrl+E is for pictures again.
@@ -1399,6 +1426,14 @@ fn exports_for_tabletops_with_walls_doors_and_lights() {
     assert_eq!(file.resolution.pixels_per_grid, 16);
     assert_eq!(file.portals.len(), 7);
     assert_eq!(file.lights.len(), 10);
+    assert_eq!(file.software.as_deref(), Some("Mappie"));
+    // Every door and light has its own id, and doors say what they are.
+    let mut ids: Vec<u64> = file.portals.iter().filter_map(|p| p.id).collect();
+    ids.extend(file.lights.iter().filter_map(|l| l.id));
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 17);
+    assert!(file.portals.iter().all(|p| p.kind.is_some()));
     // The vision-only wall is in our list, and as a wall for other apps.
     assert!(!file.vision_only_line_of_sight.is_empty());
     for line in &file.vision_only_line_of_sight {

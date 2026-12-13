@@ -1235,6 +1235,7 @@ mod tests {
             texture: texture.into(),
             radius: 20.0,
             closed,
+            kind: None,
             wall: wall.then_some(WallAttachment {
                 wall: 1,
                 segment: 0,
@@ -1399,6 +1400,7 @@ mod tests {
             texture: "door".into(),
             radius: 50.0,
             closed: false,
+            kind: None,
             wall: Some(WallAttachment {
                 wall,
                 segment: 1,

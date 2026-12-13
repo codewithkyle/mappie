@@ -191,6 +191,7 @@ impl DoorTool {
             texture,
             radius: Portal::radius_for(width, 1.0),
             closed: self.closed,
+            kind: None,
             wall: None,
         };
         spot.seat(&mut door, self.flipped);

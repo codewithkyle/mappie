@@ -35,7 +35,10 @@ fn compare(map: &str, export: &str, unsaved_lines: usize) {
         baked_lighting: dd.environment.baked_lighting,
         ..Default::default()
     };
-    let ours = vtt::build(&doc.levels[0], &doc.grid, &doc.lighting, &options, |_| None);
+    let out = vtt::build(&doc.levels[0], &doc.grid, &doc.lighting, &options, |_| None);
+    // Dungeondraft's walls all meet where they should.
+    assert_eq!(out.sealed, 0);
+    let ours = out.file;
 
     assert_eq!(ours.resolution, dd.resolution);
     assert_eq!(ours.environment, dd.environment);

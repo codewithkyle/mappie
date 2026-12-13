@@ -135,6 +135,8 @@ pub struct App {
     pub(crate) shortcuts_open: bool,
     pub(crate) side_tab: SideTab,
     pub(crate) export: export::Settings,
+    /// What the tabletop file will have to say, while its dialog is open.
+    pub(crate) tabletop_check: Option<export::Check>,
     /// An export being written to disk; gives where it went and anything
     /// more to say about it.
     pub(crate) export_job: Option<JoinHandle<Result<(PathBuf, String), String>>>,
@@ -455,6 +457,7 @@ impl App {
             shortcuts_open: false,
             side_tab: SideTab::default(),
             export: export_settings,
+            tabletop_check: None,
             export_job: None,
             exported: None,
             allow_close: false,
@@ -722,12 +725,51 @@ impl App {
         if self.doc.is_some() && self.export_job.is_none() && !self.is_busy() {
             self.export.for_tabletop(tabletop);
             self.export_open = true;
+            self.tabletop_check = None;
         }
+    }
+
+    /// Makes the tabletop file's check again if the dialog's settings have
+    /// changed since. The map can't change while the dialog is open.
+    /// Returns whether it was made again.
+    fn check_tabletop(&mut self) -> bool {
+        let Some(open) = &self.doc else { return false };
+        if self.export.format != export::Format::Vtt {
+            return self.tabletop_check.take().is_some();
+        }
+        let options = self.export.vtt_options();
+        if self
+            .tabletop_check
+            .as_ref()
+            .is_some_and(|c| c.options == options && c.level == self.level)
+        {
+            return false;
+        }
+        let renderer = self.render_state.renderer.read();
+        let Some(r) = renderer.callback_resources.get::<Renderer>() else {
+            return false;
+        };
+        let level = &open.doc.levels[self.level];
+        let out =
+            mappie_render::vtt::build(level, &open.doc.grid, &open.doc.lighting, &options, |p| {
+                r.vtt_sprite(p)
+            });
+        self.tabletop_check = Some(export::Check {
+            options,
+            level: self.level,
+            sealed: out.sealed,
+            gaps: out.gaps,
+        });
+        true
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
         if !self.export_open {
             return;
+        }
+        // The map behind the dialog shows the gaps it finds.
+        if self.check_tabletop() {
+            ctx.request_repaint();
         }
         let Some(open) = &self.doc else {
             self.export_open = false;
@@ -746,6 +788,9 @@ impl App {
             }
             ui.add_space(4.0);
             self.export.ui(ui, &doc.grid, doc.lighting.enabled);
+            if let Some(check) = &self.tabletop_check {
+                check.ui(ui);
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let allowed = self.export.problem(&doc.grid).is_none();
@@ -816,7 +861,8 @@ impl App {
             let level = &open.doc.levels[self.level];
             let file = mappie_render::vtt::build(level, grid, &open.doc.lighting, &options, |p| {
                 r.vtt_sprite(p)
-            });
+            })
+            .file;
             let summary = export::summary(&file, &options);
             (file, summary)
         });
@@ -1216,6 +1262,9 @@ impl eframe::App for App {
                     |p| r.vtt_sprite(p),
                 );
                 crate::select::paint_vision_only(&ui.painter_at(view.rect), &view, &lines);
+                if everything && let Some(check) = &self.tabletop_check {
+                    crate::select::paint_gaps(&ui.painter_at(view.rect), &view, &check.gaps);
+                }
                 changed
             })
             .inner;

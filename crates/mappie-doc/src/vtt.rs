@@ -4,8 +4,10 @@
 //!
 //! Checked against Dungeondraft 1.2's exports. Positions are in grid cells
 //! from the map's top-left, colours are `aarrggbb` and angles are radians.
-//! The picture is base64 inside the file. Mappie adds one key of its own,
-//! [`Uvtt::vision_only_line_of_sight`], which other apps ignore.
+//! The picture is base64 inside the file. Mappie adds keys of its own,
+//! which other apps ignore: [`Uvtt::vision_only_line_of_sight`], who wrote
+//! the file ([`Uvtt::software`]), and each door's and light's id and each
+//! door's kind.
 
 use std::io::Write;
 
@@ -14,11 +16,14 @@ use base64::engine::general_purpose::STANDARD;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
-use crate::Color;
+use crate::{Color, ElementId, PortalKind};
 
 /// The format version Dungeondraft writes. Kept as it is even though we add
 /// a key, since some importers check it.
 pub const FORMAT: f64 = 0.3;
+
+/// What Mappie writes as [`Uvtt::software`].
+pub const SOFTWARE: &str = "Mappie";
 
 /// A position in grid cells.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -71,6 +76,14 @@ pub struct Portal {
     pub closed: bool,
     /// Standing on its own rather than in a wall.
     pub freestanding: bool,
+    /// Mappie's own: what it is. A window or archway that can be seen
+    /// through is written with `closed` false, as Dungeondraft does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PortalKind>,
+    /// Mappie's own: the same door keeps the same id in every export of the
+    /// map, so an app can remember which doors were open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<ElementId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,12 +103,21 @@ pub struct Light {
     /// `aarrggbb`.
     pub color: String,
     pub shadows: bool,
+    /// Mappie's own: the same light keeps the same id in every export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<ElementId>,
 }
 
 /// The whole file, its keys in the order Dungeondraft writes them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Uvtt {
     pub format: f64,
+    /// Mappie's own: what wrote the file, so an app knows which of these
+    /// extra keys to expect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_version: Option<String>,
     pub resolution: Resolution,
     /// What blocks sight: walls and paths.
     pub line_of_sight: Vec<Line>,
@@ -122,6 +144,8 @@ impl Uvtt {
     pub fn new(size: Vec2, pixels_per_grid: u32) -> Self {
         Self {
             format: FORMAT,
+            software: Some(SOFTWARE.to_owned()),
+            software_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             resolution: Resolution {
                 map_origin: Point { x: 0.0, y: 0.0 },
                 map_size: Point {
@@ -204,6 +228,8 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let keys = [
             "format",
+            "software",
+            "software_version",
             "resolution",
             "line_of_sight",
             "objects_line_of_sight",
@@ -218,7 +244,7 @@ mod tests {
             .map(|k| text.find(&format!("\"{k}\"")).unwrap())
             .collect();
         assert!(at.is_sorted(), "{text}");
-        assert!(text.starts_with(r#"{"format":0.3,"#));
+        assert!(text.starts_with(r#"{"format":0.3,"software":"Mappie","#));
         let back = Uvtt::read(&text).unwrap();
         assert_eq!(back, file);
         assert_eq!(back.picture().unwrap(), b"picture");
@@ -232,6 +258,32 @@ mod tests {
             {"baked_lighting":true,"ambient_light":"ffffffff"},"lights":[],"image":""}"#;
         let file = Uvtt::read(json).unwrap();
         assert!(file.vision_only_line_of_sight.is_empty());
+        assert_eq!(file.software, None);
         assert_eq!(file.resolution.map_size, Point { x: 2.0, y: 1.0 });
+    }
+
+    #[test]
+    fn doors_say_what_they_are_and_keep_their_ids() {
+        let door = Portal {
+            position: Point { x: 1.0, y: 0.0 },
+            bounds: [Point { x: 0.5, y: 0.0 }, Point { x: 1.5, y: 0.0 }],
+            rotation: 0.0,
+            closed: false,
+            freestanding: false,
+            kind: Some(PortalKind::Archway),
+            id: Some(42),
+        };
+        let text = serde_json::to_string(&door).unwrap();
+        assert!(
+            text.ends_with(r#""closed":false,"freestanding":false,"kind":"archway","id":42}"#),
+            "{text}"
+        );
+        // Dungeondraft's doors have neither.
+        let theirs: Portal = serde_json::from_str(
+            r#"{"position":{"x":1,"y":0},"bounds":[{"x":0.5,"y":0},{"x":1.5,"y":0}],
+                "rotation":0,"closed":true,"freestanding":false}"#,
+        )
+        .unwrap();
+        assert_eq!((theirs.kind, theirs.id), (None, None));
     }
 }

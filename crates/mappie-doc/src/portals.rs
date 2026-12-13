@@ -3,7 +3,7 @@
 use glam::Vec2;
 
 use crate::points::{angle, segment};
-use crate::{ElementId, Level, Portal, WallAttachment};
+use crate::{ElementId, Level, Portal, PortalKind, WallAttachment};
 
 /// A place on a wall for an opening.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,6 +123,12 @@ pub fn is_flipped(level: &Level, p: &Portal) -> bool {
 }
 
 impl Portal {
+    /// What it is: as set, or guessed from its picture.
+    pub fn kind(&self) -> PortalKind {
+        self.kind
+            .unwrap_or_else(|| PortalKind::guess(&self.texture))
+    }
+
     /// Turns it to face the other way, where it is.
     pub fn turn_around(&mut self) {
         self.transform.rotation += std::f32::consts::PI;
@@ -177,10 +183,54 @@ mod tests {
             texture: "door".into(),
             radius,
             closed: true,
+            kind: None,
             wall: None,
         };
         spot.seat(&mut p, false);
         p
+    }
+
+    #[test]
+    fn kinds_are_guessed_from_the_picture_unless_set() {
+        let guess =
+            |f: &str| PortalKind::guess(&format!("res://packs/FA35OB01/textures/portals/{f}.webp"));
+        assert_eq!(guess("Doors/Door_Wood_Dark_K1_1x1"), PortalKind::Door);
+        assert_eq!(
+            guess("Doors/Large_Doors/Portcullis_Metal_Rusty_A_2x1"),
+            PortalKind::Door
+        );
+        assert_eq!(
+            guess("Doors/Door_Frames/Door_Frame_Stone_Volcanic_B_2x1"),
+            PortalKind::Archway
+        );
+        assert_eq!(
+            guess("Windows/Window_Sills/Window_Frames/Window_Frame_Stone_Sandstone_A_1x1"),
+            PortalKind::Window
+        );
+        assert_eq!(
+            guess("Windows/Arrowslit_Stone_Sandstone_A1_Light_1x1"),
+            PortalKind::Window
+        );
+        assert_eq!(guess("Arches/Stone_Arch_A"), PortalKind::Archway);
+        assert_eq!(
+            PortalKind::guess("res://textures/portals/door_00.png"),
+            PortalKind::Door
+        );
+        // Only the part after "portals" counts: this pack's name says nothing.
+        assert_eq!(
+            PortalKind::guess("res://packs/Archive/textures/portals/gate.png"),
+            PortalKind::Door
+        );
+
+        let mut p = door(
+            1,
+            &find_spot(&level(), Vec2::new(400.0, 40.0), search(64.0, None)).unwrap(),
+            64.0,
+        );
+        p.texture = "res://textures/portals/window_01.png".into();
+        assert_eq!(p.kind(), PortalKind::Window);
+        p.kind = Some(PortalKind::Archway);
+        assert_eq!(p.kind(), PortalKind::Archway);
     }
 
     #[test]
