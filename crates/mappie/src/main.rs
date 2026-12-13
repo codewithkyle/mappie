@@ -29,6 +29,7 @@ mod thumbs;
 mod ui_tests;
 mod viewport;
 mod walls;
+mod water;
 
 use std::path::PathBuf;
 

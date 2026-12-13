@@ -590,6 +590,115 @@ mod rle {
     }
 }
 
+/// Stands for "no edge anywhere near" in the distance transform.
+const FAR: f32 = 1e20;
+
+impl Mask {
+    /// How far each sample is from the edge, in samples: positive inside,
+    /// negative outside, crossing zero where the outline runs. Samples
+    /// next to the edge use their own value, so soft edges stay smooth.
+    /// Distances are capped at `limit`, which is also what every sample
+    /// gets when there's no edge at all. The map's border isn't an edge.
+    pub fn signed_distance(&self, limit: f32) -> Vec<f32> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let inside: Vec<bool> = self.data.iter().map(|&v| f32::from(v) >= LEVEL).collect();
+        let to_outside = squared_distance(&inside, w, h, false);
+        let to_inside = squared_distance(&inside, w, h, true);
+        self.data
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let squared = if inside[i] {
+                    to_outside[i]
+                } else {
+                    to_inside[i]
+                };
+                let d = if squared <= 1.0 {
+                    // Right next to the edge: the sample says where it is.
+                    ((f32::from(v) - LEVEL) / f32::from(FULL)).clamp(-0.5, 0.5)
+                } else {
+                    let d = squared.sqrt() - 0.5;
+                    if inside[i] { d } else { -d }
+                };
+                d.clamp(-limit, limit)
+            })
+            .collect()
+    }
+}
+
+/// Squared distance from each sample to the nearest sample where
+/// `inside` is `want`, in samples (Felzenszwalb and Huttenlocher's
+/// distance transform: columns, then rows).
+fn squared_distance(inside: &[bool], w: usize, h: usize, want: bool) -> Vec<f32> {
+    let mut grid: Vec<f32> = inside
+        .iter()
+        .map(|&i| if i == want { 0.0 } else { FAR })
+        .collect();
+    let n = w.max(h);
+    let (mut f, mut d) = (vec![0.0; n], vec![0.0; n]);
+    let (mut v, mut z) = (vec![0usize; n], vec![0.0; n + 1]);
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = grid[y * w + x];
+        }
+        transform_line(&f[..h], &mut d[..h], &mut v, &mut z);
+        for y in 0..h {
+            grid[y * w + x] = d[y];
+        }
+    }
+    for y in 0..h {
+        let row = &mut grid[y * w..(y + 1) * w];
+        f[..w].copy_from_slice(row);
+        transform_line(&f[..w], &mut d[..w], &mut v, &mut z);
+        row.copy_from_slice(&d[..w]);
+    }
+    grid
+}
+
+/// One line of the distance transform: the lower envelope of parabolas
+/// rooted at each sample, `f` high.
+fn transform_line(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+    if f.iter().all(|&x| x >= FAR) {
+        d.fill(FAR);
+        return;
+    }
+    let mut k = 0;
+    v[0] = 0;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    for q in 1..f.len() {
+        let fq = f[q] + (q * q) as f32;
+        loop {
+            let p = v[k];
+            let s = (fq - (f[p] + (p * p) as f32)) / (2.0 * (q - p) as f32);
+            if s <= z[k] && k > 0 {
+                k -= 1;
+                continue;
+            }
+            if s <= z[k] {
+                // Replaces the first parabola outright.
+                v[0] = q;
+                z[1] = f32::INFINITY;
+                break;
+            }
+            k += 1;
+            v[k] = q;
+            z[k] = s;
+            z[k + 1] = f32::INFINITY;
+            break;
+        }
+    }
+    k = 0;
+    for (q, out) in d.iter_mut().enumerate() {
+        while z[k + 1] < q as f32 {
+            k += 1;
+        }
+        let p = v[k];
+        let gap = q as f32 - p as f32;
+        *out = (gap * gap + f[p]).min(FAR);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +728,49 @@ mod tests {
 
     fn cells(x: f32, y: f32) -> Vec2 {
         Vec2::new(x, y) * CELL_SIZE
+    }
+
+    #[test]
+    fn distance_to_the_edge_is_signed_and_capped() {
+        let g = grid(10, 10);
+        let mut mask = Mask::new(&g);
+        assert!(mask.signed_distance(16.0).iter().all(|&d| d == -16.0));
+        // Cells 2..8 one way, 3..7 the other: 48 x 32 samples.
+        let square = vec![
+            cells(2.0, 3.0),
+            cells(8.0, 3.0),
+            cells(8.0, 7.0),
+            cells(2.0, 7.0),
+        ];
+        mask.fill(&[square], true, CELL_SIZE).unwrap();
+        let d = mask.signed_distance(20.0);
+        let at = |x: f32, y: f32| {
+            // Sample nearest to cell point (x, y).
+            let s = (Vec2::new(x, y) * 8.0).floor();
+            d[(s.y as u32 * mask.width + s.x as u32) as usize]
+        };
+        // The middle is 2 cells (16 samples) from the nearest edge.
+        assert!((at(5.0, 5.0) - 15.5).abs() < 0.6, "{}", at(5.0, 5.0));
+        // A cell outside, a cell (8 samples) away.
+        assert!((at(1.0, 5.0) + 7.5).abs() < 0.6, "{}", at(1.0, 5.0));
+        // Right at the edge it's about zero.
+        assert!(at(2.0, 5.0).abs() <= 0.5 && at(1.99, 5.0).abs() <= 0.5);
+        // Diagonally off a corner.
+        let corner = at(1.0, 2.0);
+        let want = -(Vec2::new(8.0, 8.0).length() - 0.5);
+        assert!((corner - want).abs() < 0.8, "{corner} vs {want}");
+        // Capped.
+        assert_eq!(
+            mask.signed_distance(4.0)
+                .iter()
+                .cloned()
+                .fold(0.0, f32::max),
+            4.0
+        );
+
+        // All water: no shore anywhere.
+        mask.data.fill(255);
+        assert!(mask.signed_distance(16.0).iter().all(|&d| d == 16.0));
     }
 
     #[test]

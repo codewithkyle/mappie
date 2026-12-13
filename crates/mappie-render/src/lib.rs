@@ -9,6 +9,7 @@ pub mod lighting;
 pub mod mesh;
 pub mod terrain;
 pub mod textures;
+pub mod water;
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use mesh::{Batch, SceneMesh, Vertex};
 use terrain::LayerCache;
 pub use textures::AlphaMask;
 use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
+use water::WaterGpu;
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -87,6 +89,8 @@ pub struct ViewOptions {
     pub show_grid: bool,
     /// Whether the map's lighting, if it has any, is drawn.
     pub show_lighting: bool,
+    /// Seconds, to move water's ripples; 0 holds them still.
+    pub time: f32,
 }
 
 impl Default for ViewOptions {
@@ -94,6 +98,7 @@ impl Default for ViewOptions {
         Self {
             show_grid: true,
             show_lighting: true,
+            time: 0.0,
         }
     }
 }
@@ -115,7 +120,9 @@ struct Globals {
     zoom: f32,
     grid_color: [f32; 4],
     viewport: [f32; 2],
-    _pad: [f32; 2],
+    time: f32,
+    /// 1 while drawing the colours the lighting bounces.
+    bake: f32,
 }
 
 #[repr(C)]
@@ -181,6 +188,10 @@ struct TerrainGpu {
 }
 
 struct Scene {
+    /// The cave, floors and layers up to "Below Water", drawn under water.
+    under: GpuMesh,
+    water: Option<WaterGpu>,
+    /// Everything over the water.
     mesh: GpuMesh,
     /// What blocks light, for the lighting's occluder mask.
     occluders: GpuMesh,
@@ -205,6 +216,8 @@ pub struct Renderer {
     mask_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_layout: wgpu::BindGroupLayout,
+    water_pipeline: wgpu::RenderPipeline,
+    water_layout: wgpu::BindGroupLayout,
     grid_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
@@ -365,6 +378,35 @@ impl Renderer {
             None,
         );
 
+        let water_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("water"),
+            entries: &[
+                texture_entry(0),
+                sampler_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let water_shader = shader("water", include_str!("shaders/water.wgsl"));
+        let water_pipeline = pipeline(
+            device,
+            "water",
+            &[&globals_layout, &water_layout],
+            &water_shader,
+            &[],
+            ("vs_map", "fs_water"),
+            OFFSCREEN_FORMAT,
+            premultiplied,
+        );
+
         let grid_shader = shader("grid", include_str!("shaders/grid.wgsl"));
         let grid_pipeline = pipeline(
             device,
@@ -430,6 +472,8 @@ impl Renderer {
             mask_pipeline,
             terrain_pipeline,
             terrain_layout,
+            water_pipeline,
+            water_layout,
             grid_pipeline,
             blit_pipeline,
             blit_layout,
@@ -484,6 +528,8 @@ impl Renderer {
         let grid = &doc.grid;
         let [r, g, b, a] = grid.color.to_f32();
         self.scene = Some(Scene {
+            under: GpuMesh::new(device, SceneMesh::default()),
+            water: None,
             mesh: GpuMesh::new(device, SceneMesh::default()),
             occluders: GpuMesh::new(device, SceneMesh::default()),
             terrain,
@@ -640,15 +686,27 @@ impl Renderer {
         let rule = |p: &str| assets.recolor_rule(p);
         let cell = doc.grid.cell_size;
         let cave = level.cave.as_ref().filter(|c| c.area.fits(&doc.grid));
-        let mut mesh = cave.map_or_else(SceneMesh::default, |c| mesh::build_cave(c, cell, size));
-        mesh.append(mesh::build_level_with(level, shadow, size, rule));
-        let mesh = GpuMesh::new(device, mesh);
+        let mut under = cave.map_or_else(SceneMesh::default, |c| mesh::build_cave(c, cell, size));
+        let (floors, over) = mesh::build_level_parts(level, shadow, size, rule);
+        under.append(floors);
+        let under = GpuMesh::new(device, under);
+        let mesh = GpuMesh::new(device, over);
+        let water = level
+            .water
+            .as_ref()
+            .filter(|w| w.area.fits(&doc.grid) && !w.is_empty())
+            .map(|w| {
+                let sampler = self.textures.sampler(Wrap::Clamp);
+                WaterGpu::new(device, queue, &self.water_layout, sampler, w)
+            });
         let mut occluders = mesh::build_occluders(level, size);
         if let Some(c) = cave {
             occluders.append(mesh::build_cave_occluders(c, cell, size));
         }
         let occluders = GpuMesh::new(device, occluders);
         if let Some(scene) = &mut self.scene {
+            scene.under = under;
+            scene.water = water;
             scene.mesh = mesh;
             scene.occluders = occluders;
         }
@@ -754,7 +812,7 @@ impl Renderer {
         let offscreen = self.offscreen.as_ref().unwrap();
 
         let viewport = viewport_px.as_vec2();
-        let globals = self.globals_for(camera, viewport);
+        let globals = self.globals_for(camera, viewport, options.time, false);
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
         let light = self.light.as_ref().filter(|_| options.show_lighting);
@@ -820,7 +878,7 @@ impl Renderer {
         }
     }
 
-    fn globals_for(&self, camera: &Camera, viewport: Vec2) -> Globals {
+    fn globals_for(&self, camera: &Camera, viewport: Vec2, time: f32, bake: bool) -> Globals {
         Globals {
             view_proj: camera.view_proj(viewport).to_cols_array_2d(),
             map_size: self.scene.as_ref().map_or([0.0; 2], |s| s.map_size.into()),
@@ -828,7 +886,8 @@ impl Renderer {
             zoom: camera.zoom,
             grid_color: self.scene.as_ref().map_or([0.0; 4], |s| s.grid_color),
             viewport: viewport.into(),
-            _pad: [0.0; 2],
+            time,
+            bake: if bake { 1.0 } else { 0.0 },
         }
     }
 
@@ -847,6 +906,13 @@ impl Renderer {
         }
 
         pass.set_pipeline(&self.sprite_pipeline);
+        self.draw_mesh(pass, &scene.under);
+        if let Some(water) = &scene.water {
+            pass.set_pipeline(&self.water_pipeline);
+            pass.set_bind_group(1, &water.bind_group, &[]);
+            pass.draw(0..6, 0..1);
+            pass.set_pipeline(&self.sprite_pipeline);
+        }
         self.draw_mesh(pass, &scene.mesh);
 
         if show_grid {
@@ -918,7 +984,7 @@ impl Renderer {
             center: world * 0.5,
             zoom: 1.0 / grid.texel,
         };
-        let globals = self.globals_for(&camera, grid.size.as_vec2());
+        let globals = self.globals_for(&camera, grid.size.as_vec2(), 0.0, true);
         queue.write_buffer(&self.bake_globals, 0, bytemuck::bytes_of(&globals));
         let mut encoder = device.create_command_encoder(&Default::default());
         let clear = |view, color| wgpu::RenderPassColorAttachment {
@@ -1126,6 +1192,10 @@ mod shader_tests {
             (
                 "grid",
                 format!("{common}\n{}", include_str!("shaders/grid.wgsl")),
+            ),
+            (
+                "water",
+                format!("{common}\n{}", include_str!("shaders/water.wgsl")),
             ),
             ("blit", include_str!("shaders/blit.wgsl").to_owned()),
         ];

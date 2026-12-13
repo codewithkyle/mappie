@@ -67,6 +67,9 @@ impl Margins {
                 cave.dd_bitmap.clear();
                 cave.dd_entrance_bitmap.clear();
             }
+            if let Some(water) = &mut level.water {
+                water.area.resize(&doc.grid, self);
+            }
         }
         let size = self.size(&doc.grid).as_uvec2();
         doc.grid.width = size.x;

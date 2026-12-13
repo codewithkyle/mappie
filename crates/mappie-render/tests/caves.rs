@@ -58,6 +58,7 @@ fn brightness(gpu: &mut Headless, doc: &Document, at: Vec2) -> f32 {
     let options = ViewOptions {
         show_grid: false,
         show_lighting: true,
+        ..ViewOptions::default()
     };
     let img = gpu.render(&camera, px, &options);
     let p = (at * PX / CELL).as_uvec2().min(px - UVec2::ONE);

@@ -36,6 +36,7 @@ use crate::theme::{self, icon};
 use crate::thumbs::Thumbnails;
 use crate::viewport::Viewport;
 use crate::walls::WallTool;
+use crate::water::WaterTool;
 
 pub struct App {
     pub(crate) render_state: RenderState,
@@ -82,6 +83,7 @@ pub struct App {
     pub(crate) lights: LightTool,
     pub(crate) terrain: TerrainTool,
     pub(crate) caves: CaveTool,
+    pub(crate) water: WaterTool,
     pub(crate) prefabs: PrefabTool,
     /// The prefabs in the library folder, once read.
     pub(crate) prefab_library: Option<prefabs::Library>,
@@ -193,6 +195,7 @@ pub(crate) enum Tool {
     Light,
     Terrain,
     Cave,
+    Water,
     Prefab,
 }
 
@@ -221,7 +224,7 @@ const fn info(
     }
 }
 
-pub(crate) const TOOLS: [ToolInfo; 11] = [
+pub(crate) const TOOLS: [ToolInfo; 12] = [
     info(
         Tool::Select,
         "Select",
@@ -292,6 +295,13 @@ pub(crate) const TOOLS: [ToolInfo; 11] = [
         "C",
         icon::MOUNTAINS,
         "Paint caves: a floor with rock walls along its edge",
+    ),
+    info(
+        Tool::Water,
+        "Water",
+        "H",
+        icon::WAVES,
+        "Paint water: deep in the middle, shallow at the shore",
     ),
 ];
 
@@ -410,6 +420,7 @@ impl App {
             lights: LightTool::default(),
             terrain: TerrainTool::default(),
             caves: CaveTool::default(),
+            water: WaterTool::default(),
             prefabs: PrefabTool::default(),
             prefab_library: None,
             prefab_job: None,
@@ -517,6 +528,7 @@ impl App {
         self.lights.cancel();
         self.terrain.forget();
         self.caves.cancel();
+        self.water.cancel();
         self.objects.forget();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
@@ -627,6 +639,7 @@ impl App {
         self.select.is_busy()
             || self.terrain.is_busy()
             || self.caves.is_busy()
+            || self.water.is_busy()
             || self.objects.is_busy()
     }
 
@@ -957,6 +970,7 @@ impl App {
         self.room.cancel();
         self.lights.cancel();
         self.caves.cancel();
+        self.water.cancel();
         self.pasting = None;
         if tool == Tool::Prefab && self.tool != Tool::Prefab {
             self.scan_prefabs();
@@ -1039,6 +1053,19 @@ impl eframe::App for App {
                         _ => false,
                     };
                 let wheel_zooms = !wheel_taken;
+                let level = &open.doc.levels[self.level];
+                let moving = self.settings.moving_water
+                    && level
+                        .water
+                        .as_ref()
+                        .is_some_and(|w| !w.is_empty() && w.ripples > 0.0);
+                self.view.time = if moving {
+                    ui.ctx().request_repaint();
+                    // Wrapped so it stays precise; the jump comes once an hour.
+                    (ui.input(|i| i.time) % 3600.0) as f32
+                } else {
+                    0.0
+                };
                 let (response, view) =
                     self.viewport
                         .ui(ui, open.doc.grid.world_size(), self.view, wheel_zooms);
@@ -1129,6 +1156,7 @@ impl eframe::App for App {
                     }
                     Tool::Terrain => self.terrain.ui(ui, &response, &view, panning, &mut target),
                     Tool::Cave => self.caves.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Water => self.water.ui(ui, &response, &view, panning, &mut target),
                     Tool::Prefab => self.prefabs.ui(
                         ui,
                         &response,

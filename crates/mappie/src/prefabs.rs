@@ -966,6 +966,7 @@ pub fn thumbnail(
     let view = ViewOptions {
         show_grid: false,
         show_lighting: lit,
+        time: 0.0,
     };
     let image = if lit {
         renderer.render_image(&rs.device, &rs.queue, &camera, px, &view)?

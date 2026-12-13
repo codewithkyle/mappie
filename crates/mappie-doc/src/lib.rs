@@ -19,6 +19,7 @@ pub mod resize;
 pub mod rooms;
 pub mod terrain;
 mod tiles;
+pub mod water;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -169,6 +170,8 @@ pub struct Level {
     /// Floor tiles, drawn over the terrain in order.
     pub tiles: Vec<Tiles>,
     pub cave: Option<Cave>,
+    /// Drawn over the floors and the "Below Water" layer, under the rest.
+    pub water: Option<Water>,
     pub patterns: Vec<Pattern>,
     pub walls: Vec<Wall>,
     /// All doors/windows, freestanding or attached to a wall.
@@ -296,6 +299,56 @@ impl Default for Cave {
             dd_bitmap: Vec::new(),
             dd_entrance_bitmap: Vec::new(),
         }
+    }
+}
+
+/// A level's water: painted anywhere on the map and drawn by Mappie's own
+/// shader, deep in the middle and shallow towards the shore. Colours are
+/// sRGB; their alpha is how much of what's beneath they hide.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Water {
+    /// Where the water is.
+    pub area: area::Mask,
+    /// The colour far from the shore.
+    pub deep_color: Color,
+    /// The colour at the shore.
+    pub shallow_color: Color,
+    /// How far from the shore the water reaches its deep colour, in cells.
+    pub depth: f32,
+    /// Darkens the ground just outside the water, as if wet.
+    pub wet_edge: bool,
+    pub wet_color: Color,
+    /// How far the wet ground reaches, in cells.
+    pub wet_width: f32,
+    /// A line of foam along the shore.
+    pub foam: bool,
+    pub foam_color: Color,
+    /// How wide the foam is, in cells.
+    pub foam_width: f32,
+    /// How strong the ripples on the surface and the light they cast on
+    /// the bottom are, 0..1.
+    pub ripples: f32,
+    /// How much light the water throws back onto what's around it, 0..1.
+    pub shine: f32,
+}
+
+impl Default for Water {
+    fn default() -> Self {
+        water::Style::POND.apply(Self {
+            area: area::Mask::default(),
+            deep_color: Color::BLACK,
+            shallow_color: Color::BLACK,
+            depth: 2.5,
+            wet_edge: true,
+            wet_color: Color::BLACK,
+            wet_width: 0.35,
+            foam: true,
+            foam_color: Color::WHITE,
+            foam_width: 0.12,
+            ripples: 0.5,
+            shine: 0.5,
+        })
     }
 }
 

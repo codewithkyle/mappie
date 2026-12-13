@@ -354,6 +354,7 @@ fn render(
     let options = mappie_render::ViewOptions {
         show_grid: grid,
         show_lighting: true,
+        time: 0.0,
     };
     let img = headless.render(&camera, px, &options);
     img.save(out)

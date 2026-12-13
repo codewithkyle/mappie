@@ -9,6 +9,7 @@ use glam::Vec2;
 use crate::cave::CaveChange;
 use crate::resize::Resize;
 use crate::terrain::TerrainChange;
+use crate::water::WaterChange;
 use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Tiles, Wall};
 
 /// The element types that can be selected and edited as a unit. Ordered
@@ -335,6 +336,7 @@ pub struct Edit {
     changes: Vec<Change>,
     terrain: Option<TerrainChange>,
     cave: Option<CaveChange>,
+    water: Option<WaterChange>,
     resize: Option<Resize>,
 }
 
@@ -347,6 +349,7 @@ impl Edit {
             changes: Vec::new(),
             terrain: Some(change),
             cave: None,
+            water: None,
             resize: None,
         }
     }
@@ -359,6 +362,20 @@ impl Edit {
             changes: Vec::new(),
             terrain: None,
             cave: Some(change),
+            water: None,
+            resize: None,
+        }
+    }
+
+    /// A step that changed only the water, which has already been applied.
+    pub fn water(label: impl Into<String>, level: usize, change: WaterChange) -> Self {
+        Self {
+            label: label.into(),
+            level,
+            changes: Vec::new(),
+            terrain: None,
+            cave: None,
+            water: Some(change),
             resize: None,
         }
     }
@@ -371,6 +388,7 @@ impl Edit {
             changes: Vec::new(),
             terrain: None,
             cave: None,
+            water: None,
             resize: Some(change),
         }
     }
@@ -387,10 +405,15 @@ impl Edit {
         self.cave.is_some()
     }
 
+    pub fn changes_water(&self) -> bool {
+        self.water.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
             && self.terrain.is_none()
             && self.cave.is_none()
+            && self.water.is_none()
             && self.resize.is_none()
     }
 
@@ -408,6 +431,9 @@ impl Edit {
         if let Some(c) = &self.cave {
             c.apply(level, false);
         }
+        if let Some(w) = &self.water {
+            w.apply(level, false);
+        }
     }
 
     /// Takes the edit back without going through a history, for one that
@@ -422,6 +448,9 @@ impl Edit {
         }
         if let Some(t) = &self.terrain {
             t.apply(level, &doc.grid, true);
+        }
+        if let Some(w) = &self.water {
+            w.apply(level, true);
         }
         if let Some(c) = &self.cave {
             c.apply(level, true);
@@ -463,6 +492,7 @@ impl<'a> EditBuilder<'a> {
                 changes: Vec::new(),
                 terrain: None,
                 cave: None,
+                water: None,
                 resize: None,
             },
         }
@@ -589,6 +619,13 @@ impl History {
                 Some(CaveChange::Replaced { after, .. }),
                 Some(CaveChange::Replaced { after: now, .. }),
             ) = (&mut last.cave, edit.cave)
+            {
+                *after = now;
+            }
+            if let (
+                Some(WaterChange::Replaced { after, .. }),
+                Some(WaterChange::Replaced { after: now, .. }),
+            ) = (&mut last.water, edit.water)
             {
                 *after = now;
             }

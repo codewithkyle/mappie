@@ -20,7 +20,8 @@ use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Si
 use mappie_doc::points::{self, Vertex};
 use mappie_doc::portals::{self, Search};
 use mappie_doc::terrain::{Region, TerrainChange};
-use mappie_doc::{Cave, Document, ElementId, Level, Light, Terrain};
+use mappie_doc::water::WaterChange;
+use mappie_doc::{Cave, Document, ElementId, Level, Light, Terrain, Water};
 use mappie_render::mesh::{PATH_SUBDIVISIONS, path_centerline};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
@@ -211,6 +212,27 @@ impl Target<'_> {
         };
         self.history
             .push_merging(Edit::cave(label, self.level, change), merge);
+        Changed::EDIT
+    }
+
+    /// Records a water stroke or fill that has already been applied.
+    pub(crate) fn commit_water(&mut self, label: &str, change: WaterChange) -> Changed {
+        self.history.push(Edit::water(label, self.level, change));
+        Changed::EDIT
+    }
+
+    /// Replaces the level's water (or takes it away) as one undo step;
+    /// `merge` folds it into the last step if that was the same kind of
+    /// change, as when dragging a slider.
+    pub fn set_water(&mut self, water: Option<Water>, label: &str, merge: bool) -> Changed {
+        let level = &mut self.doc.levels[self.level];
+        let before = std::mem::replace(&mut level.water, water.clone());
+        let change = WaterChange::Replaced {
+            before,
+            after: water,
+        };
+        self.history
+            .push_merging(Edit::water(label, self.level, change), merge);
         Changed::EDIT
     }
 

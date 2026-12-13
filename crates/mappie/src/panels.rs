@@ -185,6 +185,20 @@ impl App {
             {
                 self.view.show_grid ^= true;
             }
+            if ui
+                .add(egui::Button::selectable(
+                    self.settings.moving_water,
+                    "Moving Water",
+                ))
+                .on_hover_text(
+                    "Let water's ripples move. The map is then redrawn all the time while \
+                     there's water, which takes more power.",
+                )
+                .clicked()
+            {
+                self.settings.moving_water ^= true;
+                self.save_settings();
+            }
         });
         ui.menu_button("Help", |ui| {
             if item(ui, true, "Keyboard Shortcuts", "F1") {
@@ -368,6 +382,13 @@ impl App {
                     self.edit(|t| t.set_cave(Some(cave), label, false));
                 }
             }
+            Tool::Water => {
+                let Some(open) = &self.doc else { return };
+                let water = open.doc.levels[self.level].water.as_ref();
+                if let Some(water) = self.water.assets_ui(ui, water) {
+                    self.edit(|t| t.set_water(Some(water), "Change water look", false));
+                }
+            }
             Tool::Prefab => {
                 let loading = self.prefab_job.is_some();
                 let library = self.prefab_library.as_mut();
@@ -459,6 +480,13 @@ impl App {
                 let cave = open.doc.levels[self.level].cave.as_ref();
                 if let Some((cave, label, merge)) = self.caves.options_ui(ui, cave) {
                     self.edit(|t| t.set_cave(cave, label, merge));
+                }
+            }
+            Tool::Water => {
+                let Some(open) = &self.doc else { return };
+                let water = open.doc.levels[self.level].water.as_ref();
+                if let Some((water, label, merge)) = self.water.options_ui(ui, water) {
+                    self.edit(|t| t.set_water(water, label, merge));
                 }
             }
             Tool::Prefab => {
@@ -1064,6 +1092,22 @@ impl App {
                 }
                 crate::caves::Mode::Paint => {
                     "Drag to paint  ·  Right-drag or Alt erases  ·  [ ] brush size"
+                }
+            },
+            Tool::Water => match self.water.mode {
+                crate::water::Mode::Shape => {
+                    "Drag for a rectangle  ·  Click corners for any shape  ·  Alt when finishing \
+                     cuts it out"
+                }
+                crate::water::Mode::Erase => {
+                    "Drag to erase  ·  Right-drag or Alt paints  ·  [ ] brush size"
+                }
+                crate::water::Mode::Smooth => {
+                    "Drag over the shore to round it off  ·  [ ] brush size"
+                }
+                crate::water::Mode::Paint => {
+                    "Drag to paint water  ·  Right-drag or Alt erases  ·  [ ] brush size  ·  \
+                     Choose a look on the left"
                 }
             },
         }

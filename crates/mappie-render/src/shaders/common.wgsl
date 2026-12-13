@@ -5,7 +5,10 @@ struct Globals {
     zoom: f32,
     grid_color: vec4<f32>,
     viewport: vec2<f32>,
-    _pad: vec2<f32>,
+    /// Seconds, for moving water; 0 holds it still.
+    time: f32,
+    /// 1 while drawing the colours the lighting bounces.
+    bake: f32,
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;

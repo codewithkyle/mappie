@@ -314,6 +314,8 @@ impl Importer {
             terrain,
             tiles,
             cave: l.cave.as_ref().and_then(|c| self.cave(id, c, world)),
+            // Dungeondraft's water stays in `unmodeled` until it's decoded.
+            water: None,
             patterns: l
                 .patterns
                 .iter()

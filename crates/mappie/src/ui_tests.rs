@@ -2823,6 +2823,116 @@ fn cave_tool_paints_erases_fills_and_undoes() {
     assert_eq!(cave_of(&h).unwrap().area, cave.area);
 }
 
+/// The water of the level showing.
+fn water_of(h: &Harness<App>) -> Option<mappie_doc::Water> {
+    let app = h.state();
+    app.doc.as_ref().unwrap().doc.levels[app.level]
+        .water
+        .clone()
+}
+
+/// Whether there's water at screen point `p`.
+fn in_water(h: &Harness<App>, p: Pos2) -> bool {
+    let app = h.state();
+    let view = app.viewport.last_view.unwrap();
+    let doc = &app.doc.as_ref().unwrap().doc;
+    water_of(h).is_some_and(|w| w.area.contains(view.to_world(p), doc.grid.cell_size))
+}
+
+#[test]
+fn water_tool_paints_changes_its_look_and_undoes() {
+    use mappie_doc::water::Style;
+    let Some(mut h) = harness() else {
+        return;
+    };
+    assert!(water_of(&h).is_none());
+    key(&mut h, Modifiers::NONE, Key::H);
+    assert_eq!(h.state().tool, crate::app::Tool::Water);
+
+    // A stroke makes the water, in the chosen look.
+    let (from, to) = (Pos2::new(560.0, 330.0), Pos2::new(820.0, 420.0));
+    let mid = from + (to - from) * 0.5;
+    drag(&mut h, from, to);
+    let painted = water_of(&h).expect("water");
+    assert!(Style::POND.matches(&painted));
+    assert!(in_water(&h, mid));
+    assert!(!in_water(&h, Pos2::new(560.0, 700.0)));
+    assert_eq!(undo_label(&h).as_deref(), Some("Paint water"));
+
+    // Undo takes the whole of it away again, and redo brings it back.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(water_of(&h).is_none());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(water_of(&h).unwrap().area, painted.area);
+
+    // Right-dragging erases, as its own step.
+    right_drag(&mut h, Pos2::new(690.0, 250.0), Pos2::new(690.0, 500.0));
+    assert!(!in_water(&h, Pos2::new(690.0, 375.0)));
+    assert!(in_water(&h, from + egui::vec2(20.0, 10.0)));
+    assert_eq!(undo_label(&h).as_deref(), Some("Erase water"));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(water_of(&h).unwrap().area, painted.area);
+
+    // Shape mode fills a dragged rectangle.
+    h.state_mut().water.mode = crate::water::Mode::Shape;
+    let corner = Pos2::new(900.0, 520.0);
+    drag(&mut h, corner, corner + egui::vec2(220.0, 160.0));
+    assert!(in_water(&h, corner + egui::vec2(110.0, 80.0)));
+    assert_eq!(undo_label(&h).as_deref(), Some("Fill water"));
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "water-painted");
+
+    // Choosing another look recolours it, as one step.
+    let swamp = Style::ALL[3];
+    h.get_by_label(swamp.name).click();
+    h.run_steps(3);
+    assert!(swamp.matches(&water_of(&h).unwrap()));
+    assert_eq!(undo_label(&h).as_deref(), Some("Change water look"));
+    h.run_steps(2);
+    shot(&mut h, "water-swamp");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(Style::POND.matches(&water_of(&h).unwrap()));
+
+    // Up close, and moving when asked to.
+    let view = h.state().viewport.last_view.unwrap();
+    let centre = view.to_world(corner + egui::vec2(60.0, 40.0));
+    let cell = h.state().doc.as_ref().unwrap().doc.grid.cell_size;
+    h.state_mut().viewport.camera = mappie_render::Camera {
+        center: centre,
+        zoom: 160.0 / cell,
+    };
+    h.run_steps(2);
+    assert_eq!(h.state().view.time, 0.0, "still unless asked");
+    shot(&mut h, "water-close");
+    h.state_mut().settings.moving_water = true;
+    h.run_steps(3);
+    assert!(h.state().view.time > 0.0, "moving");
+    h.state_mut().settings.moving_water = false;
+    h.state_mut().viewport.fit_pending = true;
+    h.run_steps(2);
+
+    // Settings are undoable.
+    h.get_by_label("Foam").click();
+    h.run_steps(3);
+    assert!(!water_of(&h).unwrap().foam);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(water_of(&h).unwrap().foam);
+
+    // It's all kept in the saved map.
+    let water = water_of(&h).unwrap();
+    let path = scratch_file("water.mappie");
+    assert!(h.state_mut().save_to(path.clone()));
+    let back = mappie_doc::Document::open(&path).unwrap();
+    assert_eq!(back.levels[0].water.as_ref(), Some(&water));
+
+    // Removing the water takes it away, as one step.
+    button(&mut h, "\u{E4A6} Remove water");
+    assert!(water_of(&h).is_none());
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(water_of(&h).unwrap().area, water.area);
+}
+
 fn objects_of(h: &Harness<App>) -> Vec<mappie_doc::Object> {
     current_level(h).objects
 }

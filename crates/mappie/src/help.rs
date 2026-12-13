@@ -13,7 +13,7 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Everywhere",
             &[
-                ("V B A W D P O K L T C", "Switch tools"),
+                ("V B A W D P O K L T C H", "Switch tools"),
                 ("Ctrl+N", "New map"),
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
@@ -47,6 +47,16 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Double-click an edge", "Add a point"),
                 ("Del", "Remove the picked point"),
                 ("Esc", "Finish"),
+            ],
+        ),
+        (
+            "Prefab and pasting",
+            &[
+                ("Click", "Put it down (prefabs: again for more)"),
+                ("R / Shift+R", "Turn it 90° / −90°"),
+                ("Ctrl/Alt+wheel", "Scale / turn it"),
+                ("Ctrl", "Place it off the grid"),
+                ("Esc", "Drop a paste"),
             ],
         ),
     ],
@@ -109,16 +119,6 @@ const COLUMNS: [&[Group]; 3] = [
             ],
         ),
         (
-            "Prefab and pasting",
-            &[
-                ("Click", "Put it down (prefabs: again for more)"),
-                ("R / Shift+R", "Turn it 90° / −90°"),
-                ("Ctrl/Alt+wheel", "Scale / turn it"),
-                ("Ctrl", "Place it off the grid"),
-                ("Esc", "Drop a paste"),
-            ],
-        ),
-        (
             "Portal",
             &[
                 ("Click a wall", "Set the chosen door or window there"),
@@ -143,6 +143,15 @@ const COLUMNS: [&[Group]; 3] = [
                 ("1-9", "Choose which layer to paint"),
                 ("[ / ]", "Smaller / bigger brush"),
                 ("Alt+click", "Pick the layer under the cursor"),
+                ("Esc", "Take back the stroke"),
+            ],
+        ),
+        (
+            "Cave and Water",
+            &[
+                ("Drag", "Paint"),
+                ("Right-drag, Alt+drag", "Erase"),
+                ("[ / ]", "Smaller / bigger brush"),
                 ("Esc", "Take back the stroke"),
             ],
         ),
@@ -179,15 +188,21 @@ pub fn shortcuts(ctx: &egui::Context) -> bool {
 
 fn group(ui: &mut egui::Ui, title: &str, keys: &[(&str, &str)]) {
     theme::section(ui, title);
-    egui::Grid::new(title)
-        .num_columns(2)
-        .min_col_width(128.0)
-        .spacing([12.0, 3.0])
-        .show(ui, |ui| {
-            for (key, what) in keys {
-                ui.label(RichText::new(*key).weak());
-                ui.label(*what);
-                ui.end_row();
-            }
+    // Long keys and descriptions wrap within their own space instead of
+    // running into the next column.
+    let key_width = (ui.available_width() * 0.4).clamp(90.0, 180.0);
+    for (key, what) in keys {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(key_width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(key_width);
+                    ui.add(egui::Label::new(RichText::new(*key).weak()).wrap());
+                },
+            );
+            ui.add(egui::Label::new(*what).wrap());
         });
+        ui.add_space(1.0);
+    }
 }

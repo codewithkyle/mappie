@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-13: copy/paste and prefabs (item 28), not yet committed. The cave tool (item 27) is `81fc135`.
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-13: the water tool (item 29), not yet committed. Copy/paste and prefabs (item 28) are `3522f9c`; the cave tool (item 27) is `81fc135`.
 
 ## What this is
 
@@ -49,7 +49,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 229 tests; includes naga validation of every WGSL shader
+cargo test                       # 235 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -208,7 +208,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Shrinking removes only what has nothing left on the map**, and the dialog says how much first. Objects, lights and freestanding doors count by their centre; floors, walls, paths and patterns by their bounds. Anything partly on stays whole, so it overhangs the edge in the editor and is cut off by exports. Doors in walls go with the wall.
    - **New terrain** is all the one texture most of the old edge was, so a repainted or imported base carries on. Painted ground running off the old edge meets it with a hard line.
    - **Undo:** `Edit.resize` keeps every level whole (a resize touches everything) and redo recomputes it. `App::undo` does a full `load_level` and re-fits the view.
-   - Not moved: `unmodeled` DD data (roofs, water, text), which aren't drawn yet. When those get implemented, resized maps will need handling.
+   - Not moved: `unmodeled` DD data (roofs, DD's water, text), which aren't drawn yet. Mappie's own water (item 29) is resized with the map. When those get implemented, resized maps will need handling.
 24. **Wall and path tools; "Doors" became "Portals" in the UI** (doors and windows; the code still says `Tool::Door`/`DoorTool`). `mappie/src/line.rs` is the point-by-point drawing they share (drag = a finished straight run, clicks = any shape, Enter or double-click on the last point finishes, click the first point closes; a sloppy drag mid-line counts as a click). `walls.rs` (W, snaps to half cells, walls not owned by a room) and `paths.rs` (P, no snapping by default).
    - **Path defaults:** width is the art's own height until changed (matches the sample maps: 256 and 1024 wide on art that tall), smoothness 1.0 as DD's paths have, layer 100 like objects. Choosing another texture resets the width.
    - **Sides matter** (a cliff has a top and a bottom): the v = 0 edge is on the left of the drawing direction, so left to right puts the art's top up. F flips while drawing, and F in Select swaps a finished path's sides, both by reversing the points. The preview is a see-through ribbon of the real art, cut at each repeat because egui previews clamp.
@@ -255,6 +255,17 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Prefab tool** (K, after Object): asset column with search (name, folder, asset file names, pack names), a folder filter, a count and Refresh, and a grid of pictures with the name along the bottom. Right-click: Rename…, Move to Folder…, Show in File Manager, Delete… (asks). Properties: what's chosen, its packs, Scale / Rotation / Snap, and the Library folder with Change Folder… and Open. Each click places another.
    - **Packs**: choosing a prefab or pasting checks the packs it uses (`prefabs::pack_state`). Ones found but off bring up the existing pack question, worded for the prefab or paste (`packs_question`); "Leave Off" isn't asked again this run (`declined_packs`, only for prefabs and pastes, maps still ask). Ones not installed are named in the status bar (`App::notice`, a dismissable warning line) and listed in Properties as "(not installed)". Pieces from missing packs still paste and show as missing.
    - Decisions on the spec's open questions, made without the user (revisit if wanted): K for the tool; prefabs keep each piece's layer; the library is in the data folder. Ctrl+D still has its own duplicate code (not rebuilt on clips).
+
+29. **Water tool** (H, after Cave on the rail; Part B of `specs/02-caves-and-water.md`). The user asked for **our own water and shaders, not DD's assets**: it's all drawn by `mappie-render/src/shaders/water.wgsl` from the painted area. `mappie-doc/src/water.rs` (styles, undo), `mappie-render/src/water.rs` (GPU side), `mappie/src/water.rs` (tool).
+   - **`Water`** (`Level.water`): `area` (an `area::Mask`, like caves), `deep_color` / `shallow_color` (sRGB; **alpha is how much it hides what's beneath**), `depth` (cells from the shore to fully deep), `wet_edge` + `wet_color` + `wet_width` (darker ground just outside), `foam` + `foam_color` + `foam_width`, `ripples` 0..1, `shine` 0..1. `water::Style` is a ready-made look (colours only): Pond (the default), Deep lake, Tropical, Swamp, Sewer, Icy.
+   - **Distance to the shore**: `Mask::signed_distance` (exact Felzenszwalb–Huttenlocher distance transform on the CPU, in samples, positive inside; samples next to the edge use their own value so soft edges stay smooth; capped). The renderer uploads it in cells as an `R16Float` texture (`water::REACH` = 16 cells), rebuilt whole in `build_geometry` on every change (a few ms on sample maps). The spec said a GPU jump flood; the CPU transform is exact, simpler and testable.
+   - **Shader** (`fs_water`, a map-sized quad like terrain, premultiplied blend): edge anti-aliased on the distance; colour from shallow to deep over `depth` (wobbled a little by noise); ripples are gradient noise: a fake surface slope shades the water and adds small glints, and "caustic" light lines (where two noise fields cross zero) brighten the bottom, mostly where shallow; foam is a broken band just inside the shore; the wet edge fades out over `wet_width` outside. Detail fades when a pixel is more than ~0.04 cells, so zoomed-out water doesn't shimmer. No textures at all.
+   - **Draw order**: `mesh::build_level_parts` splits the level: cave, floors (`Tiles`) and every layer up to "Below Water" (−100, `mesh::BELOW_WATER`) draw under the water; everything above (patterns at 100, objects, walls) over it. **Floors are under water, not over it as the spec said**, so a flooded room works (DD also floods floors). Things on "Below Water" show through, tinted.
+   - **Lighting**: water isn't an occluder. The albedo bake draws the scene with `Globals::bake` = 1, where water skips ripples and multiplies its colour by `1 + 1.5 × shine`, so bounce light near water picks up its colour. Headless tests `mappie-render/tests/water.rs`: deeper is darker, wet edge darker than ground, an object on "Below Water" is tinted but one on layer 100 isn't, light crosses the pond unchanged.
+   - **Moving water**: `Globals::time` (from `ViewOptions::time`). Off by default; View > Moving Water (`settings.moving_water`, remembered) sets the time each frame and asks for constant redraws while the level has water with ripples. Exports and prefab pictures are always still (time 0).
+   - **Tool**: modes Paint / Erase / Smooth / Shape (Alt when finishing cuts), right-drag or Alt does the opposite, `[ ]` size, Esc takes back a stroke. Asset column: the looks as swatches (shallow to deep over sand); choosing one changes the level's water (one undo step) or sets the look for new water. Properties: brush, then Deep, Shallow (with opacity), Depth, Ripples, Shine, Foam (colour, width), Wet shore (colour, width), Remove water. Undo: `Edit::water` with `WaterChange::Painted(MaskChange)` or `Replaced`; slider and colour drags merge.
+   - **Shortcuts window** (`help.rs`): rows now wrap within their column (they used to overlap the next one); new "Cave and Water" group; "Prefab and pasting" moved to the first column.
+   - Not done: reading DD's water (neither sample map has any; it stays in `unmodeled`, **needs a DD map with a pond and a river**); selecting water with the Select tool (its settings are in the Water tool); refraction (bending what's beneath would need a copy of the scene so far); more than one water style per level; water in clips and prefabs (like terrain and caves).
 
 ## Format knowledge (learned the hard way)
 
@@ -359,7 +370,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 - **Not drawn yet:**
   - Smart tilesets.
-  - Water, roofs, text, shapes. (Caves are drawn since item 27, but DD's cave data is read by a guess.)
+  - DD's water (Mappie's own is drawn, item 29), roofs, text, shapes. (Caves are drawn since item 27, but DD's cave data is read by a guess.)
   - Wall end caps.
   - `wall_shadow`.
 - **Cosmetic:**
@@ -372,12 +383,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
 - **Terrain limits:** at most 64 layers. Different-sized textures are resampled to one layer size, so ones smaller than the biggest are slightly softened. The brush is limited by the 4-samples-per-cell weights, as in DD.
-- **Copy/paste and prefabs:** no flip while placing; prefabs aren't linked (editing one doesn't change placed copies); the library isn't watched for outside changes; terrain, caves and map settings aren't copied.
+- **Copy/paste and prefabs:** no flip while placing; prefabs aren't linked (editing one doesn't change placed copies); the library isn't watched for outside changes; terrain, caves, water and map settings aren't copied.
 - **Editing limits:** no tool yet for placing freestanding doors. Doors set in walls can't be scaled, or copied with Ctrl+D / Alt+drag (place another, or Alt+click to pick one up). Object scatter uses one asset at a time. Points of tiles, patterns, walls and paths can be edited; there's no non-uniform resize. Rotating a room by a non-90° angle (or nudging it) can still take its tiles off the grid. Wall `shadow` isn't drawn, so it isn't in the inspector. Scaling is uniform only. Settings changes aren't undoable.
 
 ## Next up
 
-**Specs for the next features are in `specs/`** (2026-12-13, ranked): tabletop export (Universal VTT), caves and water, copy/paste and prefabs. Each has open questions to settle with the user before building. Caves (Part A of spec 2) are built (item 27); water (Part B) is next and reuses `area::Mask`. Copy/paste and prefabs (spec 3) are built (item 28).
+**Specs for the next features are in `specs/`** (2026-12-13, ranked): tabletop export (Universal VTT), caves and water, copy/paste and prefabs. Each has open questions to settle with the user before building. Caves and water (spec 2) are built (items 27 and 29); reading DD's caves and water still needs sample maps that have them. Copy/paste and prefabs (spec 3) are built (item 28). Tabletop export (spec 1) is the one left.
 
 The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) and New Map, recent maps and adding packs (item 22) are done too. Candidates (ask): Universal VTT export (image plus walls, doors and lights for tabletop apps); scattering a mix of several assets at once. Select-tool follow-ups if wanted: layer up/down commands, selection lock/hide, per-layer filter.
 
@@ -406,7 +417,7 @@ Ask the user which tools matter most before going deep. The original plan was "e
 
 ## Roadmap after that
 
-- Fidelity: smart tilesets (work out the sheet layout from pack assets and DD behaviour), caves, water, wall end caps, `normalize_uv` phase, `wall_shadow`.
+- Fidelity: smart tilesets (work out the sheet layout from pack assets and DD behaviour), reading DD's caves and water, wall end caps, `normalize_uv` phase, `wall_shadow`.
 - Lighting extras: per-light softness, multiple bounces.
 - Export: Universal VTT is probably wanted; ask first.
 - Performance on big maps: more objects, lazy texture loading, texture memory limits.

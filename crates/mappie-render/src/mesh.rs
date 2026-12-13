@@ -50,6 +50,10 @@ const MISSING_SIZE: UVec2 = UVec2::new(256, 256);
 /// layer is 700 and user layers top out at 400, so walls sit in between.
 const WALL_LAYER: i32 = 600;
 
+/// Dungeondraft's "Below Water" layer: it and the layers under it draw
+/// beneath water.
+pub const BELOW_WATER: i32 = -100;
+
 /// Pieces of wall shorter than this (world units) around a gap are dropped.
 const GAP_EPSILON: f32 = 0.01;
 
@@ -119,6 +123,19 @@ pub fn build_level_with(
     texture_size: impl Fn(&str) -> Option<UVec2>,
     recolor_rule: impl Fn(&str) -> RecolorRule,
 ) -> SceneMesh {
+    let (mut under, over) = build_level_parts(level, shadow, texture_size, recolor_rule);
+    under.append(over);
+    under
+}
+
+/// [`build_level_with`] in two parts, to draw water between them: the
+/// floors and layers up to "Below Water", then the rest.
+pub fn build_level_parts(
+    level: &Level,
+    shadow: &DropShadow,
+    texture_size: impl Fn(&str) -> Option<UVec2>,
+    recolor_rule: impl Fn(&str) -> RecolorRule,
+) -> (SceneMesh, SceneMesh) {
     let mut items: Vec<Item> = Vec::new();
     items.extend(level.patterns.iter().map(Item::Pattern));
     items.extend(level.paths.iter().map(Item::Path));
@@ -130,15 +147,21 @@ pub fn build_level_with(
     items.sort_by_key(Item::order);
 
     let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
-    let mut mesh = SceneMesh::default();
+    let mut under = SceneMesh::default();
     // Tiles are painted straight onto the ground, under every layer.
     for t in &level.tiles {
-        tiles(&mut mesh, t, size(&t.tileset));
+        tiles(&mut under, t, size(&t.tileset));
     }
+    let mut over = SceneMesh::default();
     for item in items {
+        let mesh = if item.order().0 <= BELOW_WATER {
+            &mut under
+        } else {
+            &mut over
+        };
         match item {
-            Item::Pattern(p) => pattern(&mut mesh, p, size(&p.texture)),
-            Item::Path(p) => path(&mut mesh, p, size(&p.texture)),
+            Item::Pattern(p) => pattern(mesh, p, size(&p.texture)),
+            Item::Path(p) => path(mesh, p, size(&p.texture)),
             Item::Shadow(o) => {
                 let kind = shadow_kind(shadow);
                 let TextureKind::Shadow(pad) = kind else {
@@ -164,7 +187,7 @@ pub fn build_level_with(
                     }
                 }
             }
-            Item::Wall(w) => wall(&mut mesh, w, &level.portals, size(&w.texture)),
+            Item::Wall(w) => wall(mesh, w, &level.portals, size(&w.texture)),
             Item::Portal(p) => {
                 let mut t = p.transform;
                 if let Some(dir) = p.direction {
@@ -182,7 +205,7 @@ pub fn build_level_with(
             }
         }
     }
-    mesh
+    (under, over)
 }
 
 /// Everything that blocks light: closed freestanding portals, and walls

@@ -90,6 +90,8 @@ impl Settings {
         ViewOptions {
             show_grid: self.grid,
             show_lighting: self.lighting,
+            // Water holds still in pictures.
+            time: 0.0,
         }
     }
 

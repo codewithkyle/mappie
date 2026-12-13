@@ -23,6 +23,9 @@ pub struct Settings {
     /// ([`Settings::default_prefab_folder`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefab_folder: Option<PathBuf>,
+    /// Water's ripples move. Off, the map is only redrawn when something
+    /// changes.
+    pub moving_water: bool,
 }
 
 impl Settings {
@@ -139,6 +142,7 @@ mod tests {
             turned_on: vec!["ABC123".into()],
             recent: vec!["/maps/a.mappie".into()],
             prefab_folder: Some("/prefabs".into()),
+            moving_water: true,
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), Ok(settings));
