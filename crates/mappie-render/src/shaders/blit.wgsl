@@ -4,16 +4,29 @@
 struct Params {
     /// 1 if the output target expects already-encoded sRGB values.
     encode_srgb: u32,
-    /// 1 to multiply the map by `light`.
+    /// 1 to multiply the map by `light` and finish it with the look.
     lit: u32,
     /// The camera, to find the world position of each pixel.
     zoom: f32,
-    _pad: f32,
+    /// What the lit map's brightness is multiplied by.
+    exposure: f32,
     center: vec2<f32>,
     viewport: vec2<f32>,
     map_size: vec2<f32>,
-    /// World size `light` covers, from (0, 0).
+    /// World size `light` (and `bloom`) covers, from (0, 0).
     light_size: vec2<f32>,
+    /// White balance: what each channel is multiplied by.
+    white: vec3<f32>,
+    /// 1 as lit; more spreads brightness further from mid grey.
+    contrast: f32,
+    /// What dark parts are multiplied by.
+    shadow_tint: vec3<f32>,
+    /// 1 as lit, 0 grey.
+    saturation: f32,
+    /// What bright parts are multiplied by.
+    light_tint: vec3<f32>,
+    /// How much of `bloom` is added.
+    bloom_strength: f32,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var light: texture_2d<f32>;
@@ -21,6 +34,9 @@ struct Params {
 /// What glows over the map (linear, premultiplied): it shows however
 /// dark it is there.
 @group(0) @binding(5) var glow: texture_2d<f32>;
+/// Light spilling from what's brightest (bloom.wgsl), over the same part
+/// of the map as `light`, exposure included.
+@group(0) @binding(6) var bloom: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -53,21 +69,83 @@ fn shoulder(c: vec3<f32>) -> vec3<f32> {
     return select(c, eased, c > vec3(KNEE));
 }
 
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+/// Fits light of any brightness onto the screen. Up to `KNEE`, colours
+/// show as they are (the map's art in full light looks as drawn). Brighter,
+/// they're eased down keeping their hue, so firelight stays orange instead
+/// of turning yellow; much brighter still (towards 16 times white) each
+/// colour saturates on its own, so orange glares yellow and then white,
+/// the way a fire's core does.
+fn tone(c: vec3<f32>) -> vec3<f32> {
+    let m = max(c.r, max(c.g, c.b));
+    if m <= KNEE {
+        return c;
+    }
+    let eased = KNEE + (1.0 - KNEE) * (1.0 - exp(-(m - KNEE) / (1.0 - KNEE)));
+    let held = c * (eased / m);
+    var w = clamp(log2(m) / 4.0, 0.0, 1.0);
+    w *= w;
+    return mix(held, shoulder(c), w);
+}
+
+/// The look (`mappie_doc::Look`) given to lit light `c`: white balance,
+/// contrast, the tone curve, saturation, then tints for dark and bright.
+fn finish(c_in: vec3<f32>) -> vec3<f32> {
+    var c = max(c_in * params.white, vec3(0.0));
+    // Contrast spreads brightness about mid grey, keeping colours.
+    let y = luma(c);
+    if params.contrast != 1.0 && y > 1e-5 {
+        c *= pow(y / 0.18, params.contrast - 1.0);
+    }
+    c = tone(c);
+    let y2 = luma(c);
+    c = max(vec3(y2) + (c - vec3(y2)) * params.saturation, vec3(0.0));
+    // How bright it looks, 0 to 1, picks between the tints.
+    let t = smoothstep(0.05, 0.4, pow(luma(c), 1.0 / 2.2));
+    return c * mix(params.shadow_tint, params.light_tint, t);
+}
+
+fn dither_hash(x: u32) -> u32 {
+    let v = x * 747796405u + 2891336453u;
+    let w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+/// Noise from -1 to 1 (most often near 0) fixed to pixel `p` of the whole
+/// picture, so pieces of a big export match. Added before light is cut
+/// to 256 levels, it breaks smooth gradients' bands into fine grain.
+fn dither(p: vec2<i32>) -> f32 {
+    let h = dither_hash(bitcast<u32>(p.x) ^ dither_hash(bitcast<u32>(p.y)));
+    let a = f32(h & 0xffffu) / 65535.0;
+    let b = f32(h >> 16u) / 65535.0;
+    return a + b - 1.0;
+}
+
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     // The scene is blended in sRGB terms, like DD; light works in linear.
     var rgb = srgb_to_linear(clamp(textureSample(src, samp, v.uv).rgb, vec3(0.0), vec3(1.0)));
+    var grain = 0.0;
     if params.lit == 1u {
         let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
         if all(world >= vec2(0.0)) && all(world < params.map_size) {
-            let l = textureSampleLevel(light, light_sampler, world / params.light_size, 0.0).rgb;
+            let at = world / params.light_size;
+            let l = textureSampleLevel(light, light_sampler, at, 0.0).rgb;
             let g = textureSampleLevel(glow, samp, v.uv, 0.0).rgb;
-            rgb = shoulder(rgb * l + g);
+            let b = textureSampleLevel(bloom, light_sampler, at, 0.0).rgb;
+            rgb = finish((rgb * l + g) * params.exposure + b * params.bloom_strength);
+            grain = dither(vec2<i32>(floor(world * params.zoom)));
         }
     }
     rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    // Grain of up to one level of the 256 the picture is saved with, in
+    // the encoded values it's saved as.
+    let encoded = clamp(linear_to_srgb(rgb) + grain / 255.0, vec3(0.0), vec3(1.0));
     if params.encode_srgb == 1u {
-        return vec4(linear_to_srgb(rgb), 1.0);
+        return vec4(encoded, 1.0);
     }
-    return vec4(rgb, 1.0);
+    return vec4(srgb_to_linear(encoded), 1.0);
 }

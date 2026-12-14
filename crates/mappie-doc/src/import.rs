@@ -319,6 +319,7 @@ impl Importer {
             water: None,
             sun: Default::default(),
             sky: Default::default(),
+            look: Default::default(),
             patterns: l
                 .patterns
                 .iter()

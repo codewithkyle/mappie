@@ -193,6 +193,56 @@ fn roof_visibility(p: vec2<f32>, t_roof: f32) -> f32 {
     return smoothstep(0.0, 1.0, open / f32(ROOF_SAMPLES));
 }
 
+fn cloud_hash(x: u32) -> u32 {
+    let v = x * 747796405u + 2891336453u;
+    let w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+/// A random value (0 to 1) at whole point `i` of the cloud pattern.
+fn cloud_lattice(i: vec2<i32>, seed: u32) -> f32 {
+    let h = cloud_hash(bitcast<u32>(i.x) ^ cloud_hash(bitcast<u32>(i.y) ^ seed));
+    return f32(h) / 4294967295.0;
+}
+
+/// Smooth noise: the lattice's values blended between whole points.
+fn cloud_noise(q: vec2<f32>, seed: u32) -> f32 {
+    let i = vec2<i32>(floor(q));
+    let f = q - floor(q);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = cloud_lattice(i, seed);
+    let b = cloud_lattice(i + vec2(1, 0), seed);
+    let c = cloud_lattice(i + vec2(0, 1), seed);
+    let d = cloud_lattice(i + vec2(1, 1), seed);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+/// How wide the soft edge of a cloud's shade is, in pattern values.
+const CLOUD_EDGE: f32 = 0.035;
+
+/// How much sunlight the clouds let through to `p` (1 where there are
+/// none). The pattern is five octaves of noise, each turned and twice as
+/// fine, spread about 0.5 (Rust's `Sun::cloud_threshold` relies on how);
+/// above the threshold it's shade, with a soft edge.
+fn cloud_light(p: vec2<f32>) -> f32 {
+    let shade = grid.clouds.z;
+    if shade <= 0.0 {
+        return 1.0;
+    }
+    var q = p / grid.clouds.y;
+    var sum = 0.0;
+    var amp = 0.5;
+    var total = 0.0;
+    for (var o = 0u; o < 5u; o++) {
+        sum += amp * cloud_noise(q, grid.cloud_seed.x + o * 1013u);
+        total += amp;
+        q = vec2(1.6 * q.x + 1.2 * q.y, -1.2 * q.x + 1.6 * q.y);
+        amp *= 0.5;
+    }
+    let t = grid.clouds.x;
+    return 1.0 - shade * smoothstep(t - CLOUD_EDGE, t + CLOUD_EDGE, sum / total);
+}
+
 /// Fraction of the sun's disk visible from `p`. Under a roof only what
 /// comes in through doorways and windows reaches; for a tabletop picture,
 /// with no roofs, all of it (`grid.sun_covered`). Tops of walls get all of
@@ -292,8 +342,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         surface += l.color * (f * vis_surface);
     }
     if grid.sun_on != 0u {
-        let vis = sun_visibility(p, MAX_SKIP);
-        let vis_surface = select(vis, sun_visibility(p, 1.5), inside);
+        let clouds = cloud_light(p);
+        let vis = sun_visibility(p, MAX_SKIP) * clouds;
+        let vis_surface = select(vis, sun_visibility(p, 1.5) * clouds, inside);
         shown += grid.sun_color * vis;
         surface += grid.sun_color * vis_surface;
     }

@@ -32,6 +32,13 @@ pub struct Sun {
     /// How soft its shadows' edges are, as its radius across the sky in
     /// degrees. The real sun's is about ¼°.
     pub softness: f32,
+    /// How much of the map lies in the shade of clouds: 0 (a clear sky)
+    /// to 1 (overcast).
+    pub clouds: f32,
+    /// How big clouds are, in cells.
+    pub cloud_size: f32,
+    /// Which pattern of clouds: each number scatters them differently.
+    pub cloud_seed: u32,
 }
 
 impl Default for Sun {
@@ -44,9 +51,18 @@ impl Default for Sun {
             intensity: 1.0,
             color: Color::rgba(255, 244, 224, 255),
             softness: 1.5,
+            clouds: 0.0,
+            cloud_size: DEFAULT_CLOUD_SIZE,
+            cloud_seed: 0,
         }
     }
 }
+
+/// How big clouds are unless set, in cells.
+pub const DEFAULT_CLOUD_SIZE: f32 = 12.0;
+/// The most the shade of a cloud takes away from sunlight: they're seldom
+/// thick enough to stop it all.
+pub const CLOUD_SHADE: f32 = 0.75;
 
 impl Sun {
     pub fn is_default(&self) -> bool {
@@ -62,6 +78,19 @@ impl Sun {
     /// Its angle above the horizon in radians, kept in range.
     pub fn elevation(&self) -> f32 {
         self.angle.clamp(MIN_ANGLE, 90.0).to_radians()
+    }
+
+    pub fn has_clouds(&self) -> bool {
+        self.clouds > 0.0 && self.cloud_size > 0.0
+    }
+
+    /// The pattern value (0 to 1) above which a spot is in the shade of a
+    /// cloud, so that about `clouds` of the map is. The lighting's
+    /// pattern (`cloud_light` in light_direct.wgsl) is spread about 0.5,
+    /// roughly evenly to either side, like a bell curve 0.135 wide.
+    pub fn cloud_threshold(&self) -> f32 {
+        let open = (1.0 - self.clouds).clamp(0.001, 0.999);
+        0.5 + 0.135 * (open / (1.0 - open)).ln() / 1.702
     }
 
     /// How long the shadow of something `height` tall is, in the same
@@ -173,7 +202,13 @@ impl TimeOfDay {
             ),
             Self::NoMoon => (Sun::default(), sky(rgb(60, 70, 120), 0.2), rgb(14, 15, 20)),
         };
-        level.sun = sun;
+        // Clouds stay as they were.
+        level.sun = Sun {
+            clouds: level.sun.clouds,
+            cloud_size: level.sun.cloud_size,
+            cloud_seed: level.sun.cloud_seed,
+            ..sun
+        };
         level.sky = sky;
         level.ambient_light = ambient;
     }
@@ -323,6 +358,24 @@ fn mark_segment(marks: &mut [bool], w: usize, h: usize, a: Vec2, b: Vec2) {
 mod tests {
     use super::*;
     use crate::Wall;
+
+    #[test]
+    fn more_clouds_shade_more_of_the_map() {
+        let at = |clouds| {
+            Sun {
+                clouds,
+                ..Sun::default()
+            }
+            .cloud_threshold()
+        };
+        assert!(!Sun::default().has_clouds());
+        assert!((at(0.5) - 0.5).abs() < 1e-6);
+        assert!(at(0.0) > at(0.25) && at(0.25) > at(0.5));
+        assert!(at(0.5) > at(0.75) && at(0.75) > at(1.0));
+        // A clear sky's threshold is above anything the pattern reaches,
+        // and overcast is below.
+        assert!(at(0.0) > 0.95 && at(1.0) < 0.05);
+    }
 
     #[test]
     fn bearings_point_across_the_map_and_shadows_lengthen_as_it_sets() {

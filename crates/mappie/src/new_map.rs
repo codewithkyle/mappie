@@ -113,6 +113,7 @@ impl NewMap {
     fn document(&self, assets: &AssetLibrary) -> Document {
         let mut doc = Document::new(self.width, self.height);
         self.time.apply(&mut doc.levels[0]);
+        doc.levels[0].look = mappie_doc::Look::new_map();
         let texture = match self.ground {
             Ground::None => return doc,
             Ground::Texture(i) if has_ground(assets) => Some(STARTING_TEXTURES[i].to_owned()),

@@ -1279,6 +1279,7 @@ mod tests {
             intensity: 0.5,
             color: Color::rgba(0xff, 0xee, 0xcc, 0xff),
             softness: 1.5,
+            ..Default::default()
         };
         let shadows = DropShadow {
             offset: Vec2::new(0.0, 25.6),

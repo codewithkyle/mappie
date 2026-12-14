@@ -50,6 +50,12 @@ struct LightGrid {
     /// The heights of the distance fields after the first (see
     /// `class_height`), in texels, four to a vector.
     class_heights: array<vec4<f32>, 3>,
+    /// Clouds' shade on the sun (light_direct.wgsl `cloud_light`): the
+    /// pattern's threshold, texels per pattern unit, how much a cloud
+    /// takes away (0: no clouds), unused.
+    clouds: vec4<f32>,
+    /// The cloud pattern's seed in x.
+    cloud_seed: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> grid: LightGrid;

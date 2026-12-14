@@ -97,6 +97,12 @@ struct GridUniform {
     /// After the walls' field, the heights of the others, in texels
     /// (light_trace.wgsl).
     class_heights: [[f32; 4]; 3],
+    /// Cloud shade on the sun (`cloud_light` in light_direct.wgsl): the
+    /// pattern's threshold, texels per pattern unit, how much shade a
+    /// cloud gives (0 for no clouds), unused.
+    clouds: [f32; 4],
+    /// The cloud pattern's seed, then unused.
+    cloud_seed: [u32; 4],
 }
 
 /// The heights of the distance fields after the walls' (lower ones, then
@@ -196,7 +202,7 @@ fn one_way_segments(level: &Level, texel: f32) -> Vec<GpuOneWay> {
 
 /// Shader resource kinds, for building bind group layouts.
 #[derive(Clone, Copy)]
-enum Res {
+pub(crate) enum Res {
     Uniform,
     Storage { read_only: bool },
     Texture,
@@ -205,13 +211,13 @@ enum Res {
     StorageTexture,
 }
 
-struct Pass {
+pub(crate) struct Pass {
     layout: wgpu::BindGroupLayout,
-    pipelines: Vec<wgpu::ComputePipeline>,
+    pub(crate) pipelines: Vec<wgpu::ComputePipeline>,
 }
 
 impl Pass {
-    fn new(
+    pub(crate) fn new(
         device: &wgpu::Device,
         label: &str,
         src: &str,
@@ -283,7 +289,11 @@ impl Pass {
         Self { layout, pipelines }
     }
 
-    fn bind(&self, device: &wgpu::Device, resources: &[wgpu::BindingResource]) -> wgpu::BindGroup {
+    pub(crate) fn bind(
+        &self,
+        device: &wgpu::Device,
+        resources: &[wgpu::BindingResource],
+    ) -> wgpu::BindGroup {
         let entries: Vec<wgpu::BindGroupEntry> = resources
             .iter()
             .enumerate()
@@ -631,6 +641,17 @@ impl LightBaker {
             sky_color: [kr, kg, kb].map(|c| c * sky.intensity),
             _pad2: 0,
             class_heights: class_heights(&classes, cell_size / grid.texel),
+            clouds: [
+                sun.cloud_threshold(),
+                sun.cloud_size.max(0.1) * cell_size / grid.texel,
+                if sun.has_clouds() {
+                    mappie_doc::sun::CLOUD_SHADE
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
+            cloud_seed: [sun.cloud_seed, 0, 0, 0],
         };
         let uniform = |pass_arg: u32| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

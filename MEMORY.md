@@ -52,7 +52,7 @@ crates/
 ## Build, run, verify
 
 ```sh
-cargo test                       # 281 tests; includes naga validation of every WGSL shader
+cargo test                       # ~300 tests; includes naga validation of every WGSL shader
 #   and ui_tests.rs, which drives the real App via egui_kittest (skips without samples/dd)
 MAPPIE_SHOT_DIR=<dir> cargo test --release -p mappie ui_tests   # also saves screenshots to look at
 cargo clippy --all-targets       # kept clean
@@ -346,6 +346,17 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Tests:** `tests/glow.rs` (shows in its own colours in the dark, light fades and is orange, brighter with strength, a wall stops it, gray stone set to orange doesn't glow, a rug over it hides it); `glow::tests`; doc `glows_are_written_only_when_set`; UI `glow_is_set_on_objects_and_terrain_textures` (FA ember pyre).
    - Small glowing bits (embers) light little around them at strength 1, as their glowing area is small; raise Brightness. Glow light isn't exported to tabletop apps (only baked into pictures).
 
+40. **Look (exposure, grading, bloom), dithering and cloud shade** (built 2026-12-14 from the user's pick of post effects 1+2, then 3 and 4: tone mapping/exposure/grading, dithering, bloom, cloud shadows; vignette, haze, grain/paper and sharpening were offered as later optional extras, and lens effects advised against).
+   - **Model:** `mappie_doc::Look` (`look.rs`) per level (`Level::look`, saved only when not default; the default changes nothing): `exposure` (stops), `contrast`, `saturation`, `warmth` (−1..1), `shadow_tint` / `light_tint` (white = none), `bloom` (0..1), `bloom_size` (cells, default 1.5), `bloom_threshold` (1 = the art in full light, default 0.9). **New maps start with `Look::new_map()`** (bloom 0.3); DD imports and old files load unchanged. `look::Preset` (Neutral = default, Warm interior, Cold crypt, Night, Golden, Vivid) sets everything at once. Clouds are on `Sun`: `clouds` (share of ground shaded, 0..1), `cloud_size` (cells, default 12), `cloud_seed`; `TimeOfDay::apply` keeps them.
+   - **Tone curve (blit.wgsl `tone`):** AgX was tried on paper and rejected: it maps white art to ~0.59 linear (≈80% encoded), and map art is authored to show as drawn. Instead: identity up to knee 0.8 (max channel), then a hue-keeping rolloff, blended towards the old per-channel shoulder by `(log2(max)/4)²` so very bright orange glares yellow then white. Lit Outpost vs DD's lit export 21.18 → 21.35 dB; old vs new plain render 41.3 dB.
+   - **Blit order (lit only; unlit draws as before):** (map·light + glow)·2^exposure + bloom·strength → white balance (`white_balance`, ±0.25 red/blue, luminance kept) → contrast about 0.18 on luminance → tone → saturation → tints (`tint`: hue at `TINT_STRENGTH` 0.6, never brightens; picked by `smoothstep(0.05, 0.4, encoded luma)` so firelit ground counts as light) → **dither**: triangular ±1 level in encoded values, hashed from the whole picture's pixel (`floor(world·zoom)`), so export pieces match.
+   - **Bloom (`bloom.rs`, `bloom.wgsl`):** in **map space over the lighting grid**, not on screen, so it's identical at any zoom/export size and export pieces join without seams. `bright` (half grid size; (albedo·light + glow)·exposure, soft knee 0.5·threshold) → `down` halvings → `up` blends back (`SPREAD` 0.6 of the wider each step; the number of halvings from `bloom_size`, the last partly, so size changes smoothly). `LightMap` keeps the bake's albedo and glow targets; the bloom is made lazily in `Renderer::render` and cached by `BloomKey` (exposure, threshold, size) until the next relight. Relighting takes the level's look; `Renderer::set_look` / `App::update_look` show edits without relighting. Dim night lights barely bloom at the default threshold (by design; the Night preset uses 0.3); glowing materials bloom strongly.
+   - **Clouds:** `cloud_light` in light_direct.wgsl multiplies the sun's visibility (shown and bounced): 5 octaves of value noise (pcg hash), shade above `Sun::cloud_threshold` (a logistic fit of the pattern's spread, mean 0.5, sd 0.135; measured 30% → 33%, 60% → 61%), soft edge ±0.035, at most `CLOUD_SHADE` 0.75. Object drop shadows don't know about clouds.
+   - **UI:** Map → "Look" section after "Sun, moon and sky" (Preset dropdown "Choose…", Exposure, Contrast, Saturation, Warmth, Shadow tint, Light tint, Bloom, Bloom size, Bloom threshold; greyed with lighting off; size/threshold greyed without bloom). Sun form: Clouds, Cloud size (log), Cloud pattern. Settings, not undoable. ddtool `render`/`export-vtt`: `--look <preset>`, `--exposure`, `--contrast`, `--saturation`, `--warmth`, `--bloom`, `--bloom-size`, `--bloom-threshold`, `--clouds`, `--cloud-size`, `--cloud-seed`.
+   - **Cost (Outpost, no textures, 20 bakes queued, 3 runs, old vs new):** bake 14.7–15.6 → 14.7–15.8 ms; sun 45° 14.0–15.8 → 15.3–15.7; clouds on 15.7–17.7; 1080p frame 1.5–1.7 → 1.9–2.2 ms (finishing pass); bloom remade every frame ~+1 ms (normally only after a relight or a bloom/exposure change). 5120-wide export: seam at the 4096 tile join measures the same as the old build's (content, not a seam).
+   - **Tests:** `mappie-render/tests/look.rs` (bloom spills orange and fades; bloom and grain shift with the map, not the screen; exposure/contrast/saturation/warmth/tint; orange keeps its hue at ~4× white and glares at 32×; cloud cover matches); `bloom::tests`, `look::tests` (presets differ, saved only when set), `sun::tests::more_clouds_shade_more_of_the_map`; UI `the_look_and_clouds_are_set_on_the_map_page` (shots look-exposure / -bloom / -warm / -clouds).
+   - The tabletop picture (unbaked) gets the look too, as it's drawn lit.
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers
@@ -431,7 +442,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
     - Rays hitting an occluder return its surface emission.
     - Each cascade merges bilinearly with the one above.
   - One bounce only.
-- **Composite:** the blit samples the light texture by world position, multiplies, then applies a soft shoulder (knee 0.8). With lighting off, the map draws unlit.
+- **Composite:** the blit samples the light texture by world position, multiplies, adds glow and bloom, then finishes with the level's look and a hue-keeping tone curve (knee 0.8) and dithers (item 40). With lighting off, the map draws unlit.
 - **Compared with DD's lit export:** brightness, colour and light shapes match closely, with softer shadows and fill light added. DD's dark wedge past the Outpost entrance alcove's short walls is wider than ours; DD's wall occluders probably extend past the visible wall ends. This was left as is on purpose.
 
 ## Editing (`mappie-doc/src/edit.rs`, `mappie/src/{select,pick,inspector}.rs`)
@@ -468,6 +479,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 ## Next up
 
 **Specs for the next features are in `specs/`** (2026-12-13, ranked): tabletop export (Universal VTT), caves and water, copy/paste and prefabs. Each has open questions to settle with the user before building. Caves and water (spec 2) are built (items 27 and 29); reading DD's caves and water still needs sample maps that have them. Copy/paste and prefabs (spec 3) are built (item 28). Tabletop export (spec 1) is built (item 30). All three specs are done.
+
+**Spec 4, levels, roofs and shadows from above (`specs/04-levels-and-roofs.md`, written 2026-12-14, not built; to pick up later).** The user's goal scene: a house with a roofed porch, a skylight, and a second floor whose shadow shows on the grassy yard. Decisions:
+- Roofs affect lighting only for now; roof art comes later.
+- Each level has a height above ground (`Level::elevation`). A level affects only lower levels; levels at the same height are alternates and don't interact. Dungeondraft imports are all at 0.
+- This also covers the "roofed areas / open to the sky" exceptions brush (Roof and Opening shapes).
+- Parts: A = manage levels plus show the level below, B = Roof tool, C = shadows and cover from the levels above (the only lighting change; time it).
 
 The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) and New Map, recent maps and adding packs (item 22) are done too. Candidates (ask): "Blocks movement" (windows you can see through but not walk through, a later key in the tabletop file); scattering a mix of several assets at once. Select-tool follow-ups if wanted: layer up/down commands, selection lock/hide, per-layer filter.
 

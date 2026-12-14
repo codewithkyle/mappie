@@ -4,6 +4,7 @@
 //! added between drawing and display), then [`Renderer::blit`] copies it into
 //! whatever pass the host UI provides.
 
+mod bloom;
 pub mod glow;
 pub mod headless;
 pub mod lighting;
@@ -19,9 +20,10 @@ use std::time::{Duration, Instant};
 use glam::{Mat4, UVec2, Vec2};
 use mappie_assets::AssetLibrary;
 use mappie_doc::terrain::Region;
-use mappie_doc::{Document, Level, Tiles};
+use mappie_doc::{Document, Level, Look, Tiles};
 use wgpu::util::DeviceExt;
 
+use bloom::{Bloom, BloomKey};
 use lighting::{LightBaker, LightGrid};
 use mesh::{Batch, SceneMesh, Vertex};
 use terrain::LayerCache;
@@ -137,11 +139,42 @@ struct BlitParams {
     encode_srgb: u32,
     lit: u32,
     zoom: f32,
-    _pad: f32,
+    exposure: f32,
     center: [f32; 2],
     viewport: [f32; 2],
     map_size: [f32; 2],
     light_size: [f32; 2],
+    white: [f32; 3],
+    contrast: f32,
+    shadow_tint: [f32; 3],
+    saturation: f32,
+    light_tint: [f32; 3],
+    bloom_strength: f32,
+}
+
+/// How strongly the look's tints colour what they tint: a fully
+/// saturated tint keeps this much of the other channels.
+const TINT_STRENGTH: f32 = 0.6;
+/// How far warmth 1 moves the white balance: red up and blue down by this.
+const WARMTH: f32 = 0.25;
+
+/// What a tint (sRGB colour) multiplies light by: its hue at
+/// [`TINT_STRENGTH`], never brighter than as lit.
+fn tint(c: mappie_doc::Color) -> [f32; 3] {
+    let [r, g, b, _] = c.to_f32();
+    let most = r.max(g).max(b);
+    if most <= 0.0 {
+        return [1.0 - TINT_STRENGTH; 3];
+    }
+    [r, g, b].map(|v| 1.0 - TINT_STRENGTH * (1.0 - v / most))
+}
+
+/// The white balance for `warmth` (−1 cool to 1 warm), keeping brightness.
+fn white_balance(warmth: f32) -> [f32; 3] {
+    let w = warmth.clamp(-1.0, 1.0) * WARMTH;
+    let c = [1.0 + w, 1.0, 1.0 - w];
+    let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    c.map(|v| v / y)
 }
 
 /// A mesh uploaded to the GPU.
@@ -185,6 +218,13 @@ struct LightMap {
     view: wgpu::TextureView,
     /// World size the texture covers, from (0, 0).
     world_size: Vec2,
+    grid: LightGrid,
+    cell_size: f32,
+    /// The map's colours and what glows over the grid, kept for blooming.
+    albedo: wgpu::TextureView,
+    glow: wgpu::TextureView,
+    /// The bloom last made from this light, and what it was made with.
+    bloom: Option<(BloomKey, wgpu::TextureView)>,
 }
 
 struct TerrainGpu {
@@ -241,6 +281,10 @@ pub struct Renderer {
     textures: TextureCache,
     terrain_layers: LayerCache,
     baker: LightBaker,
+    bloom: Bloom,
+    /// How the lit map is finished: set by relighting, and by
+    /// [`Renderer::set_look`] between.
+    look: Look,
     /// Counts geometry rebuilds, so the lighting knows when what blocks
     /// light may have changed.
     geometry_generation: u64,
@@ -473,6 +517,7 @@ impl Renderer {
                 texture_entry(3),
                 sampler_entry(4),
                 texture_entry(5),
+                texture_entry(6),
             ],
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -523,6 +568,8 @@ impl Renderer {
             textures,
             terrain_layers: LayerCache::default(),
             baker: LightBaker::new(device),
+            bloom: Bloom::new(device),
+            look: Look::default(),
             geometry_generation: 0,
             light: None,
             scene: None,
@@ -862,19 +909,50 @@ impl Renderer {
         let globals = self.globals_for(camera, viewport, options.time, false);
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
+        let look = self.look;
+        if options.show_lighting
+            && look.has_bloom()
+            && let Some(light) = &mut self.light
+        {
+            let key = BloomKey::of(&look);
+            if light.bloom.as_ref().is_none_or(|(k, _)| *k != key) {
+                let view = self.bloom.run(
+                    device,
+                    encoder,
+                    &light.grid,
+                    light.cell_size,
+                    &light.albedo,
+                    &light.glow,
+                    &light.view,
+                    &look,
+                );
+                light.bloom = Some((key, view));
+            }
+        }
         let light = self.light.as_ref().filter(|_| options.show_lighting);
+        let bloom = light
+            .and_then(|l| l.bloom.as_ref())
+            .filter(|_| look.has_bloom())
+            .map(|(_, view)| view);
         let params = BlitParams {
             encode_srgb: u32::from(self.encode_srgb),
             lit: u32::from(light.is_some()),
             zoom: camera.zoom,
-            _pad: 0.0,
+            exposure: 2f32.powf(look.exposure),
             center: camera.center.into(),
             viewport: viewport.into(),
             map_size: globals.map_size,
             light_size: light.map_or([1.0; 2], |l| l.world_size.into()),
+            white: white_balance(look.warmth),
+            contrast: look.contrast.max(0.0),
+            shadow_tint: tint(look.shadow_tint),
+            saturation: look.saturation.max(0.0),
+            light_tint: tint(look.light_tint),
+            bloom_strength: if bloom.is_some() { look.bloom } else { 0.0 },
         };
         queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&params));
         let light_view = light.map_or(&self.textures.neutral.view, |l| &l.view);
+        let bloom_view = bloom.unwrap_or(&self.textures.neutral.view);
         self.blit_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit"),
             layout: &self.blit_layout,
@@ -902,6 +980,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&offscreen.glow),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(bloom_view),
                 },
             ],
         }));
@@ -1024,6 +1106,7 @@ impl Renderer {
         let (Some(scene), Some(level)) = (&mut self.scene, doc.levels.get(level_index)) else {
             return;
         };
+        self.look = level.look;
         if mappie_doc::sun::needs_covered(level) && scene.covered.is_none() {
             let covered = mappie_doc::sun::covered(level, &doc.grid);
             let mesh = mesh::build_covered(&covered, doc.grid.cell_size);
@@ -1124,7 +1207,18 @@ impl Renderer {
         self.light = Some(LightMap {
             view,
             world_size: world,
+            grid,
+            cell_size: doc.grid.cell_size,
+            albedo,
+            glow,
+            bloom: None,
         });
+    }
+
+    /// Finishes the lit map with `look` from the next frame on, e.g. while
+    /// it's being edited; relighting takes the level's own.
+    pub fn set_look(&mut self, look: &Look) {
+        self.look = *look;
     }
 
     /// Copies the last [`Renderer::render`] output into `pass`'s viewport.
@@ -1304,6 +1398,7 @@ mod shader_tests {
                 format!("{common}\n{}", include_str!("shaders/water.wgsl")),
             ),
             ("blit", include_str!("shaders/blit.wgsl").to_owned()),
+            ("bloom", include_str!("shaders/bloom.wgsl").to_owned()),
         ];
         for (name, src) in shaders.into_iter().chain(crate::lighting::shader_sources()) {
             let module = naga::front::wgsl::parse_str(&src)

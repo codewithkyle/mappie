@@ -371,6 +371,40 @@ struct LightingArgs {
     /// other options: day, golden-hour, moonlight or no-moon.
     #[arg(long)]
     time_of_day: Option<String>,
+    /// Cloud shade on the sun, 0 (clear) to 1 (overcast).
+    #[arg(long)]
+    clouds: Option<f32>,
+    /// How big clouds are, in cells.
+    #[arg(long)]
+    cloud_size: Option<f32>,
+    /// Which pattern of clouds.
+    #[arg(long)]
+    cloud_seed: Option<u32>,
+    /// Start every level's look from a preset, before the other look
+    /// options: neutral, warm, cold, moonlit, golden or vivid.
+    #[arg(long)]
+    look: Option<String>,
+    /// Brightness in stops (+1 doubles it).
+    #[arg(long, allow_hyphen_values = true)]
+    exposure: Option<f32>,
+    /// Contrast, 1 as lit.
+    #[arg(long)]
+    contrast: Option<f32>,
+    /// Saturation, 1 as lit.
+    #[arg(long)]
+    saturation: Option<f32>,
+    /// White balance, -1 (cool) to 1 (warm).
+    #[arg(long, allow_hyphen_values = true)]
+    warmth: Option<f32>,
+    /// How much bright light blooms, 0 for none.
+    #[arg(long)]
+    bloom: Option<f32>,
+    /// How far bloom spills, in cells.
+    #[arg(long)]
+    bloom_size: Option<f32>,
+    /// How bright light must be to bloom (1 = the art in full light).
+    #[arg(long)]
+    bloom_threshold: Option<f32>,
 }
 
 impl LightingArgs {
@@ -403,10 +437,33 @@ impl LightingArgs {
                     .ok_or(format!("--time-of-day: not one I know: {name}"))?,
             ),
         };
+        let preset = match self.look.as_deref() {
+            None => None,
+            Some(name) => Some(
+                mappie_doc::look::Preset::ALL
+                    .into_iter()
+                    .find(|p| p.name().to_lowercase().starts_with(name))
+                    .ok_or(format!("--look: not one I know: {name}"))?,
+            ),
+        };
         for level in &mut doc.levels {
             if let Some(t) = time {
                 t.apply(level);
             }
+            if let Some(p) = preset {
+                level.look = p.look();
+            }
+            let look = &mut level.look;
+            look.exposure = self.exposure.unwrap_or(look.exposure);
+            look.contrast = self.contrast.unwrap_or(look.contrast);
+            look.saturation = self.saturation.unwrap_or(look.saturation);
+            look.warmth = self.warmth.unwrap_or(look.warmth);
+            look.bloom = self.bloom.unwrap_or(look.bloom);
+            look.bloom_size = self.bloom_size.unwrap_or(look.bloom_size);
+            look.bloom_threshold = self.bloom_threshold.unwrap_or(look.bloom_threshold);
+            level.sun.clouds = self.clouds.unwrap_or(level.sun.clouds);
+            level.sun.cloud_size = self.cloud_size.unwrap_or(level.sun.cloud_size);
+            level.sun.cloud_seed = self.cloud_seed.unwrap_or(level.sun.cloud_seed);
             if let Some(a) = ambient {
                 level.ambient_light = a;
             }

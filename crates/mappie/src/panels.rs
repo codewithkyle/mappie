@@ -654,6 +654,7 @@ impl App {
         self.about_section(ui);
         self.lighting_section(ui);
         self.sun_section(ui);
+        self.look_section(ui);
         self.shadow_section(ui);
         self.problems_section(ui);
         self.packs_section(ui);
@@ -834,6 +835,39 @@ impl App {
                     ui.add(egui::Slider::new(&mut sun.softness, 0.0..=10.0).max_decimals(1))
                         .labelled_by(label.id);
                     ui.end_row();
+
+                    let label = ui.label("Clouds").on_hover_text(
+                        "How much of the ground lies in the shade of clouds: \
+                         0 for a clear sky, 1 for overcast",
+                    );
+                    ui.add(egui::Slider::new(&mut sun.clouds, 0.0..=1.0).max_decimals(2))
+                        .labelled_by(label.id);
+                    ui.end_row();
+
+                    let cloudy = sun.has_clouds();
+                    let label = ui
+                        .label("Cloud size")
+                        .on_hover_text("How big clouds are, in cells");
+                    ui.add_enabled(
+                        cloudy,
+                        egui::Slider::new(&mut sun.cloud_size, 2.0..=64.0)
+                            .logarithmic(true)
+                            .max_decimals(1),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+
+                    let label = ui
+                        .label("Cloud pattern")
+                        .on_hover_text("Each number scatters the clouds differently");
+                    ui.add_enabled(
+                        cloudy,
+                        egui::DragValue::new(&mut sun.cloud_seed)
+                            .range(0..=9999)
+                            .speed(0.2),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
                 });
             });
             theme::form(ui, "sky", |ui| {
@@ -866,6 +900,112 @@ impl App {
                 lighting: true,
                 ..Default::default()
             });
+        }
+    }
+
+    /// The current level's look: exposure, colour and bloom. Edits show
+    /// live, without relighting.
+    fn look_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        let lit = open.doc.lighting.enabled;
+        let Some(level) = open.doc.levels.get_mut(self.level) else {
+            return;
+        };
+        let look = &mut level.look;
+        let before = *look;
+        theme::section(ui, "Look");
+        ui.add_enabled_ui(lit, |ui| {
+            theme::form(ui, "look", |ui| {
+                let label = ui
+                    .label("Preset")
+                    .on_hover_text("Sets everything below, to adjust from there");
+                egui::ComboBox::from_id_salt("look preset")
+                    .selected_text("Choose…")
+                    .show_ui(ui, |ui| {
+                        for preset in mappie_doc::look::Preset::ALL {
+                            if ui.selectable_label(false, preset.name()).clicked() {
+                                *look = preset.look();
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui
+                    .label("Exposure")
+                    .on_hover_text("Brightness in stops: +1 doubles it, −1 halves it");
+                ui.add(egui::Slider::new(&mut look.exposure, -3.0..=3.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui
+                    .label("Contrast")
+                    .on_hover_text("More deepens the dark and brightens the lit");
+                ui.add(egui::Slider::new(&mut look.contrast, 0.5..=2.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui
+                    .label("Saturation")
+                    .on_hover_text("How vivid colours are: 0 grey, 1 as lit");
+                ui.add(egui::Slider::new(&mut look.saturation, 0.0..=2.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui
+                    .label("Warmth")
+                    .on_hover_text("Cooler (blue) to the left, warmer (orange) to the right");
+                ui.add(egui::Slider::new(&mut look.warmth, -1.0..=1.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                ui.label("Shadow tint")
+                    .on_hover_text("A colour the dark parts take on; white for none");
+                color_button(ui, &mut look.shadow_tint);
+                ui.end_row();
+
+                ui.label("Light tint")
+                    .on_hover_text("A colour the bright parts take on; white for none");
+                color_button(ui, &mut look.light_tint);
+                ui.end_row();
+
+                let label = ui.label("Bloom").on_hover_text(
+                    "How much light brighter than the threshold spills around it, \
+                     so lamps, fire and glowing things shine. 0 for none.",
+                );
+                ui.add(egui::Slider::new(&mut look.bloom, 0.0..=1.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let blooms = look.has_bloom();
+                let label = ui
+                    .label("Bloom size")
+                    .on_hover_text("How far it spills, in cells");
+                ui.add_enabled(
+                    blooms,
+                    egui::Slider::new(&mut look.bloom_size, 0.25..=8.0)
+                        .logarithmic(true)
+                        .max_decimals(2),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui.label("Bloom threshold").on_hover_text(
+                    "How bright light must be to bloom: 1 is the map's art in \
+                     full light; lower, and dimmer light blooms too",
+                );
+                ui.add_enabled(
+                    blooms,
+                    egui::Slider::new(&mut look.bloom_threshold, 0.0..=2.0).max_decimals(2),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+            });
+        });
+        if *look != before {
+            open.settings_changed = true;
+            self.update_look();
         }
     }
 
@@ -1359,4 +1499,14 @@ fn gathering(ui: &mut egui::Ui) {
         ui.spinner();
         ui.weak("Gathering assets from the packs…");
     });
+}
+
+/// A colour picker for an opaque colour, keeping its alpha.
+fn color_button(ui: &mut egui::Ui, c: &mut Color) -> egui::Response {
+    let mut rgb = [c.r, c.g, c.b];
+    let response = ui.color_edit_button_srgb(&mut rgb);
+    if response.changed() {
+        *c = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+    }
+    response
 }

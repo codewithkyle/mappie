@@ -3930,6 +3930,56 @@ fn the_sun_is_set_on_the_map_page() {
 }
 
 #[test]
+fn the_look_and_clouds_are_set_on_the_map_page() {
+    let Some(mut h) = harness() else { return };
+    let look = |h: &Harness<App>| current_level(h).look;
+    h.get_by_label("Map").click();
+    h.run_steps(2);
+    assert!(look(&h).is_default());
+
+    h.get_by_role_and_label(Role::Slider, "Exposure")
+        .set_value_accesskit(0.5);
+    h.run_steps(3);
+    assert_eq!(look(&h).exposure, 0.5);
+    assert!(h.state().doc.as_ref().unwrap().settings_changed);
+    shot(&mut h, "look-exposure");
+
+    // Bloom's size and threshold wait for some bloom.
+    let size = h.get_by_role_and_label(Role::Slider, "Bloom size");
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&size).is_disabled());
+    h.get_by_role_and_label(Role::Slider, "Bloom")
+        .set_value_accesskit(0.6);
+    h.run_steps(3);
+    assert_eq!(look(&h).bloom, 0.6);
+    let size = h.get_by_role_and_label(Role::Slider, "Bloom size");
+    assert!(!egui_kittest::kittest::NodeT::accesskit_node(&size).is_disabled());
+    shot(&mut h, "look-bloom");
+
+    // A preset sets everything at once.
+    h.get_by_role_and_label(Role::ComboBox, "Preset").click();
+    h.run_steps(2);
+    h.get_by_label("Warm interior").click();
+    h.run_steps(3);
+    assert_eq!(look(&h), mappie_doc::look::Preset::Warm.look());
+    shot(&mut h, "look-warm");
+
+    // Clouds come with the sun.
+    h.get_by_label("Sun or moon on this level").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Slider, "Clouds")
+        .set_value_accesskit(0.5);
+    h.run_steps(3);
+    assert_eq!(current_level(&h).sun.clouds, 0.5);
+    shot(&mut h, "look-clouds");
+
+    // With the map's lighting off there's no look to set.
+    h.get_by_label("Lighting on").click();
+    h.run_steps(2);
+    let exposure = h.get_by_role_and_label(Role::Slider, "Exposure");
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&exposure).is_disabled());
+}
+
+#[test]
 fn glow_is_set_on_objects_and_terrain_textures() {
     let Some(mut h) = harness() else { return };
     let embers = "res://packs/FA35OB02/textures/objects/Lightsources/Bonfire_Pyres/\

@@ -559,6 +559,18 @@ impl App {
         });
     }
 
+    /// Shows the current level's look (exposure, colour, bloom) as it is
+    /// now, without relighting.
+    pub(crate) fn update_look(&mut self) {
+        let Some(level) = self.doc.as_ref().and_then(|o| o.doc.levels.get(self.level)) else {
+            return;
+        };
+        let rs = &self.render_state;
+        let mut renderer = rs.renderer.write();
+        let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        r.set_look(&level.look);
+    }
+
     /// Brings the renderer up to date after the level's elements change.
     pub(crate) fn refresh(&mut self, changed: Changed) {
         let Some(open) = &mut self.doc else { return };

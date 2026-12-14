@@ -13,6 +13,7 @@ pub mod clip;
 mod color;
 pub mod edit;
 mod import;
+pub mod look;
 pub mod points;
 pub mod portals;
 pub mod resize;
@@ -29,6 +30,7 @@ use std::path::Path;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
+pub use look::Look;
 pub use sun::{Sky, Sun};
 
 pub use color::Color;
@@ -205,6 +207,9 @@ pub struct Level {
     /// Light from the open sky on this level.
     #[serde(skip_serializing_if = "Sky::is_default")]
     pub sky: Sky,
+    /// How the lit level is finished: exposure, colour and bloom.
+    #[serde(skip_serializing_if = "Look::is_default")]
+    pub look: Look,
     /// Dungeondraft level data we don't model yet (roofs, text, water...),
     /// carried along so a later version can still use it.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
