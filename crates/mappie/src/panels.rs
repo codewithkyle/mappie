@@ -645,6 +645,7 @@ impl App {
     fn map_tab(&mut self, ui: &mut egui::Ui) {
         self.about_section(ui);
         self.lighting_section(ui);
+        self.sun_section(ui);
         self.shadow_section(ui);
         self.problems_section(ui);
         self.packs_section(ui);
@@ -742,6 +743,14 @@ impl App {
                 ui.add(egui::Slider::new(&mut lighting.light_height, 0.25..=6.0).step_by(0.05))
                     .labelled_by(label.id);
                 ui.end_row();
+
+                let label = ui.label("Wall height").on_hover_text(
+                    "How tall walls are, in cells, and paths and objects at full height. \
+                     The sun, and lights hung higher, shine over them.",
+                );
+                ui.add(egui::Slider::new(&mut lighting.wall_height, 0.5..=10.0).step_by(0.05))
+                    .labelled_by(label.id);
+                ui.end_row();
             });
         });
         if (*lighting, level.ambient_light) != before {
@@ -750,9 +759,96 @@ impl App {
         }
     }
 
+    /// The current level's sun or moon; edits relight live.
+    fn sun_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        let lit = open.doc.lighting.enabled;
+        let Some(level) = open.doc.levels.get_mut(self.level) else {
+            return;
+        };
+        let sun = &mut level.sun;
+        let before = *sun;
+        theme::section(ui, "Sun and moon");
+        ui.add_enabled_ui(lit, |ui| {
+            ui.checkbox(&mut sun.enabled, "Sun or moon on this level")
+                .on_hover_text(
+                    "Light from the sky on everything open to it. Inside walls \
+                     that close a room off, and in caves, it's covered. For \
+                     moonlight, make it faint and blue.",
+                );
+            ui.add_enabled_ui(sun.enabled, |ui| {
+                theme::form(ui, "sun", |ui| {
+                    let label = ui
+                        .label("Direction")
+                        .on_hover_text("Where it is: 0° is the top of the map, 90° its right");
+                    ui.horizontal(|ui| {
+                        theme::dial(ui, &mut sun.direction, "Sun or moon direction");
+                        ui.add(
+                            egui::DragValue::new(&mut sun.direction)
+                                .range(0.0..=360.0)
+                                .speed(1.0)
+                                .max_decimals(0)
+                                .suffix("°"),
+                        )
+                        .labelled_by(label.id);
+                    });
+                    ui.end_row();
+
+                    let label = ui
+                        .label("Angle")
+                        .on_hover_text("How high it is: lower, and shadows grow longer");
+                    ui.add(
+                        egui::Slider::new(&mut sun.angle, mappie_doc::sun::MIN_ANGLE..=90.0)
+                            .max_decimals(0)
+                            .suffix("°"),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+
+                    let label = ui.label("Intensity");
+                    ui.add(egui::Slider::new(&mut sun.intensity, 0.0..=3.0))
+                        .labelled_by(label.id);
+                    ui.end_row();
+
+                    ui.label("Color");
+                    let c = sun.color;
+                    let mut rgb = [c.r, c.g, c.b];
+                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                        sun.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                    }
+                    ui.end_row();
+
+                    let label = ui
+                        .label("Softness")
+                        .on_hover_text("How soft its shadows' edges are");
+                    ui.add(egui::Slider::new(&mut sun.softness, 0.0..=10.0).max_decimals(1))
+                        .labelled_by(label.id);
+                    ui.end_row();
+                });
+            });
+        });
+        if *sun != before {
+            sun.direction = sun.direction.rem_euclid(360.0);
+            open.settings_changed = true;
+            // Object shadows follow the sun.
+            let moved = (sun.enabled, sun.direction, sun.angle)
+                != (before.enabled, before.direction, before.angle);
+            self.refresh(crate::select::Changed {
+                geometry: moved,
+                lighting: true,
+                ..Default::default()
+            });
+        }
+    }
+
     /// Map-wide object shadow settings; edits re-render live.
     fn shadow_section(&mut self, ui: &mut egui::Ui) {
         let Some(open) = &mut self.doc else { return };
+        let sun = open
+            .doc
+            .levels
+            .get(self.level)
+            .is_some_and(|l| l.sun.enabled);
         let shadow = &mut open.doc.object_shadows;
         let before = *shadow;
         theme::section(ui, "Object shadows");
@@ -798,15 +894,22 @@ impl App {
                 // The sliders round what they're given just by showing it,
                 // which mustn't count as changing the shadow.
                 let shown = (distance.round(), angle.round());
-                ui.label("Distance");
+                let label = ui.label("Distance");
+                if sun {
+                    label.on_hover_text(
+                        "With the sun at 45°; lower, shadows reach further, away from the sun",
+                    );
+                }
                 ui.add(egui::Slider::new(&mut distance, 0.0..=128.0).integer());
                 ui.end_row();
                 ui.label("Angle");
-                ui.add(
+                ui.add_enabled(
+                    !sun,
                     egui::Slider::new(&mut angle, -180.0..=180.0)
                         .max_decimals(0)
                         .suffix("°"),
-                );
+                )
+                .on_disabled_hover_text("Shadows fall away from the sun or moon on this level");
                 ui.end_row();
                 if (distance.round(), angle.round()) != shown {
                     shadow.offset = glam::Vec2::from_angle(angle.to_radians()) * distance;

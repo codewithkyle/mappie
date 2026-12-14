@@ -47,6 +47,14 @@ fn sdf_smooth(p: vec2<f32>) -> f32 {
     return sdf_class_smooth(0u, p);
 }
 
+/// Distance from `p`, `z` texels up, to the nearest full occluder in 3D:
+/// across the floor to its outline and up to its top, at
+/// `grid.wall_height`; 0 inside one. `blend` as in `visibility`.
+fn sdf_full_3d(p: vec2<f32>, z: f32, blend: bool) -> f32 {
+    let across = select(sdf_at(p), sdf_smooth(p), blend) - 0.5;
+    return length(max(vec2(across, z - grid.wall_height), vec2(0.0)));
+}
+
 /// Height of the top of the lower-than-full occluder `p` is in, in texels;
 /// 0 on open floor.
 fn low_top(p: vec2<f32>) -> f32 {

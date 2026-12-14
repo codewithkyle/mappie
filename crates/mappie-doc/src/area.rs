@@ -629,7 +629,7 @@ impl Mask {
 /// Squared distance from each sample to the nearest sample where
 /// `inside` is `want`, in samples (Felzenszwalb and Huttenlocher's
 /// distance transform: columns, then rows).
-fn squared_distance(inside: &[bool], w: usize, h: usize, want: bool) -> Vec<f32> {
+pub(crate) fn squared_distance(inside: &[bool], w: usize, h: usize, want: bool) -> Vec<f32> {
     let mut grid: Vec<f32> = inside
         .iter()
         .map(|&i| if i == want { 0.0 } else { FAR })

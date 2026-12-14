@@ -45,11 +45,40 @@ fn recolor(s: vec4<f32>, custom: vec4<f32>, rule: vec4<f32>) -> vec4<f32> {
     return vec4(mix(c, tinted, custom.a) * s.a, s.a);
 }
 
+/// Samples along a drop shadow smeared away from the sun.
+const SMEAR_TAPS: i32 = 16;
+
+/// A blurred silhouette smeared by `smear` (texture coordinates): the most
+/// of it anywhere from `uv` back along the smear, fading a little towards
+/// the far end the way a shadow's tip softens.
+fn smeared(uv: vec2<f32>, smear: vec2<f32>) -> f32 {
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    var a = 0.0;
+    for (var i = 0; i <= SMEAR_TAPS; i++) {
+        let s = f32(i) / f32(SMEAR_TAPS);
+        let q = uv - smear * s;
+        var here = textureSampleGrad(tex, samp, q, dx, dy).a;
+        // Clamped sampling would repeat the edge past the texture.
+        if any(q < vec2(0.0)) || any(q > vec2(1.0)) {
+            here = 0.0;
+        }
+        a = max(a, here * (1.0 - 0.3 * s));
+    }
+    return a;
+}
+
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
+    // Sampled before branching, where derivatives are still defined.
+    let sample = textureSample(tex, samp, v.uv);
+    // A drop shadow cast by the sun (`SceneMesh::smeared_shadow`) has its
+    // smear in `rule` and no recolor.
+    if v.rule.w > 0.5 {
+        return smeared(v.uv, v.rule.xy) * v.color;
+    }
     // Texture and tint are both premultiplied.
-    let s = recolor(textureSample(tex, samp, v.uv), v.recolor, v.rule);
-    return s * v.color;
+    return recolor(sample, v.recolor, v.rule) * v.color;
 }
 
 /// Light-blocking coverage, for the lighting's occluder mask: red is the
@@ -60,5 +89,15 @@ fn fs_mask(v: VsOut) -> @location(0) vec4<f32> {
     if textureSample(tex, samp, v.uv).a * v.color.a < 0.5 {
         discard;
     }
-    return vec4(v.color.r / v.color.a, 1.0, 1.0, 1.0);
+    return vec4(v.color.r / v.color.a, 0.0, 0.0, 1.0);
+}
+
+/// Where the sky is covered, for sunlight: the occluder mask's green
+/// (`mesh::COVERED`), kept where it overlaps occluders.
+@fragment
+fn fs_covered(v: VsOut) -> @location(0) vec4<f32> {
+    if v.color.a < 0.5 {
+        discard;
+    }
+    return vec4(0.0, v.color.g / v.color.a, 0.0, 1.0);
 }

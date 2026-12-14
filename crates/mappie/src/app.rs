@@ -879,13 +879,29 @@ impl App {
             let summary = export::summary(&file, &options);
             (file, summary)
         });
+        // A tabletop picture not baked still has the sun in it, lit apart
+        // from the map as shown, which is put back afterwards.
+        let picture_doc = (format == export::Format::Vtt)
+            .then(|| {
+                mappie_render::vtt::picture_lighting(&open.doc, self.level, &settings.vtt_options())
+            })
+            .flatten()
+            .filter(|d| matches!(d, std::borrow::Cow::Owned(_)));
+        let mut view = settings.view();
+        if let Some(doc) = &picture_doc {
+            r.relight_with(&rs.device, &rs.queue, doc, self.level, &self.assets, false);
+            view.show_lighting = true;
+        }
         let drawn = r.render_image(
             &rs.device,
             &rs.queue,
             &settings.camera(grid),
             settings.size(grid),
-            &settings.view(),
+            &view,
         );
+        if picture_doc.is_some() {
+            r.relight(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+        }
         drop(renderer);
         match drawn {
             Ok(image) => {

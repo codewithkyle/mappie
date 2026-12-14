@@ -81,7 +81,15 @@ struct GridUniform {
     cascade_count: u32,
     standard_height: f32,
     low_occluders: u32,
-    _pad: [u32; 2],
+    wall_height: f32,
+    sun_on: u32,
+    sun_dir: [f32; 2],
+    sun_slope: f32,
+    sun_soft: f32,
+    sun_color: [f32; 3],
+    sun_step: f32,
+    sun_covered: f32,
+    _pad: [u32; 3],
 }
 
 /// Occluder distance fields: full height, then lower ones at least ¾, ½
@@ -353,6 +361,7 @@ impl LightBaker {
                     StorageTexture,
                     StorageTexture,
                     ro,
+                    Texture,
                 ],
                 &["main"],
             ),
@@ -471,8 +480,10 @@ impl LightBaker {
     }
 
     /// Encodes the passes that light `level`. `albedo` is the map's colors
-    /// and `mask` its occluders (red > 0.5), both rendered over `grid`.
-    /// Returns the light texture to multiply the map by.
+    /// and `mask` its occluders (red > 0.5) and where the sky is covered
+    /// (green > 0.5), both rendered over `grid`. Covered, there's no sun,
+    /// or all of it unless `covered`. Returns the light texture to multiply
+    /// the map by.
     #[allow(clippy::too_many_arguments)]
     pub fn bake(
         &mut self,
@@ -486,6 +497,7 @@ impl LightBaker {
         settings: &Lighting,
         albedo: &wgpu::TextureView,
         mask: &wgpu::TextureView,
+        covered: bool,
     ) -> wgpu::TextureView {
         let (cookies, layers) = self.cookies(device, queue, assets, level);
         let mut lights: Vec<GpuLight> = level
@@ -512,6 +524,8 @@ impl LightBaker {
             lights.push(bytemuck::Zeroable::zeroed());
         }
         let [ar, ag, ab, _] = level.ambient_light.to_f32();
+        let sun = &level.sun;
+        let [sr, sg, sb, _] = sun.color.to_f32();
         let base = GridUniform {
             size: grid.size.into(),
             texel: grid.texel,
@@ -524,7 +538,16 @@ impl LightBaker {
             cascade_count: grid.cascades,
             standard_height: mappie_doc::STANDARD_LIGHT_HEIGHT * cell_size / grid.texel,
             low_occluders: u32::from(crate::mesh::has_low_occluders(level)),
-            _pad: [0; 2],
+            wall_height: settings.wall_height * cell_size / grid.texel,
+            sun_on: u32::from(sun.enabled && sun.intensity > 0.0),
+            sun_dir: sun.toward().into(),
+            // Straight up, rays clear everything at once.
+            sun_slope: sun.elevation().tan().min(1e4),
+            sun_soft: sun.softness.clamp(0.0, 45.0).to_radians().tan(),
+            sun_color: [sr, sg, sb].map(|c| c * sun.intensity),
+            sun_step: sun.elevation().cos(),
+            sun_covered: if covered { 0.0 } else { 1.0 },
+            _pad: [0; 3],
         };
         let uniform = |pass_arg: u32| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -660,6 +683,7 @@ impl LightBaker {
                     wgpu::BindingResource::TextureView(&view(&direct)),
                     wgpu::BindingResource::TextureView(&view(&surface)),
                     one_way_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(mask),
                 ],
             ),
             &[],

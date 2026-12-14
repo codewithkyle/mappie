@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, RichText};
 use mappie_assets::AssetLibrary;
+use mappie_doc::sun::TimeOfDay;
 use mappie_doc::{Document, Terrain};
 
 use crate::app::{App, Pending};
@@ -34,6 +35,8 @@ pub struct NewMap {
     pub width: u32,
     pub height: u32,
     pub ground: Ground,
+    /// How it's lit to start with: the sun or moon and the ambient light.
+    pub time: TimeOfDay,
 }
 
 impl Default for NewMap {
@@ -42,6 +45,7 @@ impl Default for NewMap {
             width: 20,
             height: 20,
             ground: Ground::default(),
+            time: TimeOfDay::default(),
         }
     }
 }
@@ -58,6 +62,20 @@ impl NewMap {
                 );
                 ui.end_row();
             }
+            let label = ui.label("Time of day").on_hover_text(
+                "How it's lit: the sun or moon and the light in the shade. \
+                 Change either later on the Map page.",
+            );
+            egui::ComboBox::from_id_salt("time of day")
+                .selected_text(self.time.name())
+                .show_ui(ui, |ui| {
+                    for t in TimeOfDay::ALL {
+                        ui.selectable_value(&mut self.time, t, t.name());
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            ui.end_row();
         });
         theme::section(ui, "Ground");
         ui.horizontal(|ui| {
@@ -94,6 +112,7 @@ impl NewMap {
 
     fn document(&self, assets: &AssetLibrary) -> Document {
         let mut doc = Document::new(self.width, self.height);
+        self.time.apply(&mut doc.levels[0]);
         let texture = match self.ground {
             Ground::None => return doc,
             Ground::Texture(i) if has_ground(assets) => Some(STARTING_TEXTURES[i].to_owned()),

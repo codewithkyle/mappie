@@ -1842,9 +1842,47 @@ fn a_new_map_starts_untitled_and_clean() {
     );
     assert!(open.report.failed.is_empty(), "{:?}", open.report.failed);
     assert_eq!(app.title_for_tests(), "Untitled — Mappie");
+    // It starts in daylight.
+    let level = &open.doc.levels[0];
+    let mut day = mappie_doc::Level::default();
+    mappie_doc::sun::TimeOfDay::Day.apply(&mut day);
+    assert!(level.sun.enabled);
+    assert_eq!(
+        (level.sun, level.ambient_light),
+        (day.sun, day.ambient_light)
+    );
     assert!(!app.is_dirty());
     assert!(h.query_by_label("Unsaved changes").is_none());
     shot(&mut h, "new-map-created");
+}
+
+#[test]
+fn a_new_map_can_start_at_night() {
+    let Some(mut h) = bare_app() else { return };
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Time of day")
+        .click();
+    h.run_steps(2);
+    h.get_by_label("Moonlight").click();
+    h.run_steps(2);
+    shot(&mut h, "new-map-moonlight");
+    button(&mut h, "Create");
+    h.run_steps(3);
+    let level = &h.state().doc.as_ref().unwrap().doc.levels[0];
+    assert!(level.sun.enabled, "the moon is up");
+    assert!(level.sun.intensity < 0.5);
+    let dark = |c: mappie_doc::Color| c.r < 60 && c.g < 60 && c.b < 80;
+    assert!(dark(level.ambient_light), "{:?}", level.ambient_light);
+
+    h.state_mut().new_map.time = mappie_doc::sun::TimeOfDay::NoMoon;
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    h.run_steps(3);
+    let level = &h.state().doc.as_ref().unwrap().doc.levels[0];
+    assert!(!level.sun.enabled);
+    assert!(dark(level.ambient_light));
 }
 
 #[test]
@@ -3759,4 +3797,96 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     assert_eq!(light_of(&h).height, None);
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(object_of(&h).height, Height::Full);
+}
+
+#[test]
+fn the_sun_is_set_on_the_map_page() {
+    let Some(mut h) = harness() else { return };
+    // A small map with a walled room and crates outside, in daylight shade.
+    let outpost = current_level(&h);
+    let crate_art = outpost
+        .objects
+        .iter()
+        .find(|o| o.texture.contains("Crate"))
+        .expect("a crate")
+        .texture
+        .clone();
+    let mut wall = outpost.walls[0].clone();
+    let mut doc = mappie_doc::Document::new(14, 10);
+    let cell = doc.grid.cell_size;
+    let level = &mut doc.levels[0];
+    level.terrain = Some(mappie_doc::Terrain::new(
+        &doc.grid,
+        vec![Some(crate::terrain::STARTING_TEXTURES[1].to_owned())],
+    ));
+    level.ambient_light = mappie_doc::Color::rgba(110, 118, 140, 255);
+    wall.id = 1;
+    wall.closed = true;
+    wall.points = [(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0)]
+        .map(|(x, y)| Vec2::new(x, y) * cell)
+        .to_vec();
+    level.walls = vec![wall];
+    level.portals.clear();
+    for (i, x) in [9.5_f32, 11.0].into_iter().enumerate() {
+        level.objects.push(mappie_doc::Object {
+            id: 2 + i as u64,
+            transform: mappie_doc::Transform {
+                position: Vec2::new(x, 5.0) * cell,
+                ..Default::default()
+            },
+            mirror: false,
+            texture: crate_art.clone(),
+            layer: 100,
+            shadow: true,
+            blocks: if i == 0 {
+                Blocks::LightAndVision
+            } else {
+                Blocks::None
+            },
+            custom_color: None,
+            height: mappie_doc::Height::Half,
+        });
+    }
+    doc.next_id = 4;
+    h.state_mut().show_document(doc, None, Vec::new());
+    h.run_steps(3);
+    let sun = |h: &Harness<App>| current_level(h).sun;
+    h.get_by_label("Map").click();
+    h.run_steps(2);
+    assert!(!sun(&h).enabled);
+    shot(&mut h, "sun-off");
+
+    h.get_by_label("Sun or moon on this level").click();
+    h.run_steps(3);
+    assert!(sun(&h).enabled);
+    assert!(h.state().doc.as_ref().unwrap().settings_changed);
+    shot(&mut h, "sun-on");
+
+    // From the east, lower: shadows fall west, longer.
+    h.get_by_role_and_label(Role::SpinButton, "Direction")
+        .set_value_accesskit(90.0);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Slider, "Angle")
+        .set_value_accesskit(25.0);
+    h.run_steps(3);
+    assert_eq!((sun(&h).direction, sun(&h).angle), (90.0, 25.0));
+    shot(&mut h, "sun-east-low");
+
+    h.get_by_role_and_label(Role::Slider, "Intensity")
+        .set_value_accesskit(0.6);
+    h.get_by_role_and_label(Role::Slider, "Wall height")
+        .set_value_accesskit(4.0);
+    h.run_steps(3);
+    assert_eq!(sun(&h).intensity, 0.6);
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().doc.lighting.wall_height,
+        4.0
+    );
+    shot(&mut h, "sun-east-low-tall-walls");
+
+    // With the map's lighting off there's no sun to set.
+    h.get_by_label("Lighting on").click();
+    h.run_steps(2);
+    let toggle = h.get_by_label("Sun or moon on this level");
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&toggle).is_disabled());
 }

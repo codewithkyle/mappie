@@ -18,13 +18,16 @@ mod seal;
 
 pub use seal::{Gap, NEAR, SNAP};
 
+use std::borrow::Cow;
+
 use glam::{UVec2, Vec2};
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::edit::{ElementRef, Kind};
 use mappie_doc::vtt::{self, Line, Point, Uvtt};
 use mappie_doc::{
-    BlockedSide, Blocks, DropShadow, Grid, Height, Level, Lighting, Object, Portal, Wall, area,
+    BlockedSide, Blocks, Color, Document, DropShadow, Grid, Height, Level, Lighting, Object,
+    Portal, Wall, area,
 };
 
 use crate::mesh::{self, path_centerline};
@@ -114,18 +117,39 @@ pub fn build<'a>(
     let lit = lighting.enabled;
     file.environment.baked_lighting = options.baked_lighting && lit;
     if lit {
+        let sun = &level.sun;
         file.environment.ambient_light = vtt::hex(level.ambient_light);
+        if sun.enabled && !options.baked_lighting {
+            // The picture shows sunlit ground at its own colours
+            // ([`picture_lighting`]): the light there is the ambient
+            // light and the sun together.
+            file.environment.ambient_light = vtt::hex(sunlit(level));
+        }
         file.environment.lighting = Some(vtt::LightingSettings {
             light_size: vtt::round((lighting.light_size / cell) as f64),
             bounce: vtt::round(lighting.bounce as f64),
             bounce_reach: vtt::round((lighting.bounce_reach / cell) as f64),
             light_height: vtt::round(lighting.light_height as f64),
+            wall_height: vtt::round(lighting.wall_height as f64),
+            sun: sun.enabled.then(|| vtt::SunSettings {
+                direction: vtt::round(sun.direction as f64),
+                angle: vtt::round(sun.elevation().to_degrees() as f64),
+                color: vtt::hex(sun.color),
+                intensity: vtt::round(sun.intensity as f64),
+            }),
         });
     }
     if mesh::casts_shadows(shadows) {
         file.environment.object_shadows = Some(vtt::ShadowSettings {
             color: vtt::hex(shadows.color),
-            offset: Point::cells(shadows.offset, cell),
+            offset: Point::cells(
+                if level.sun.enabled {
+                    mesh::sun_shadow_offset(shadows, &level.sun)
+                } else {
+                    shadows.offset
+                },
+                cell,
+            ),
             blur: vtt::round((shadows.blur.max(0.0) / cell) as f64),
         });
     }
@@ -195,6 +219,65 @@ pub fn build<'a>(
         }));
     }
     Export { file, sealed, gaps }
+}
+
+/// How bright sunlit ground is on `level`: its ambient light plus the
+/// sun, as lights add up (in sRGB-encoded terms), at most white.
+fn sunlit(level: &Level) -> Color {
+    let [ar, ag, ab, _] = level.ambient_light.to_f32();
+    let [sr, sg, sb, _] = level.sun.color.to_f32();
+    let i = level.sun.intensity.max(0.0);
+    let byte = |a: f32, s: f32| ((a + s * i).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color::rgba(byte(ar, sr), byte(ag, sg), byte(ab, sb), 255)
+}
+
+/// How a tabletop file's picture of `doc`'s level `level` is lit: `None`
+/// for not at all, or the document to light it with. Baked, that's `doc`
+/// itself. Otherwise the sun's shadows are still baked in, as no tabletop
+/// app has a sun: the level without its lights, with the ambient light and
+/// the sun scaled so sunlit ground shows at its own colours (the file's
+/// ambient light is then how bright that is, see [`build`]) and its
+/// shadows darker by as much as they are on the map. Light it with
+/// [`crate::Renderer::relight_with`] and `covered` false: indoors stays as
+/// bright as sunlit ground, since the app's own lights can only reveal the
+/// picture, not brighten it.
+pub fn picture_lighting<'a>(
+    doc: &'a Document,
+    level: usize,
+    options: &Options,
+) -> Option<Cow<'a, Document>> {
+    let lit = doc.lighting.enabled;
+    let l = doc.levels.get(level)?;
+    if !lit {
+        return None;
+    }
+    if options.baked_lighting {
+        return Some(Cow::Borrowed(doc));
+    }
+    if !l.sun.enabled {
+        return None;
+    }
+    let mut doc = doc.clone();
+    let l = &mut doc.levels[level];
+    l.lights.clear();
+    let [ar, ag, ab, _] = l.ambient_light.to_f32();
+    let [sr, sg, sb, _] = l.sun.color.to_f32();
+    let i = l.sun.intensity.max(0.0);
+    let (mut ambient, mut sun) = ([0u8; 3], [0u8; 3]);
+    for (c, (a, s)) in [(ar, sr), (ag, sg), (ab, sb)].into_iter().enumerate() {
+        let total = a + s * i;
+        let (a, s) = if total > 0.0 {
+            (a / total, s * i / total)
+        } else {
+            (1.0, 0.0)
+        };
+        ambient[c] = (a * 255.0).round() as u8;
+        sun[c] = (s * 255.0).round() as u8;
+    }
+    l.ambient_light = Color::rgba(ambient[0], ambient[1], ambient[2], 255);
+    l.sun.color = Color::rgba(sun[0], sun[1], sun[2], 255);
+    l.sun.intensity = 1.0;
+    Some(Cow::Owned(doc))
 }
 
 /// Where things that block only vision are, as lines in world space, for
@@ -1141,7 +1224,7 @@ mod tests {
         // How high each light hangs, and the map's.
         let heights: Vec<Option<f64>> = f.lights.iter().map(|l| l.height).collect();
         assert_eq!(heights, [Some(2.0), Some(3.0)]);
-        assert_eq!(f.environment.lighting.unwrap().light_height, 2.0);
+        assert_eq!(f.environment.lighting.as_ref().unwrap().light_height, 2.0);
         let mut json = Vec::new();
         f.write(&mut json).unwrap();
         let json = String::from_utf8(json).unwrap();
@@ -1149,6 +1232,91 @@ mod tests {
             json.contains(r#""low_line_of_sight":[{"height":0.75,"line":[{"x":1.0,"y":1.0}"#),
             "{json}"
         );
+    }
+
+    #[test]
+    fn the_sun_is_in_the_picture_and_described_alongside() {
+        let mut level = Level {
+            ambient_light: Color::rgba(0x40, 0x50, 0x60, 0xff),
+            ..Default::default()
+        };
+        level.sun = mappie_doc::Sun {
+            enabled: true,
+            direction: 270.0,
+            angle: 45.0,
+            intensity: 0.5,
+            color: Color::rgba(0xff, 0xee, 0xcc, 0xff),
+            softness: 1.5,
+        };
+        let shadows = DropShadow {
+            offset: Vec2::new(0.0, 25.6),
+            ..Default::default()
+        };
+        let mut doc = Document::new(10, 8);
+        doc.levels[0] = level.clone();
+        let lighting = Lighting::default();
+        let make = |level: &Level, options: &Options| {
+            build(level, &grid(), &lighting, &shadows, options, |_| None).file
+        };
+
+        // Not baked: the picture is lit by the sun alone, scaled so sunlit
+        // ground is white (its own colours), and the file's ambient light is
+        // how bright that ground is: ambient plus half the sun.
+        let options = Options::default();
+        let f = make(&level, &options);
+        assert!(!f.environment.baked_lighting);
+        assert_eq!(f.environment.ambient_light, "ffc0c7c6");
+        let settings = f.environment.lighting.as_ref().unwrap();
+        assert_eq!(settings.wall_height, 2.5);
+        assert_eq!(
+            settings.sun,
+            Some(vtt::SunSettings {
+                direction: 270.0,
+                angle: 45.0,
+                color: "ffffeecc".into(),
+                intensity: 0.5,
+            })
+        );
+        // Object shadows point away from the sun, as long as at 45°.
+        let offset = f.environment.object_shadows.as_ref().unwrap().offset;
+        assert_eq!(offset, Point { x: 0.1, y: 0.0 });
+        let Some(Cow::Owned(lit)) = picture_lighting(&doc, 0, &options) else {
+            panic!("the sun is baked in");
+        };
+        let l = &lit.levels[0];
+        assert!(l.lights.is_empty());
+        let [ar, ag, ab, _] = l.ambient_light.to_array();
+        let [sr, sg, sb, _] = l.sun.color.to_array();
+        assert_eq!(l.sun.intensity, 1.0);
+        for sum in [
+            ar as u32 + sr as u32,
+            ag as u32 + sg as u32,
+            ab as u32 + sb as u32,
+        ] {
+            assert!(
+                (254..=256).contains(&sum),
+                "{:?}",
+                (l.ambient_light, l.sun.color)
+            );
+        }
+
+        // Baked, everything is, as on the map.
+        let baked = Options {
+            baked_lighting: true,
+            ..Default::default()
+        };
+        assert_eq!(make(&level, &baked).environment.ambient_light, "ff405060");
+        assert!(matches!(
+            picture_lighting(&doc, 0, &baked),
+            Some(Cow::Borrowed(_))
+        ));
+        // Without the sun nothing's in an unbaked picture.
+        doc.levels[0].sun.enabled = false;
+        assert!(picture_lighting(&doc, 0, &options).is_none());
+        level.sun.enabled = false;
+        let f = make(&level, &options);
+        assert_eq!(f.environment.ambient_light, "ff405060");
+        assert_eq!(f.environment.lighting.unwrap().sun, None);
     }
 
     #[test]
@@ -1211,6 +1379,8 @@ mod tests {
                 bounce: 2.0,
                 bounce_reach: 1.5,
                 light_height: 1.5,
+                wall_height: 2.5,
+                sun: None,
             })
         );
         assert_eq!(

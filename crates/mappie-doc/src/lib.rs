@@ -17,6 +17,7 @@ pub mod points;
 pub mod portals;
 pub mod resize;
 pub mod rooms;
+pub mod sun;
 pub mod terrain;
 mod tiles;
 pub mod vtt;
@@ -27,6 +28,8 @@ use std::path::Path;
 
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
+
+pub use sun::Sun;
 
 pub use color::Color;
 pub use import::import_dungeondraft;
@@ -118,6 +121,9 @@ pub struct Lighting {
     /// higher a light, the shorter the shadows of what blocks light at less
     /// than full height ([`Height`]).
     pub light_height: f32,
+    /// How tall walls, and paths and objects at [`Height::Full`], are in
+    /// cells. Only the sun and lights hung above them see over them.
+    pub wall_height: f32,
 }
 
 impl Lighting {
@@ -136,6 +142,7 @@ impl Default for Lighting {
             bounce_reach: 384.0,
             brightness: 1.0,
             light_height: STANDARD_LIGHT_HEIGHT,
+            wall_height: DEFAULT_WALL_HEIGHT,
         }
     }
 }
@@ -192,6 +199,9 @@ pub struct Level {
     pub paths: Vec<PathElement>,
     pub objects: Vec<Object>,
     pub lights: Vec<Light>,
+    /// Sunlight on this level.
+    #[serde(skip_serializing_if = "Sun::is_default")]
+    pub sun: Sun,
     /// Dungeondraft level data we don't model yet (roofs, text, water...),
     /// carried along so a later version can still use it.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
@@ -464,11 +474,15 @@ impl Blocks {
 /// it.
 pub const STANDARD_LIGHT_HEIGHT: f32 = 1.5;
 
-/// How tall a path or object that blocks light is. Full blocks light
-/// completely, as everything does in Dungeondraft. The others are ¾, ½ and
-/// ¼ of [`STANDARD_LIGHT_HEIGHT`], whatever height the map's lights hang
-/// at: their shadows end, shorter the lower they are and the higher the
-/// light, and bounced light passes over them.
+/// How tall walls are on a new map, in cells (about 12 feet).
+pub const DEFAULT_WALL_HEIGHT: f32 = 2.5;
+
+/// How tall a path or object that blocks light is. Full is as tall as the
+/// walls ([`Lighting::wall_height`]), which blocks light completely, as
+/// everything does in Dungeondraft, unless it's hung higher or it's the
+/// sun. The others are ¾, ½ and ¼ of [`STANDARD_LIGHT_HEIGHT`], whatever
+/// height the map's lights hang at: their shadows end, shorter the lower
+/// they are and the higher the light, and bounced light passes over them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Height {
@@ -971,6 +985,23 @@ mod tests {
 
     /// Heights are full, and lights hang at the map's height, unless told
     /// otherwise; only what's been changed is written.
+    #[test]
+    fn the_sun_and_wall_height_are_saved_and_older_maps_have_neither() {
+        let lighting: Lighting = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(lighting.wall_height, DEFAULT_WALL_HEIGHT);
+        let mut level = Level::default();
+        assert!(serde_json::to_value(&level).unwrap().get("sun").is_none());
+        level.sun.enabled = true;
+        level.sun.direction = 120.0;
+        let json = serde_json::to_value(&level).unwrap();
+        assert_eq!(json["sun"]["direction"], 120.0);
+        let back: Level = serde_json::from_value(json).unwrap();
+        assert_eq!(back.sun, level.sun);
+        let older: Level = serde_json::from_str(r#"{"id": 1}"#).unwrap();
+        assert_eq!(older.sun, Sun::default());
+        assert!(!older.sun.enabled);
+    }
+
     #[test]
     fn heights_are_written_only_when_changed() {
         let mut o = object("crate");

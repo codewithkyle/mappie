@@ -96,6 +96,13 @@ pub fn shadow_kind(shadow: &DropShadow) -> TextureKind {
     TextureKind::Shadow(shadow.blur.max(0.0).round() as u32)
 }
 
+/// Where an object's drop shadow reaches under `sun`, from the object:
+/// away from the sun, as far as `shadow`'s offset with the sun at 45°, and
+/// further the lower it is.
+pub fn sun_shadow_offset(shadow: &DropShadow, sun: &mappie_doc::Sun) -> Vec2 {
+    -sun.toward() * sun.shadow_length(shadow.offset.length())
+}
+
 /// Whether `shadow` shows at all.
 pub fn casts_shadows(shadow: &DropShadow) -> bool {
     shadow.enabled && shadow.color.to_f32()[3] > 0.0
@@ -173,12 +180,25 @@ pub fn build_level_parts(
                 let TextureKind::Shadow(pad) = kind else {
                     unreachable!()
                 };
-                let t = Transform {
-                    position: o.transform.position + shadow.offset,
-                    ..o.transform
-                };
                 let half = size(&o.texture) * 0.5 + pad as f32;
-                mesh.quad(kind, &o.texture, &t, half, o.mirror, shadow.color);
+                if level.sun.enabled {
+                    let cast = sun_shadow_offset(shadow, &level.sun);
+                    mesh.smeared_shadow(
+                        kind,
+                        &o.texture,
+                        &o.transform,
+                        half,
+                        o.mirror,
+                        cast,
+                        shadow.color,
+                    );
+                } else {
+                    let t = Transform {
+                        position: o.transform.position + shadow.offset,
+                        ..o.transform
+                    };
+                    mesh.quad(kind, &o.texture, &t, half, o.mirror, shadow.color);
+                }
             }
             Item::Object(o) => {
                 let half = size(&o.texture) * 0.5;
@@ -264,7 +284,22 @@ pub fn has_low_occluders(level: &Level) -> bool {
 /// overlap.
 pub fn occluder_color(height: Height) -> Color {
     let red = height.fraction().map_or(255, |f| (f * 255.0).round() as u8);
-    Color::rgba(red, 255, 255, 255)
+    Color::rgba(red, 0, 0, 255)
+}
+
+/// What a covered area writes to the occluder mask (green): no sunlight
+/// falls there.
+pub const COVERED: Color = Color::rgba(0, 255, 0, 255);
+
+/// `covered` (from [`mappie_doc::sun::covered`]) as filled shapes for the
+/// occluder mask's green ([`COVERED`]): no sunlight falls there.
+pub fn build_covered(covered: &mappie_doc::area::Mask, cell_size: f32) -> SceneMesh {
+    let mut mesh = SceneMesh::default();
+    let loops = covered.outlines(cell_size);
+    for (outer, holes) in nest(&loops) {
+        filled(&mut mesh, WHITE, outer, &holes, Vec2::ONE, COVERED);
+    }
+    mesh
 }
 
 /// Walls and paths that stop light one way, as lines in world space whose
@@ -642,6 +677,67 @@ impl SceneMesh {
                 pos: apply(t, corner * half).into(),
                 uv: [u, uv.y],
                 color,
+                ..Default::default()
+            });
+        }
+        self.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        self.end();
+    }
+
+    /// A drop shadow cast along `cast` (world units) from an object with
+    /// transform `t`: its blurred silhouette (`half` the padded size)
+    /// smeared from under the object to `cast` away. The quad covers the
+    /// whole smear; the shader takes the most of the silhouette along it
+    /// (`Vertex::rule`, see `fs_main`).
+    #[allow(clippy::too_many_arguments)]
+    fn smeared_shadow(
+        &mut self,
+        kind: TextureKind,
+        texture: &str,
+        t: &Transform,
+        half: Vec2,
+        mirror: bool,
+        cast: Vec2,
+        tint: Color,
+    ) {
+        let scale = Vec2::new(
+            if t.scale.x.abs() > 1e-6 {
+                t.scale.x
+            } else {
+                1e-6
+            },
+            if t.scale.y.abs() > 1e-6 {
+                t.scale.y
+            } else {
+                1e-6
+            },
+        );
+        // The smear in the object's own units, and as texture coordinates.
+        let local = rotate(cast, -t.rotation) / scale;
+        let mut smear = local / (2.0 * half);
+        if mirror {
+            smear.x = -smear.x;
+        }
+        let lo = -half + local.min(Vec2::ZERO);
+        let hi = half + local.max(Vec2::ZERO);
+        self.begin(kind, texture, Wrap::Clamp);
+        let base = self.vertices.len() as u32;
+        let color = premultiplied(tint);
+        for corner in [
+            Vec2::new(lo.x, lo.y),
+            Vec2::new(hi.x, lo.y),
+            Vec2::new(hi.x, hi.y),
+            Vec2::new(lo.x, hi.y),
+        ] {
+            let mut uv = (corner / half + 1.0) * 0.5;
+            if mirror {
+                uv.x = 1.0 - uv.x;
+            }
+            self.vertices.push(Vertex {
+                pos: apply(t, corner).into(),
+                uv: uv.into(),
+                color,
+                rule: [smear.x, smear.y, 0.0, 1.0],
                 ..Default::default()
             });
         }
@@ -1224,6 +1320,63 @@ mod tests {
             ..shadow
         };
         assert_eq!(build_level(&level, &off, |_| None).batches.len(), 3);
+    }
+
+    #[test]
+    fn shadows_smear_away_from_the_sun() {
+        let mut a = object("a", 100, 0.0);
+        a.shadow = true;
+        // Turned a quarter: its own x runs down the map.
+        a.transform.rotation = std::f32::consts::FRAC_PI_2;
+        let mut level = Level {
+            objects: vec![a],
+            ..Default::default()
+        };
+        level.sun.enabled = true;
+        level.sun.direction = 270.0;
+        level.sun.angle = 45.0;
+        let shadow = DropShadow {
+            enabled: true,
+            color: Color::rgba(0, 0, 0, 128),
+            offset: Vec2::new(0.0, 30.0),
+            blur: 20.0,
+        };
+        let mesh = build_level(&level, &shadow, |_| Some(UVec2::new(100, 50)));
+        assert_eq!(mesh.batches[0].kind, TextureKind::Shadow(20));
+        let quad = &mesh.vertices[..4];
+        // The sun's in the west, so the shadow runs 30 east (as far as the
+        // offset at 45°): the quad covers the silhouette (padded 20) from
+        // under the object to there. Turned, its 50 high is across the map.
+        let xs: Vec<f32> = quad.iter().map(|v| v.pos[0]).collect();
+        let (lo, hi) = (
+            xs.iter().copied().fold(f32::MAX, f32::min),
+            xs.iter().copied().fold(f32::MIN, f32::max),
+        );
+        assert!(
+            (lo + 45.0).abs() < 1e-3 && (hi - 75.0).abs() < 1e-3,
+            "{xs:?}"
+        );
+        // The smear, in the texture's coordinates: the object's own -y,
+        // over the padded 90 high.
+        for v in quad {
+            assert!(v.rule[3] == 1.0, "marked as smeared");
+            assert!(
+                v.rule[0].abs() < 1e-5 && (v.rule[1] + 30.0 / 90.0).abs() < 1e-5,
+                "{:?}",
+                v.rule
+            );
+        }
+        // Sunk to the horizon, it's longer.
+        level.sun.angle = 10.0;
+        let mesh = build_level(&level, &shadow, |_| Some(UVec2::new(100, 50)));
+        let far = mesh.vertices[..4]
+            .iter()
+            .map(|v| v.pos[0])
+            .fold(f32::MIN, f32::max);
+        assert!(
+            (far - 45.0 - 30.0 / 10f32.to_radians().tan()).abs() < 1e-2,
+            "{far}"
+        );
     }
 
     #[test]

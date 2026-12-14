@@ -52,6 +52,25 @@ impl Headless {
             .load_level(&self.device, &self.queue, doc, level, assets)
     }
 
+    /// Relights the loaded level and waits for the GPU to finish, e.g. to
+    /// time it.
+    pub fn relight(&mut self, doc: &Document, level: usize, assets: &AssetLibrary) {
+        self.relight_with(doc, level, assets, true);
+    }
+
+    /// [`Renderer::relight_with`], waiting for the GPU.
+    pub fn relight_with(
+        &mut self,
+        doc: &Document,
+        level: usize,
+        assets: &AssetLibrary,
+        covered: bool,
+    ) {
+        self.renderer
+            .relight_with(&self.device, &self.queue, doc, level, assets, covered);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
     }

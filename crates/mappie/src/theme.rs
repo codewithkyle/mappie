@@ -128,3 +128,48 @@ pub fn rail_button(ui: &mut Ui, size: Vec2, glyph: &str, name: &str, on: bool) -
     );
     response
 }
+
+/// A round dial for a compass bearing in degrees (0 = up, clockwise):
+/// click or drag to point it, Shift to snap to 15°. A dot marks the
+/// bearing and a tick marks up. Named `label` for assistive tools.
+pub fn dial(ui: &mut Ui, bearing: &mut f32, label: &str) -> Response {
+    let size = Vec2::splat(44.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, label));
+    let center = rect.center();
+    if let Some(pos) = response.interact_pointer_pos()
+        && (response.dragged() || response.clicked())
+    {
+        let d = pos - center;
+        if d.length() > 2.0 {
+            let mut b = d.x.atan2(-d.y).to_degrees().rem_euclid(360.0);
+            if ui.input(|i| i.modifiers.shift) {
+                b = ((b / 15.0).round() * 15.0).rem_euclid(360.0);
+            } else {
+                b = b.round().rem_euclid(360.0);
+            }
+            if b != *bearing {
+                *bearing = b;
+                response.mark_changed();
+            }
+        }
+    }
+    let visuals = ui.style().interact(&response);
+    let radius = size.x * 0.5 - 1.0;
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.circle(center, radius, WELL, Stroke::new(1.0, LINE));
+    // A tick for the top of the map.
+    painter.line_segment(
+        [
+            center - egui::vec2(0.0, radius),
+            center - egui::vec2(0.0, radius - 5.0),
+        ],
+        Stroke::new(1.5, TEXT),
+    );
+    let b = bearing.to_radians();
+    let toward = egui::vec2(b.sin(), -b.cos());
+    let dot = center + toward * (radius - 7.0);
+    painter.line_segment([center, dot], Stroke::new(1.5, visuals.fg_stroke.color));
+    painter.circle_filled(dot, 5.0, Color32::from_rgb(255, 200, 90));
+    response
+}

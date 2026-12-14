@@ -129,13 +129,15 @@ pub struct Environment {
 /// The light's overall brightness setting is already in each light's
 /// `intensity`.
 ///
-/// What blocks light is a wall as tall as can be, except what's in
-/// [`Uvtt::low_line_of_sight`]: that stands `height` cells tall, and a
-/// spot on the floor sees a light (`height` cells up, its disk's centre)
-/// past it only over its top. So its shadow ends, after
+/// What blocks light is a wall `wall_height` cells tall, except what's in
+/// [`Uvtt::low_line_of_sight`]: that stands `height` cells tall. A spot on
+/// the floor sees a light (`height` cells up, its disk's centre) past
+/// either only over its top. So its shadow ends, after
 /// `d × height / (light height − height)` for a light `d` cells away, and
 /// a light hanging lower than it can't be seen past it at all.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// Sunlight ([`SunSettings`]) is always in the picture already.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightingSettings {
     /// Radius of each light's glowing core, in cells. Bigger lights cast
     /// softer shadows.
@@ -153,6 +155,38 @@ pub struct LightingSettings {
     /// ([`Light::height`]).
     #[serde(default = "default_light_height")]
     pub light_height: f64,
+    /// How tall walls, and what blocks light at full height, are in cells.
+    #[serde(default = "default_wall_height")]
+    pub wall_height: f64,
+    /// The sun lighting the map, if any. It's already in the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun: Option<SunSettings>,
+}
+
+fn default_wall_height() -> f64 {
+    crate::DEFAULT_WALL_HEIGHT as f64
+}
+
+/// The sun, which is already in the picture, for an app that adds to the
+/// map (tokens, its own shadows) to match it.
+///
+/// It lights what's open to the sky, not the inside of rooms and caves,
+/// like a light infinitely far away: something `h` cells tall casts a
+/// shadow `h / tan(angle)` cells long, pointing away from `direction`.
+/// With lighting not baked ([`Environment::baked_lighting`] false), the
+/// picture shows sunlit ground at its own colours and everything else
+/// darker, and [`Environment::ambient_light`] is how bright sunlit ground
+/// is, so an app's own lights add to that.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SunSettings {
+    /// Where the sun is, in degrees clockwise from the top of the map.
+    pub direction: f64,
+    /// How high it is, in degrees above the horizon.
+    pub angle: f64,
+    /// `aarrggbb`.
+    pub color: String,
+    /// What `color` is multiplied by, as a light's intensity is.
+    pub intensity: f64,
 }
 
 fn default_light_height() -> f64 {
@@ -164,7 +198,9 @@ fn default_light_height() -> f64 {
 pub struct ShadowSettings {
     /// `aarrggbb`; the alpha is the shadow's opacity.
     pub color: String,
-    /// How far the shadow is moved from the silhouette, in cells.
+    /// How far the shadow is moved from the silhouette, in cells. With
+    /// the sun on ([`SunSettings`]), it points away from the sun and the
+    /// silhouette is smeared all the way there from under the object.
     pub offset: Point,
     /// The silhouette is blurred (Gaussian) so its edge fades out over
     /// about this many cells.

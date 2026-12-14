@@ -26,6 +26,9 @@ struct Light {
 @group(0) @binding(6) var surface_out: texture_storage_2d<rgba16float, write>;
 /// Walls and paths that stop light one way (light_one_way.wgsl).
 @group(0) @binding(7) var<storage, read> one_way: array<OneWay>;
+/// The occluder mask; its green is where the sky is covered
+/// (`mesh::COVERED`), which the sun doesn't reach.
+@group(0) @binding(8) var occluder_mask: texture_2d<f32>;
 
 /// How deep into an occluder a texel can be and still count as lit from
 /// above: walls and pillars are lit on top, so rays start where they leave
@@ -49,6 +52,27 @@ fn falloff(l: Light, p: vec2<f32>) -> f32 {
 /// How far above its own floor (or top) a ray starts, in texels, so the top
 /// it leaves from doesn't shadow it.
 const LIFT: f32 = 1.0;
+
+/// Distance from `at`, `z` texels up, to the nearest lower-than-full
+/// occluder in 3D (across the floor to its outline, and up to its top), or
+/// `d` if none is nearer than that; 0 inside one. Only when `low`.
+fn low_distance(at: vec2<f32>, z: f32, d: f32, low: bool) -> f32 {
+    // Class 3 holds every lower occluder, so none is nearer than its
+    // distance across the floor (give or take the blend, under a texel).
+    if !low || sdf_class_at(3u, at) - 1.5 >= d {
+        return d;
+    }
+    var nearest = d;
+    for (var k = 1u; k <= 3u; k++) {
+        let across = sdf_class_smooth(k, at) - 0.5;
+        let over = z - class_height(k);
+        if across <= 0.0 && over <= 0.0 {
+            return 0.0;
+        }
+        nearest = min(nearest, length(max(vec2(across, over), vec2(0.0))));
+    }
+    return nearest;
+}
 
 /// Fraction of a light's disk at `light`, hanging `height` texels up,
 /// visible from `p`. Occluders `p` or the light sit in are ignored for up
@@ -96,28 +120,22 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, height: f32, max_skip: f32) -> f32
     // from `start` to the light's height.
     let low = grid.low_occluders != 0u && on_floor;
     let start = select(0.0, low_top(p) + LIFT, low);
+    // A light hung above the walls sees over them.
+    let over_walls = height > grid.wall_height;
     var vis = 1.0;
     for (var i = 0; i < MAX_STEPS && t < end; i++) {
         let at = p + dir * t;
+        let z = start + (height - start) * t / dist;
         var d = select(sdf_at(at), sdf_smooth(at), on_floor) - 0.5;
+        if over_walls {
+            d = sdf_full_3d(at, z, on_floor);
+        }
         if d <= 0.0 {
             return 0.0;
         }
-        // Class 3 holds every lower occluder, so none is nearer than its
-        // distance across the floor (give or take the blend, under a
-        // texel): past the nearest full one, they can't matter here.
-        if low && sdf_class_at(3u, at) - 1.5 < d {
-            // Distance to each class's occluders in 3D: across the floor
-            // to their outline, and up to their tops.
-            let z = start + (height - start) * t / dist;
-            for (var k = 1u; k <= 3u; k++) {
-                let across = sdf_class_smooth(k, at) - 0.5;
-                let over = z - class_height(k);
-                if across <= 0.0 && over <= 0.0 {
-                    return 0.0;
-                }
-                d = min(d, length(max(vec2(across, over), vec2(0.0))));
-            }
+        d = min(d, low_distance(at, z, d, low));
+        if d <= 0.0 {
+            return 0.0;
         }
         let w = max(r * t / dist, 0.5);
         vis = min(vis, smoothstep(0.0, 1.0, d / w));
@@ -125,6 +143,72 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, height: f32, max_skip: f32) -> f32
             return 0.0;
         }
         t += clamp(d, 0.75, 32.0);
+    }
+    return min(vis, past_one_way);
+}
+
+/// Fraction of the sun's disk visible from `p`. Covered ground gets
+/// `grid.sun_covered`;
+/// tops of walls get all of it, unless `max_skip` is too short to leave the
+/// wall, as for the light a wall's faces reflect: then only the face
+/// towards the sun is lit.
+fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
+    let dir = grid.sun_dir;
+    var t = 0.0;
+    var start = 0.0;
+    if blocked(p) {
+        if max_skip >= MAX_SKIP {
+            return 1.0;
+        }
+        while blocked(p + dir * t) {
+            t += 1.0;
+            if t > max_skip {
+                return 0.0;
+            }
+        }
+    } else if textureLoad(occluder_mask, vec2<u32>(p), 0).g > 0.5 {
+        return grid.sun_covered;
+    }
+    let on_floor = t == 0.0;
+    let low = grid.low_occluders != 0u && on_floor;
+    if low {
+        start = low_top(p) + LIFT;
+    }
+    // Past the tallest occluder's height, nothing is in the way.
+    let top = max(grid.wall_height, class_height(1u));
+    if start >= top {
+        return 1.0;
+    }
+    let end = t + (top - start) / grid.sun_slope;
+    var past_one_way = 1.0;
+    if end >= 1.0 {
+        past_one_way = one_way_visibility(p, p + dir * end, end);
+        if past_one_way <= 0.0 {
+            return 0.0;
+        }
+    }
+    var vis = 1.0;
+    for (var i = 0; i < MAX_STEPS && t < end; i++) {
+        let at = p + dir * t;
+        if !in_grid(at) {
+            break;
+        }
+        let z = start + grid.sun_slope * t;
+        var d = sdf_full_3d(at, z, on_floor);
+        if d <= 0.0 {
+            return 0.0;
+        }
+        d = min(d, low_distance(at, z, d, low));
+        if d <= 0.0 {
+            return 0.0;
+        }
+        let w = max(grid.sun_soft * t, 0.5);
+        vis = min(vis, smoothstep(0.0, 1.0, d / w));
+        if vis < 0.005 {
+            return 0.0;
+        }
+        // `d` is a distance in 3D and the ray climbs as it goes.
+        t += clamp(d * grid.sun_step, 0.75, 32.0);
     }
     return min(vis, past_one_way);
 }
@@ -154,6 +238,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         shown += l.color * (f * vis);
         surface += l.color * (f * vis_surface);
+    }
+    if grid.sun_on != 0u {
+        let vis = sun_visibility(p, MAX_SKIP);
+        let vis_surface = select(vis, sun_visibility(p, 1.5), inside);
+        shown += grid.sun_color * vis;
+        surface += grid.sun_color * vis_surface;
     }
     let ambient = light_to_linear(grid.ambient);
     shown = light_to_linear(grid.ambient + shown) - ambient;

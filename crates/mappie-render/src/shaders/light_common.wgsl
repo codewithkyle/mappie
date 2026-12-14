@@ -24,6 +24,24 @@ struct LightGrid {
     /// Whether there are occluders lower than full, which have distance
     /// fields of their own (see light_trace.wgsl).
     low_occluders: u32,
+    /// How tall full occluders (walls) are, in texels.
+    wall_height: f32,
+    /// Whether the sun shines (light_direct.wgsl).
+    sun_on: u32,
+    /// Unit vector towards the sun across the grid.
+    sun_dir: vec2<f32>,
+    /// How much a ray towards the sun climbs per texel across.
+    sun_slope: f32,
+    /// How fast the sun's penumbras widen per texel from what casts them.
+    sun_soft: f32,
+    /// sRGB-encoded, intensity included, like a light's.
+    sun_color: vec3<f32>,
+    /// Texels across per texel travelled towards the sun (the cosine of
+    /// its angle), for stepping by distances in 3D.
+    sun_step: f32,
+    /// How much sun reaches where the sky is covered: none, or all of it
+    /// for a tabletop picture.
+    sun_covered: f32,
 }
 
 @group(0) @binding(0) var<uniform> grid: LightGrid;

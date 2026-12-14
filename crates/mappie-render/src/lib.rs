@@ -196,6 +196,9 @@ struct Scene {
     mesh: GpuMesh,
     /// What blocks light, for the lighting's occluder mask.
     occluders: GpuMesh,
+    /// Where the sky is covered, also for the occluder mask; made when the
+    /// sun first needs it after the level changes.
+    covered: Option<GpuMesh>,
     terrain: Option<TerrainGpu>,
     map_size: Vec2,
     cell_size: f32,
@@ -215,6 +218,7 @@ pub struct Renderer {
     bake_globals_bind_group: wgpu::BindGroup,
     sprite_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
+    covered_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_layout: wgpu::BindGroupLayout,
     water_pipeline: wgpu::RenderPipeline,
@@ -311,6 +315,16 @@ impl Renderer {
             OFFSCREEN_FORMAT,
             premultiplied,
         );
+        // The tallest occluder wins where they overlap, and covered areas
+        // (green) add to occluders (red).
+        let keep_most = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: wgpu::BlendComponent::REPLACE,
+        });
         let mask_pipeline = pipeline(
             device,
             "occluder mask",
@@ -319,15 +333,17 @@ impl Renderer {
             &vertex_layout,
             ("vs_main", "fs_mask"),
             lighting::MASK_FORMAT,
-            // The tallest occluder wins where they overlap.
-            Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Max,
-                },
-                alpha: wgpu::BlendComponent::REPLACE,
-            }),
+            keep_most,
+        );
+        let covered_pipeline = pipeline(
+            device,
+            "covered areas",
+            &[&globals_layout, &textures.layout],
+            &sprite_shader,
+            &vertex_layout,
+            ("vs_main", "fs_covered"),
+            lighting::MASK_FORMAT,
+            keep_most,
         );
 
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
@@ -479,6 +495,7 @@ impl Renderer {
             bake_globals_bind_group,
             sprite_pipeline,
             mask_pipeline,
+            covered_pipeline,
             terrain_pipeline,
             terrain_layout,
             water_pipeline,
@@ -541,6 +558,7 @@ impl Renderer {
             water: None,
             mesh: GpuMesh::new(device, SceneMesh::default()),
             occluders: GpuMesh::new(device, SceneMesh::default()),
+            covered: None,
             terrain,
             map_size: grid.world_size(),
             cell_size: grid.cell_size,
@@ -718,6 +736,7 @@ impl Renderer {
             scene.water = water;
             scene.mesh = mesh;
             scene.occluders = occluders;
+            scene.covered = None;
         }
         (sprites.len(), failed)
     }
@@ -956,10 +975,32 @@ impl Renderer {
         level_index: usize,
         assets: &AssetLibrary,
     ) {
+        self.relight_with(device, queue, doc, level_index, assets, true);
+    }
+
+    /// [`Renderer::relight`], but unless `covered`, where the sky is
+    /// covered is as bright as sunlit ground instead of getting no sun: for
+    /// a tabletop picture ([`vtt::picture_lighting`]), where the app's own
+    /// lights can't brighten what's darker in the picture.
+    pub fn relight_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level_index: usize,
+        assets: &AssetLibrary,
+        covered: bool,
+    ) {
         self.light = None;
-        let (Some(scene), Some(level)) = (&self.scene, doc.levels.get(level_index)) else {
+        let (Some(scene), Some(level)) = (&mut self.scene, doc.levels.get(level_index)) else {
             return;
         };
+        if level.sun.enabled && scene.covered.is_none() {
+            let covered = mappie_doc::sun::covered(level, &doc.grid);
+            let mesh = mesh::build_covered(&covered, doc.grid.cell_size);
+            scene.covered = Some(GpuMesh::new(device, mesh));
+        }
+        let Some(scene) = &self.scene else { return };
         let settings = &doc.lighting;
         if !settings.enabled {
             return;
@@ -1022,6 +1063,10 @@ impl Renderer {
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
             pass.set_pipeline(&self.mask_pipeline);
             self.draw_mesh(&mut pass, &scene.occluders);
+            if let Some(mesh) = scene.covered.as_ref().filter(|_| level.sun.enabled) {
+                pass.set_pipeline(&self.covered_pipeline);
+                self.draw_mesh(&mut pass, mesh);
+            }
         }
         let view = self.baker.bake(
             device,
@@ -1034,6 +1079,7 @@ impl Renderer {
             settings,
             &albedo,
             &mask,
+            covered,
         );
         queue.submit([encoder.finish()]);
         self.light = Some(LightMap {

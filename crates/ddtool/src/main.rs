@@ -91,6 +91,8 @@ enum Command {
         dd: PathBuf,
         #[arg(long, default_value = "samples")]
         packs: PathBuf,
+        #[command(flatten)]
+        lighting: LightingArgs,
     },
     /// Convert a .dungeondraft_map to a .mappie file.
     Import {
@@ -173,6 +175,7 @@ fn main() -> Result<()> {
             level,
             dd,
             packs,
+            lighting,
         } => {
             let options = mappie_render::vtt::Options {
                 pixels_per_grid: ppc,
@@ -180,7 +183,7 @@ fn main() -> Result<()> {
                 vision_only_as_walls: !leave_out_vision_only,
                 ..Default::default()
             };
-            export_vtt(&map, &out, &options, grid, level, &dd, &packs)?
+            export_vtt(&map, &out, &options, grid, level, &dd, &packs, &lighting)?
         }
         Command::Import { map, out } => {
             let dd = DdMap::open(&map).with_context(|| format!("parsing {}", map.display()))?;
@@ -345,18 +348,77 @@ struct LightingArgs {
     /// Multiplier on every light's intensity.
     #[arg(long)]
     brightness: Option<f32>,
+    /// How tall walls are, in cells.
+    #[arg(long)]
+    wall_height: Option<f32>,
+    /// Sunlight on every level: compass bearing and angle above the
+    /// horizon in degrees, e.g. `315,40`.
+    #[arg(long, value_delimiter = ',')]
+    sun: Option<Vec<f32>>,
+    /// The sun's strength (with --sun).
+    #[arg(long)]
+    sun_intensity: Option<f32>,
+    /// Ambient light on every level, as `#rrggbb`.
+    #[arg(long)]
+    ambient: Option<String>,
+    /// Light every level as a new map at this time would be, before the
+    /// other options: day, golden-hour, moonlight or no-moon.
+    #[arg(long)]
+    time_of_day: Option<String>,
 }
 
 impl LightingArgs {
-    fn apply(&self, l: &mut mappie_doc::Lighting) {
+    fn apply(&self, doc: &mut mappie_doc::Document) -> Result<(), String> {
+        let l = &mut doc.lighting;
         l.enabled &= !self.no_light;
         l.light_size = self.light_size.unwrap_or(l.light_size);
         l.bounce = self.bounce.unwrap_or(l.bounce);
         l.bounce_reach = self.bounce_reach.unwrap_or(l.bounce_reach);
         l.brightness = self.brightness.unwrap_or(l.brightness);
+        l.wall_height = self.wall_height.unwrap_or(l.wall_height);
+        let ambient = match &self.ambient {
+            Some(hex) => Some(
+                mappie_doc::Color::from_hex(hex)
+                    .ok_or(format!("--ambient: not a colour: {hex}"))?,
+            ),
+            None => None,
+        };
+        let time = match self.time_of_day.as_deref() {
+            None => None,
+            Some(name) => Some(
+                mappie_doc::sun::TimeOfDay::ALL
+                    .into_iter()
+                    .find(|t| {
+                        t.name()
+                            .to_lowercase()
+                            .replace([' ', ','], "-")
+                            .starts_with(name)
+                    })
+                    .ok_or(format!("--time-of-day: not one I know: {name}"))?,
+            ),
+        };
+        for level in &mut doc.levels {
+            if let Some(t) = time {
+                t.apply(level);
+            }
+            if let Some(a) = ambient {
+                level.ambient_light = a;
+            }
+            if let Some(sun) = &self.sun {
+                if sun.len() != 2 {
+                    return Err("--sun takes a bearing and an angle, e.g. 315,40".into());
+                }
+                level.sun.enabled = true;
+                level.sun.direction = sun[0];
+                level.sun.angle = sun[1];
+            }
+            level.sun.intensity = self.sun_intensity.unwrap_or(level.sun.intensity);
+        }
+        Ok(())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_vtt(
     map: &PathBuf,
     out: &PathBuf,
@@ -365,9 +427,11 @@ fn export_vtt(
     level: usize,
     dd: &PathBuf,
     packs: &PathBuf,
+    lighting: &LightingArgs,
 ) -> Result<()> {
     use mappie_render::vtt;
-    let doc = load_doc(map)?;
+    let mut doc = load_doc(map)?;
+    lighting.apply(&mut doc).map_err(|e| anyhow::anyhow!(e))?;
     let Some(lvl) = doc.levels.get(level) else {
         anyhow::bail!("the map has {} level(s)", doc.levels.len());
     };
@@ -404,9 +468,14 @@ fn export_vtt(
         center: doc.grid.world_size() * 0.5,
         zoom: options.pixels_per_grid as f32 / doc.grid.cell_size,
     };
+    // Not baked, sunlight still is.
+    let lit = vtt::picture_lighting(&doc, level, options);
+    if let Some(std::borrow::Cow::Owned(sunlit)) = &lit {
+        headless.relight_with(sunlit, level, &assets, false);
+    }
     let view = mappie_render::ViewOptions {
         show_grid: grid,
-        show_lighting: options.baked_lighting && doc.lighting.enabled,
+        show_lighting: lit.is_some(),
         time: 0.0,
     };
     let picture = headless.render(&camera, size, &view);
@@ -459,7 +528,7 @@ fn render(
 ) -> Result<()> {
     use glam::Vec2;
     let mut doc = load_doc(map)?;
-    lighting.apply(&mut doc.lighting);
+    lighting.apply(&mut doc).map_err(|e| anyhow::anyhow!(e))?;
     let mut assets = mappie_assets::AssetLibrary::new();
     assets.add_pack(dd)?;
     for (path, e) in assets.add_pack_dir(packs)? {

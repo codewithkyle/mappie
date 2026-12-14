@@ -1,0 +1,176 @@
+//! Sunlight, lit on the GPU: shadows as long as what casts them is tall,
+//! none inside rooms. Skipped where there's no GPU.
+
+use glam::{UVec2, Vec2};
+use mappie_assets::AssetLibrary;
+use mappie_doc::{Blocks, Color, Document, Height, PathElement, Pattern, Transform, Wall};
+use mappie_render::headless::Headless;
+use mappie_render::{Camera, ViewOptions};
+
+const CELL: f32 = 256.0;
+/// Pixels per cell in the test images.
+const PX: f32 = 16.0;
+
+fn cells(x: f32, y: f32) -> Vec2 {
+    Vec2::new(x, y) * CELL
+}
+
+/// A dark 24 x 10 map with a white floor, a room walled from (4, 3) to
+/// (8, 7) (its walls a cell thick, as they have no texture) and a fence
+/// across the map at x = 16, a quarter of a cell thick and half height. The
+/// sun is in the west, 45° up, and nothing bounces.
+fn map() -> Document {
+    let mut doc = Document::new(24, 10);
+    doc.lighting.bounce = 0.0;
+    let level = &mut doc.levels[0];
+    level.ambient_light = Color::BLACK;
+    level.sun.enabled = true;
+    level.sun.direction = 270.0;
+    level.sun.angle = 45.0;
+    level.sun.color = Color::WHITE;
+    level.patterns.push(Pattern {
+        id: 1,
+        transform: Transform::default(),
+        shape_rotation: 0.0,
+        points: vec![
+            cells(-1.0, -1.0),
+            cells(25.0, -1.0),
+            cells(25.0, 11.0),
+            cells(-1.0, 11.0),
+        ],
+        layer: 0,
+        color: Color::WHITE,
+        outline: false,
+        texture: "mappie:white".into(),
+    });
+    level.walls.push(Wall {
+        id: 2,
+        points: vec![
+            cells(4.0, 3.0),
+            cells(8.0, 3.0),
+            cells(8.0, 7.0),
+            cells(4.0, 7.0),
+        ],
+        closed: true,
+        texture: String::new(),
+        color: Color::WHITE,
+        kind: 0,
+        joint: 0,
+        normalize_uv: false,
+        shadow: false,
+        blocks: Blocks::LightAndVision,
+        blocked_side: Default::default(),
+    });
+    level.paths.push(PathElement {
+        id: 3,
+        transform: Transform::default(),
+        points: vec![cells(16.0, -1.0), cells(16.0, 11.0)],
+        closed: false,
+        smoothness: 0.0,
+        texture: String::new(),
+        width: 64.0,
+        layer: 0,
+        fade_in: false,
+        fade_out: false,
+        grow: false,
+        shrink: false,
+        blocks: Blocks::LightAndVision,
+        blocked_side: Default::default(),
+        height: Height::Half,
+    });
+    doc
+}
+
+/// How bright the map is at each of `at`, as it's lit now.
+fn brightness(gpu: &mut Headless, doc: &Document, at: &[Vec2]) -> Vec<f32> {
+    let size = doc.grid.world_size();
+    let camera = Camera {
+        center: size * 0.5,
+        zoom: PX / CELL,
+    };
+    let px = (size * PX / CELL).as_uvec2();
+    let options = ViewOptions {
+        show_grid: false,
+        show_lighting: true,
+        ..ViewOptions::default()
+    };
+    let img = gpu.render(&camera, px, &options);
+    at.iter()
+        .map(|&at| {
+            let p = (at * PX / CELL).as_uvec2().min(px - UVec2::ONE);
+            let [r, g, b, _] = img.get_pixel(p.x, p.y).0;
+            (f32::from(r) + f32::from(g) + f32::from(b)) / 3.0
+        })
+        .collect()
+}
+
+#[test]
+fn the_sun_casts_shadows_as_long_as_walls_are_tall_and_not_into_rooms() {
+    let mut gpu = match Headless::new() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("no GPU ({e}); skipping");
+            return;
+        }
+    };
+    let assets = AssetLibrary::new();
+    // Open ground west of the room; inside it; then east of it, where the
+    // room's shadow falls from its wall's outer face at 8.5. At 45° a
+    // 2.5-cell wall's runs to 11; at 60°, 1.44 cells, to 9.94.
+    let spots = [
+        cells(2.0, 5.0),
+        cells(6.0, 5.0),
+        cells(9.5, 5.0),
+        cells(10.6, 5.0),
+        cells(11.6, 5.0),
+        // Past the half-height fence (0.75 cells tall, far side 16.125):
+        // its shadow runs to 16.875 at 45°.
+        cells(16.5, 5.0),
+        cells(17.2, 5.0),
+    ];
+    let mut lit = |doc: &Document| {
+        gpu.load_level(doc, 0, &assets);
+        brightness(&mut gpu, doc, &spots)
+    };
+    let noon = lit(&map());
+    let mut doc = map();
+    doc.levels[0].sun.angle = 60.0;
+    let higher = lit(&doc);
+    let mut doc = map();
+    doc.lighting.wall_height = 4.0;
+    let taller = lit(&doc);
+    let mut doc = map();
+    doc.levels[0].sun.enabled = false;
+    let off = lit(&doc);
+    eprintln!("45° {noon:?}, 60° {higher:?}, walls 4 tall {taller:?}, no sun {off:?}");
+
+    let (bright, dark) = (150.0, 20.0);
+    let [open, room, near, end, past, fence, past_fence] = noon[..] else {
+        unreachable!()
+    };
+    assert!(open > bright, "open ground is sunlit: {noon:?}");
+    assert!(room < dark, "the room is covered: {noon:?}");
+    assert!(near < dark && end < dark, "its shadow: {noon:?}");
+    assert!(past > bright, "and where it ends: {noon:?}");
+    assert!(fence < dark && past_fence > bright, "the fence's: {noon:?}");
+    // Higher, the room's shadow is shorter.
+    assert!(higher[2] < dark && higher[3] > bright, "{higher:?}");
+    // Taller walls, longer.
+    assert!(taller[4] < dark, "{taller:?}");
+    // Without the sun only the ambient light is left.
+    assert!(off.iter().all(|&b| b < dark), "{off:?}");
+
+    // For a tabletop picture the room is as bright as sunlit ground, with
+    // no shadows in it, as the app's lights can't brighten the picture.
+    let doc = map();
+    gpu.load_level(&doc, 0, &assets);
+    gpu.relight_with(&doc, 0, &assets, false);
+    let picture = brightness(
+        &mut gpu,
+        &doc,
+        &[cells(4.7, 5.0), cells(6.0, 5.0), cells(9.5, 5.0)],
+    );
+    eprintln!("picture {picture:?}");
+    assert!(picture[0] > bright && picture[1] > bright, "{picture:?}");
+    assert!(picture[2] < dark, "{picture:?}");
+}
