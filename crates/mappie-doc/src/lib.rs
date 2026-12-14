@@ -23,7 +23,7 @@ mod tiles;
 pub mod vtt;
 pub mod water;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use glam::Vec2;
@@ -251,6 +251,9 @@ pub struct Terrain {
     /// interleaved bytes each.
     #[serde(with = "base64_bytes")]
     pub weights: Vec<u8>,
+    /// How the textures that glow do, by texture, wherever they're painted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub glow: BTreeMap<AssetPath, Glow>,
 }
 
 /// An area of floor tiles: a polygon filled with a tileset. A room's floor
@@ -392,6 +395,9 @@ pub struct Pattern {
     pub color: Color,
     pub outline: bool,
     pub texture: AssetPath,
+    /// How it glows, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
 }
 
 impl Pattern {
@@ -599,6 +605,39 @@ impl BlockedSide {
     }
 }
 
+/// How an object, path, pattern or terrain texture glows: lava, embers,
+/// crystals, runes. Where its art is near `color` (and at least about as
+/// bright), it shows in its own colors however dark it is around it, and
+/// lights what's near it the way bounced light does, stopped by what
+/// blocks light. Only Mappie draws it; Dungeondraft has nothing like it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Glow {
+    /// The art's colour that glows (sRGB): only pixels near it do, and
+    /// brighter and paler ones, as the hottest parts of lava are.
+    pub color: Color,
+    /// How brightly: 1 shows the glowing parts in their own colours, as
+    /// they'd look in full light, and more is brighter still.
+    pub strength: f32,
+    /// How far from `color` the art still glows: 0 only very close
+    /// colours, 1 all of it.
+    #[serde(rename = "match")]
+    pub matching: f32,
+}
+
+impl Glow {
+    pub const MAX_STRENGTH: f32 = 10.0;
+    pub const DEFAULT_MATCH: f32 = 0.5;
+
+    /// A glow of the art's `color` at the usual strength and match.
+    pub fn of(color: Color) -> Self {
+        Self {
+            color,
+            strength: 1.0,
+            matching: Self::DEFAULT_MATCH,
+        }
+    }
+}
+
 /// Dungeondraft's `block_light`, and Mappie files from before vision-only
 /// blocking, say "blocks light" as true or false.
 impl From<bool> for Blocks {
@@ -734,6 +773,9 @@ pub struct PathElement {
     /// How tall it is, when it blocks light.
     #[serde(default, skip_serializing_if = "Height::is_full")]
     pub height: Height,
+    /// How it glows, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -750,6 +792,9 @@ pub struct Object {
     /// How tall it is, when it blocks light.
     #[serde(default, skip_serializing_if = "Height::is_full")]
     pub height: Height,
+    /// How it glows, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -915,6 +960,7 @@ mod tests {
 
     fn object(texture: &str) -> Object {
         Object {
+            glow: Default::default(),
             id: 1,
             transform: Transform::default(),
             mirror: false,
@@ -1041,6 +1087,36 @@ mod tests {
         assert_eq!(json["sky"]["intensity"], 0.25);
         let back: Level = serde_json::from_value(json).unwrap();
         assert_eq!(back.sky, level.sky);
+    }
+
+    #[test]
+    fn glows_are_written_only_when_set() {
+        let mut o = object("lava");
+        let json = serde_json::to_value(&o).unwrap();
+        assert!(json.get("glow").is_none());
+        let back: Object = serde_json::from_value(json).unwrap();
+        assert_eq!(back.glow, None);
+        o.glow = Some(Glow {
+            strength: 2.0,
+            ..Glow::of(Color::rgba(255, 128, 20, 255))
+        });
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["glow"]["match"], 0.5);
+        let back: Object = serde_json::from_value(json).unwrap();
+        assert_eq!(back.glow, o.glow);
+
+        let doc = Document::new(4, 4);
+        let mut terrain = Terrain::new(&doc.grid, vec![Some("lava".into())]);
+        assert!(
+            serde_json::to_value(&terrain)
+                .unwrap()
+                .get("glow")
+                .is_none()
+        );
+        terrain.glow.insert("lava".into(), Glow::of(Color::WHITE));
+        let back: Terrain =
+            serde_json::from_value(serde_json::to_value(&terrain).unwrap()).unwrap();
+        assert_eq!(back.glow, terrain.glow);
     }
 
     #[test]

@@ -7,6 +7,8 @@ struct VsIn {
     @location(2) color: vec4<f32>,
     @location(3) recolor: vec4<f32>,
     @location(4) rule: vec4<f32>,
+    @location(5) glow: vec4<f32>,
+    @location(6) glow_match: f32,
 }
 
 struct VsOut {
@@ -15,12 +17,14 @@ struct VsOut {
     @location(1) color: vec4<f32>,
     @location(2) recolor: vec4<f32>,
     @location(3) rule: vec4<f32>,
+    @location(4) glow: vec4<f32>,
+    @location(5) glow_match: f32,
 }
 
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     let clip = globals.view_proj * vec4(v.pos, 0.0, 1.0);
-    return VsOut(clip, v.uv, v.color, v.recolor, v.rule);
+    return VsOut(clip, v.uv, v.color, v.recolor, v.rule, v.glow, v.glow_match);
 }
 
 /// Replaces the red part of reddish pixels with the custom color, keeping
@@ -69,16 +73,42 @@ fn smeared(uv: vec2<f32>, smear: vec2<f32>) -> f32 {
 }
 
 @fragment
-fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(v: VsOut) -> MapOut {
     // Sampled before branching, where derivatives are still defined.
     let sample = textureSample(tex, samp, v.uv);
+    let dx = dpdx(v.uv);
+    let dy = dpdy(v.uv);
     // A drop shadow cast by the sun (`SceneMesh::smeared_shadow`) has its
-    // smear in `rule` and no recolor.
+    // smear in `rule` and no recolor. Shadows don't hide glows.
     if v.rule.w > 0.5 {
-        return smeared(v.uv, v.rule.xy) * v.color;
+        return MapOut(smeared(v.uv, v.rule.xy) * v.color, vec4(0.0));
     }
     // Texture and tint are both premultiplied.
-    return recolor(sample, v.recolor, v.rule) * v.color;
+    let c = recolor(sample, v.recolor, v.rule) * v.color;
+    return MapOut(c, sprite_glow(v, c, dx, dy));
+}
+
+/// What of the sprite glows, where it shows as `c`; `dx` and `dy` are
+/// its texture coordinates' derivatives.
+fn sprite_glow(v: VsOut, c: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    if v.glow.a <= 0.0 {
+        return vec4(0.0, 0.0, 0.0, c.a);
+    }
+    if globals.bake < 0.5 {
+        return vec4(glow_of(c, v.glow, v.glow_match), c.a);
+    }
+    // Over the lighting grid, each texel's glow is the average of its
+    // pixels' (`GLOW_TAPS`).
+    var sum = vec3(0.0);
+    let n = f32(GLOW_TAPS);
+    for (var i = 0; i < GLOW_TAPS; i++) {
+        for (var j = 0; j < GLOW_TAPS; j++) {
+            let f = (vec2(f32(i), f32(j)) + 0.5) / n - 0.5;
+            let s = textureSampleGrad(tex, samp, v.uv + dx * f.x + dy * f.y, dx / n, dy / n);
+            sum += glow_of(recolor(s, v.recolor, v.rule) * v.color, v.glow, v.glow_match);
+        }
+    }
+    return vec4(sum / (n * n), c.a);
 }
 
 /// Light-blocking coverage, for the lighting's occluder mask: red where

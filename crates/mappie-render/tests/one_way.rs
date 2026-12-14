@@ -70,6 +70,7 @@ fn wall(side: BlockedSide) -> Wall {
 /// The same as a path.
 fn path(side: BlockedSide) -> PathElement {
     PathElement {
+        glow: Default::default(),
         id: 3,
         transform: Transform::default(),
         points: vec![cells(6.0, -1.0), cells(6.0, 7.0)],

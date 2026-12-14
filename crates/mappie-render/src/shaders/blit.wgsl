@@ -18,6 +18,9 @@ struct Params {
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var light: texture_2d<f32>;
 @group(0) @binding(4) var light_sampler: sampler;
+/// What glows over the map (linear, premultiplied): it shows however
+/// dark it is there.
+@group(0) @binding(5) var glow: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -58,7 +61,8 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
         if all(world >= vec2(0.0)) && all(world < params.map_size) {
             let l = textureSampleLevel(light, light_sampler, world / params.light_size, 0.0).rgb;
-            rgb = shoulder(rgb * l);
+            let g = textureSampleLevel(glow, samp, v.uv, 0.0).rgb;
+            rgb = shoulder(rgb * l + g);
         }
     }
     rgb = clamp(rgb, vec3(0.0), vec3(1.0));

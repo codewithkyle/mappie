@@ -177,6 +177,7 @@ impl PathTool {
             *p -= position;
         }
         PathElement {
+            glow: Default::default(),
             id: 0,
             transform: Transform {
                 position,

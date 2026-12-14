@@ -432,7 +432,7 @@ impl LightBaker {
                 device,
                 emit.0,
                 &emit.1,
-                &[Uniform, ro, Texture, Texture, StorageTexture],
+                &[Uniform, ro, Texture, Texture, StorageTexture, Texture],
                 &["main"],
             ),
             mip: Pass::new(
@@ -456,6 +456,7 @@ impl LightBaker {
                     Texture,
                     StorageTexture,
                     ro,
+                    Texture,
                 ],
                 &["main"],
             ),
@@ -549,8 +550,8 @@ impl LightBaker {
         (view, layers)
     }
 
-    /// Encodes the passes that light `level`. `albedo` is the map's colors
-    /// and `mask` its occluders (red > 0.5) and where the sky is covered
+    /// Encodes the passes that light `level`. `albedo` is the map's colors,
+    /// `glow` what glows there (linear light), and `mask` its occluders (red > 0.5) and where the sky is covered
     /// (green > 0.5), both rendered over `grid`. Covered, there's no sun,
     /// or all of it unless `covered`. Returns the light texture to multiply
     /// the map by. `geometry` changes whenever what blocks light might
@@ -568,6 +569,7 @@ impl LightBaker {
         level: &Level,
         settings: &Lighting,
         albedo: &wgpu::TextureView,
+        glow: &wgpu::TextureView,
         mask: &wgpu::TextureView,
         covered: bool,
         geometry: u64,
@@ -867,6 +869,7 @@ impl LightBaker {
                     wgpu::BindingResource::TextureView(albedo),
                     wgpu::BindingResource::TextureView(&surface_view),
                     wgpu::BindingResource::TextureView(&mip_view(&emission, 0)),
+                    wgpu::BindingResource::TextureView(glow),
                 ],
             ),
             &[],
@@ -913,6 +916,7 @@ impl LightBaker {
                         wgpu::BindingResource::TextureView(&cascade_views[1 - out]),
                         wgpu::BindingResource::TextureView(&cascade_views[out]),
                         one_way_buf.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(glow),
                     ],
                 ),
                 &[],

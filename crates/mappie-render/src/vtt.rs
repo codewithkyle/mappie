@@ -777,6 +777,7 @@ mod tests {
 
     fn path(points: &[(f32, f32)], closed: bool, blocks: Blocks) -> PathElement {
         PathElement {
+            glow: Default::default(),
             id: 50,
             transform: Transform::default(),
             points: points
@@ -800,6 +801,7 @@ mod tests {
 
     fn object(blocks: Blocks) -> Object {
         Object {
+            glow: Default::default(),
             id: 60,
             transform: Transform {
                 position: Vec2::new(4.0, 4.0) * CELL,

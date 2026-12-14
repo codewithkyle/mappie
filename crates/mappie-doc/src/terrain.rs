@@ -53,6 +53,7 @@ impl Terrain {
             sample[0] = FULL;
         }
         Self {
+            glow: Default::default(),
             enabled: true,
             smooth_blending: false,
             slots,

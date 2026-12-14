@@ -489,6 +489,7 @@ mod tests {
 
     fn object(id: ElementId, at: Vec2, layer: i32) -> Object {
         Object {
+            glow: Default::default(),
             id,
             transform: Transform {
                 position: at,

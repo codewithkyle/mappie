@@ -364,7 +364,7 @@ impl App {
                     self.terrain
                         .assets_ui(ui, catalog, &mut self.thumbs, terrain)
                 {
-                    self.edit(|t| t.set_terrain(terrain, label));
+                    self.edit(|t| t.set_terrain(terrain, label, false));
                 }
             }
             Tool::Cave => {
@@ -467,11 +467,16 @@ impl App {
             Tool::Terrain => {
                 let Some(open) = &self.doc else { return };
                 let level = &open.doc.levels[self.level];
-                let edited = self
-                    .terrain
-                    .options_ui(ui, level.terrain.as_ref(), &open.doc.grid);
-                if let Some((terrain, label)) = edited {
-                    self.edit(|t| t.set_terrain(terrain, label));
+                let assets = &self.assets;
+                let glow_start = |texture: &str| crate::terrain::glow_start(assets, texture);
+                let edited = self.terrain.options_ui(
+                    ui,
+                    level.terrain.as_ref(),
+                    &open.doc.grid,
+                    &glow_start,
+                );
+                if let Some((terrain, label, merge)) = edited {
+                    self.edit(|t| t.set_terrain(terrain, label, merge));
                 }
             }
             Tool::Cave => {
@@ -553,14 +558,22 @@ impl App {
             art
         });
         let mut to_points = false;
+        let assets = &self.assets;
+        let glow_start = |e: &Element| inspector::glow_start(assets, e);
         let edited = match selected.as_slice() {
             [] => {
                 ui.weak("Nothing yet. Click something on the map.");
                 None
             }
             [one] => {
-                let edited = inspector::ui(ui, one, open.doc.grid.cell_size, &open.doc.lighting)
-                    .map(|(e, label, merge)| (vec![e], label, merge));
+                let edited = inspector::ui(
+                    ui,
+                    one,
+                    open.doc.grid.cell_size,
+                    &open.doc.lighting,
+                    &glow_start,
+                )
+                .map(|(e, label, merge)| (vec![e], label, merge));
                 if mappie_doc::points::editable(one.kind()) {
                     let r = one.reference();
                     let mut on = self.select.editing_points() == Some(r);
@@ -588,7 +601,7 @@ impl App {
                     .map(|(k, n)| format!("{n} {}{}", k.name(), if *n == 1 { "" } else { "s" }))
                     .collect();
                 ui.label(parts.join(", "));
-                inspector::group_ui(ui, many, open.doc.lighting.wall_height)
+                inspector::group_ui(ui, many, open.doc.lighting.wall_height, &glow_start)
             }
         };
         let edited = match new_art {

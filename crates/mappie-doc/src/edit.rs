@@ -629,6 +629,13 @@ impl History {
             {
                 *after = now;
             }
+            if let (
+                Some(TerrainChange::Replaced { after, .. }),
+                Some(TerrainChange::Replaced { after: now, .. }),
+            ) = (&mut last.terrain, edit.terrain)
+            {
+                *after = now;
+            }
             self.next_serial += 1;
             *serial = self.next_serial;
             return;
@@ -672,6 +679,7 @@ mod tests {
 
     fn object(id: ElementId, x: f32) -> Object {
         Object {
+            glow: Default::default(),
             id,
             transform: Transform {
                 position: Vec2::new(x, 0.0),

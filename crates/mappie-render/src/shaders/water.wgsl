@@ -81,7 +81,7 @@ fn caustics(p: vec2<f32>, t: f32, px: f32) -> f32 {
 }
 
 @fragment
-fn fs_water(v: MapVarying) -> @location(0) vec4<f32> {
+fn fs_water(v: MapVarying) -> MapOut {
     let uv = v.world / globals.map_size;
     let d = textureSample(shore, shore_samp, uv).r;
     let p = v.world / globals.cell_size;
@@ -144,5 +144,7 @@ fn fs_water(v: MapVarying) -> @location(0) vec4<f32> {
     }
 
     let inside = smoothstep(-aa, aa, d);
-    return c * inside + wet * (1.0 - inside);
+    let out = c * inside + wet * (1.0 - inside);
+    // Water hides some of what glows under it, as it hides its colour.
+    return MapOut(out, vec4(0.0, 0.0, 0.0, out.a));
 }

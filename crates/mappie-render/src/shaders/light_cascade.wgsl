@@ -8,7 +8,7 @@
 //
 // The floor is treated as a thin glowing haze: light carries `1 /
 // extinction` texels before fading. Occluders stop it, glowing with what
-// lights their faces.
+// lights their faces and with their own glow.
 
 @group(0) @binding(2) var emission: texture_2d<f32>;
 @group(0) @binding(3) var emission_sampler: sampler;
@@ -18,6 +18,8 @@
 @group(0) @binding(7) var cascade_out: texture_storage_2d<rgba16float, write>;
 /// Walls and paths that stop light one way (light_one_way.wgsl).
 @group(0) @binding(8) var<storage, read> one_way: array<OneWay>;
+/// What glows (light_emit.wgsl).
+@group(0) @binding(9) var glow: texture_2d<f32>;
 
 const TAU: f32 = 6.28318530718;
 /// Length of cascade 0's interval.
@@ -52,7 +54,9 @@ fn trace(origin: vec2<f32>, dir: vec2<f32>, start: f32, end: f32) -> vec4<f32> {
         let d = sdf_at(p) - 0.5;
         if d <= 0.0 {
             let q = vec2<u32>(p);
-            let e = albedo_to_linear(textureLoad(albedo, q, 0).rgb) * textureLoad(surface, q, 0).rgb * grid.bounce;
+            // Lit faces reflect, and glowing ones give off their own.
+            let e = albedo_to_linear(textureLoad(albedo, q, 0).rgb) * textureLoad(surface, q, 0).rgb * grid.bounce
+                + textureLoad(glow, q, 0).rgb;
             return vec4(light + through * e, 0.0);
         }
         // Never step past the nearest occluder, so thin walls aren't skipped.

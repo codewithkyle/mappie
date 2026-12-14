@@ -60,6 +60,7 @@ fn map() -> Document {
 
 fn object(id: u64, at: Vec2, layer: i32) -> Object {
     Object {
+        glow: Default::default(),
         id,
         transform: Transform {
             position: at,

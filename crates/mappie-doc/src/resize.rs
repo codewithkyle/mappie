@@ -259,6 +259,7 @@ mod tests {
 
     fn object(id: ElementId, x: f32, y: f32) -> Object {
         Object {
+            glow: Default::default(),
             id,
             transform: Transform {
                 position: Vec2::new(x, y) * CELL,

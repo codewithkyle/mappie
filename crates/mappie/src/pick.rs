@@ -343,6 +343,7 @@ mod tests {
 
     fn object(id: u64, x: f32, layer: i32) -> Object {
         Object {
+            glow: Default::default(),
             id,
             transform: Transform {
                 position: Vec2::new(x, 0.0),

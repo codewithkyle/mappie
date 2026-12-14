@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use glam::{UVec2, Vec2};
 use image::RgbaImage;
 use mappie_assets::AssetLibrary;
+use mappie_doc::Glow;
 use mappie_doc::terrain::MAX_SLOTS;
 
 use crate::textures::{PreparedTexture, TextureKind, prepare};
@@ -34,20 +35,31 @@ pub struct Params {
     count: u32,
     _pad: [u32; 2],
     /// Each slot's texture size in texels (x, y), which is how many world
-    /// units it covers before repeating.
+    /// units it covers before repeating, and its glow's match (z).
     sizes: [[f32; 4]; MAX_SLOTS],
+    /// Each slot's glow: its colour (sRGB) and strength, 0 for none.
+    glows: [[f32; 4]; MAX_SLOTS],
 }
 
 impl Params {
-    pub fn new(smooth_blending: bool, sizes: &[Vec2]) -> Self {
+    /// `glows` has each slot's glow, if it has one.
+    pub fn new(smooth_blending: bool, sizes: &[Vec2], glows: &[Option<Glow>]) -> Self {
         let mut params = Self {
             smooth_blending: u32::from(smooth_blending),
             count: sizes.len().min(MAX_SLOTS) as u32,
             _pad: [0; 2],
             sizes: [[1.0, 1.0, 0.0, 0.0]; MAX_SLOTS],
+            glows: [[0.0; 4]; MAX_SLOTS],
         };
         for (to, size) in params.sizes.iter_mut().zip(sizes) {
             *to = [size.x, size.y, 0.0, 0.0];
+        }
+        for (i, glow) in glows.iter().enumerate().take(MAX_SLOTS) {
+            if let Some(g) = glow {
+                let [r, gr, b, _] = g.color.to_f32();
+                params.glows[i] = [r, gr, b, g.strength.clamp(0.0, Glow::MAX_STRENGTH)];
+                params.sizes[i][2] = g.matching.clamp(0.0, 1.0);
+            }
         }
         params
     }
@@ -335,9 +347,13 @@ mod tests {
 
     #[test]
     fn params_hold_each_size() {
-        let p = Params::new(true, &[Vec2::new(770.0, 770.0), Vec2::new(584.0, 574.0)]);
+        let p = Params::new(
+            true,
+            &[Vec2::new(770.0, 770.0), Vec2::new(584.0, 574.0)],
+            &[],
+        );
         assert_eq!((p.smooth_blending, p.count), (1, 2));
         assert_eq!(p.sizes[1], [584.0, 574.0, 0.0, 0.0]);
-        assert_eq!(std::mem::size_of::<Params>(), 16 + 16 * MAX_SLOTS);
+        assert_eq!(std::mem::size_of::<Params>(), 16 + 32 * MAX_SLOTS);
     }
 }

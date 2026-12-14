@@ -56,6 +56,7 @@ fn map(light_height: Option<f32>) -> Document {
 /// a quarter of a cell wide.
 fn fence(height: Height) -> PathElement {
     PathElement {
+        glow: Default::default(),
         id: 2,
         transform: Transform::default(),
         points: vec![cells(4.0, -1.0), cells(4.0, 7.0)],
@@ -224,6 +225,7 @@ fn any_height_casts_a_shadow_as_long_as_it_is_tall() {
         // A cave counts as roofed; a plain floor is in the open.
         level.cave = None;
         level.patterns.push(Pattern {
+            glow: Default::default(),
             id: 1,
             transform: Transform::default(),
             shape_rotation: 0.0,

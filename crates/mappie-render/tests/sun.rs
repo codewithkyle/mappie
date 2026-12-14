@@ -32,6 +32,7 @@ fn map() -> Document {
     level.sun.angle = 45.0;
     level.sun.color = Color::WHITE;
     level.patterns.push(Pattern {
+        glow: Default::default(),
         id: 1,
         transform: Transform::default(),
         shape_rotation: 0.0,
@@ -65,6 +66,7 @@ fn map() -> Document {
         blocked_side: Default::default(),
     });
     level.paths.push(PathElement {
+        glow: Default::default(),
         id: 3,
         transform: Transform::default(),
         points: vec![cells(16.0, -1.0), cells(16.0, 11.0)],

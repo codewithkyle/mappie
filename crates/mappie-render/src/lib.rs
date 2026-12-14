@@ -4,6 +4,7 @@
 //! added between drawing and display), then [`Renderer::blit`] copies it into
 //! whatever pass the host UI provides.
 
+pub mod glow;
 pub mod headless;
 pub mod lighting;
 pub mod mesh;
@@ -29,6 +30,10 @@ use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
 use water::WaterGpu;
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// What glows, drawn alongside the map (`MapOut` in common.wgsl).
+const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// The map's shaders draw its colours and what glows.
+const MAP_TARGETS: [wgpu::TextureFormat; 2] = [OFFSCREEN_FORMAT, GLOW_FORMAT];
 
 /// Color behind and around the map, sRGB-encoded like the rest of the scene.
 const BACKGROUND: wgpu::Color = wgpu::Color {
@@ -208,6 +213,8 @@ struct Scene {
 struct Offscreen {
     size: UVec2,
     view: wgpu::TextureView,
+    /// What glows there.
+    glow: wgpu::TextureView,
 }
 
 pub struct Renderer {
@@ -305,7 +312,8 @@ impl Renderer {
             array_stride: size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![
-                0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4
+                0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
+                5 => Float32x4, 6 => Float32
             ],
         })];
         let sprite_pipeline = pipeline(
@@ -315,7 +323,7 @@ impl Renderer {
             &sprite_shader,
             &vertex_layout,
             ("vs_main", "fs_main"),
-            OFFSCREEN_FORMAT,
+            &MAP_TARGETS,
             premultiplied,
         );
         // The tallest occluder wins where they overlap, and covered areas
@@ -335,7 +343,7 @@ impl Renderer {
             &sprite_shader,
             &vertex_layout,
             ("vs_main", "fs_mask"),
-            lighting::MASK_FORMAT,
+            &[lighting::MASK_FORMAT],
             keep_most,
         );
         let covered_pipeline = pipeline(
@@ -345,7 +353,7 @@ impl Renderer {
             &sprite_shader,
             &vertex_layout,
             ("vs_main", "fs_covered"),
-            lighting::MASK_FORMAT,
+            &[lighting::MASK_FORMAT],
             keep_most,
         );
 
@@ -402,7 +410,7 @@ impl Renderer {
             &terrain_shader,
             &[],
             ("vs_map", "fs_main"),
-            OFFSCREEN_FORMAT,
+            &MAP_TARGETS,
             None,
         );
 
@@ -431,7 +439,7 @@ impl Renderer {
             &water_shader,
             &[],
             ("vs_map", "fs_water"),
-            OFFSCREEN_FORMAT,
+            &MAP_TARGETS,
             premultiplied,
         );
 
@@ -443,7 +451,7 @@ impl Renderer {
             &grid_shader,
             &[],
             ("vs_map", "fs_main"),
-            OFFSCREEN_FORMAT,
+            &MAP_TARGETS,
             premultiplied,
         );
 
@@ -464,6 +472,7 @@ impl Renderer {
                 },
                 texture_entry(3),
                 sampler_entry(4),
+                texture_entry(5),
             ],
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -477,7 +486,7 @@ impl Renderer {
             &blit_shader,
             &[],
             ("vs_main", "fs_main"),
-            target_format,
+            &[target_format],
             None,
         );
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -789,7 +798,12 @@ impl Renderer {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let params = terrain::Params::new(terrain.smooth_blending, &layers.sizes);
+        let glows: Vec<Option<mappie_doc::Glow>> = terrain
+            .slots
+            .iter()
+            .map(|s| s.as_ref().and_then(|t| terrain.glow.get(t)).copied())
+            .collect();
+        let params = terrain::Params::new(terrain.smooth_blending, &layers.sizes, &glows);
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("terrain params"),
             contents: bytemuck::bytes_of(&params),
@@ -885,20 +899,30 @@ impl Renderer {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(self.textures.sampler(Wrap::Clamp)),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&offscreen.glow),
+                },
             ],
         }));
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("map"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &offscreen.view,
+        let attachment = |view, color| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(self.background),
+                    load: wgpu::LoadOp::Clear(color),
                     store: wgpu::StoreOp::Store,
                 },
-            })],
+            })
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("map"),
+            color_attachments: &[
+                attachment(&offscreen.view, self.background),
+                attachment(&offscreen.glow, wgpu::Color::TRANSPARENT),
+            ],
             ..Default::default()
         });
         if let Some(scene) = &self.scene {
@@ -1031,6 +1055,7 @@ impl Renderer {
                 .create_view(&Default::default())
         };
         let albedo = target("lighting albedo", lighting::ALBEDO_FORMAT);
+        let glow = target("lighting glow", GLOW_FORMAT);
         let mask = target("occluder mask", lighting::MASK_FORMAT);
 
         // Draw the map and its occluders over the lighting grid.
@@ -1054,7 +1079,10 @@ impl Renderer {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting albedo"),
-                color_attachments: &[Some(clear(&albedo, BACKGROUND))],
+                color_attachments: &[
+                    Some(clear(&albedo, BACKGROUND)),
+                    Some(clear(&glow, wgpu::Color::TRANSPARENT)),
+                ],
                 ..Default::default()
             });
             self.draw_scene(&mut pass, scene, &self.bake_globals_bind_group, false);
@@ -1087,6 +1115,7 @@ impl Renderer {
             level,
             settings,
             &albedo,
+            &glow,
             &mask,
             covered,
             self.geometry_generation,
@@ -1109,23 +1138,29 @@ impl Renderer {
     }
 
     fn create_offscreen(&self, device: &wgpu::Device, size: UVec2) -> Offscreen {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("map offscreen"),
-            size: wgpu::Extent3d {
-                width: size.x,
-                height: size.y,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let target = |label, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: size.x,
+                        height: size.y,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
         Offscreen {
             size,
-            view: texture.create_view(&Default::default()),
+            view: target("map offscreen", OFFSCREEN_FORMAT),
+            glow: target("map glow", GLOW_FORMAT),
         }
     }
 }
@@ -1169,9 +1204,19 @@ fn pipeline(
     shader: &wgpu::ShaderModule,
     buffers: &[Option<wgpu::VertexBufferLayout>],
     (vs_entry, fs_entry): (&str, &str),
-    format: wgpu::TextureFormat,
+    formats: &[wgpu::TextureFormat],
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
+    let targets: Vec<Option<wgpu::ColorTargetState>> = formats
+        .iter()
+        .map(|&format| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        })
+        .collect();
     let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().copied().map(Some).collect();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -1194,11 +1239,7 @@ fn pipeline(
             module: shader,
             entry_point: Some(fs_entry),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &targets,
         }),
         multiview_mask: None,
         cache: None,

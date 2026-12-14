@@ -634,6 +634,7 @@ impl ObjectTool {
     fn object(&self, texture: AssetPath, position: Vec2) -> Object {
         let look = self.look();
         Object {
+            glow: Default::default(),
             id: 0,
             transform: Transform {
                 position,

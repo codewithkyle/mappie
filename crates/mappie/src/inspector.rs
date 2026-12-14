@@ -2,8 +2,9 @@
 //! same-kind elements share.
 
 use eframe::egui;
+use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Element, Kind};
-use mappie_doc::{BlockedSide, Blocks, Color, Height, Lighting, PortalKind, Transform};
+use mappie_doc::{BlockedSide, Blocks, Color, Glow, Height, Lighting, PortalKind, Transform};
 
 use crate::theme;
 
@@ -46,7 +47,14 @@ pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>
 
 /// Shows `e`'s properties. Positions, ranges and heights are in grid cells;
 /// `lighting` is the map's, for the heights lights hang at and walls stand.
-pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, lighting: &Lighting) -> Option<Edited> {
+/// `glow_start` gives the colour a glow starts with ([`glow_start`]).
+pub fn ui(
+    ui: &mut egui::Ui,
+    e: &Element,
+    cell: f32,
+    lighting: &Lighting,
+    glow_start: &dyn Fn(&Element) -> Color,
+) -> Option<Edited> {
     let mut out = e.clone();
     let mut n = Notes::default();
 
@@ -128,6 +136,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, lighting: &Lighting) -> Opt
                 blocks_row(ui, &mut o.blocks, &mut n);
                 let usable = has_height(o.blocks, BlockedSide::Both);
                 height_row(ui, usable, &mut o.height, lighting.wall_height, &mut n);
+                glow_row(ui, &mut o.glow, &|| glow_start(e), &mut n);
             }
             Element::Tiles(t) => {
                 ui.label("Tint");
@@ -183,6 +192,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, lighting: &Lighting) -> Opt
                 let usable = has_height(p.blocks, p.blocked_side);
                 height_row(ui, usable, &mut p.height, lighting.wall_height, &mut n);
                 side_row(ui, p.blocks, &mut p.blocked_side, &mut n);
+                glow_row(ui, &mut p.glow, &|| glow_start(e), &mut n);
             }
             Element::Pattern(p) => {
                 position(ui, &mut p.transform.position, cell, &mut n);
@@ -192,6 +202,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, lighting: &Lighting) -> Opt
                     "Edit layer",
                 );
                 ui.end_row();
+                glow_row(ui, &mut p.glow, &|| glow_start(e), &mut n);
             }
         }
     });
@@ -572,6 +583,7 @@ pub fn group_ui(
     ui: &mut egui::Ui,
     group: &[Element],
     wall_height: f32,
+    glow_start: &dyn Fn(&Element) -> Color,
 ) -> Option<(Vec<Element>, &'static str, bool)> {
     let kind = group.first()?.kind();
     if group.iter().any(|e| e.kind() != kind) {
@@ -669,8 +681,176 @@ pub fn group_ui(
             }
             ui.end_row();
         }
+        let mut copies = group.to_vec();
+        let mut glows: Vec<Option<Glow>> =
+            copies.iter_mut().filter_map(glow_of).map(|g| *g).collect();
+        if glows.len() == group.len() {
+            let start = |i: usize| glow_start(&group[i]);
+            if let Some((label, merge)) = glow_rows(ui, &mut glows, &start) {
+                for (e, g) in copies.iter_mut().zip(glows) {
+                    if let Some(v) = glow_of(e) {
+                        *v = g;
+                    }
+                }
+                edited = Some((copies, label, merge));
+            }
+        }
     });
     edited
+}
+
+/// What glows of `e`, if it can.
+fn glow_of(e: &mut Element) -> Option<&mut Option<Glow>> {
+    match e {
+        Element::Object(o) => Some(&mut o.glow),
+        Element::Path(p) => Some(&mut p.glow),
+        Element::Pattern(p) => Some(&mut p.glow),
+        _ => None,
+    }
+}
+
+/// The colour a glow on `e` starts with: its art's brightest strong
+/// colour, tinted as it's drawn. An object recoloured shows its custom
+/// colour where its art is red, so a red glow starts with that instead.
+pub fn glow_start(assets: &AssetLibrary, e: &Element) -> Color {
+    let (texture, tint) = match e {
+        Element::Object(o) => (&o.texture, Color::WHITE),
+        Element::Path(p) => (&p.texture, Color::WHITE),
+        Element::Pattern(p) => (&p.texture, p.color),
+        _ => return Color::WHITE,
+    };
+    let Ok(img) = assets.load_image(texture) else {
+        // Built-in art is plain white.
+        return Color::rgba(tint.r, tint.g, tint.b, 255);
+    };
+    let art = mappie_render::glow::color_of(&mappie_assets::shrink(img, GLOW_SAMPLE_SIZE));
+    if let Element::Object(o) = e
+        && let Some(c) = o.custom_color
+        && art.r > art.g.max(art.b)
+    {
+        return Color::rgba(c.r, c.g, c.b, 255);
+    }
+    let times = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+    Color::rgba(
+        times(art.r, tint.r),
+        times(art.g, tint.g),
+        times(art.b, tint.b),
+        255,
+    )
+}
+
+/// How big art is made before its glow's colour is chosen from it.
+const GLOW_SAMPLE_SIZE: u32 = 256;
+
+/// The glow rows of an element's form.
+fn glow_row(ui: &mut egui::Ui, glow: &mut Option<Glow>, start: &dyn Fn() -> Color, n: &mut Notes) {
+    let mut glows = [*glow];
+    if let Some(edit) = glow_rows(ui, &mut glows, &|_| start()) {
+        *glow = glows[0];
+        n.edit = Some(edit);
+    }
+}
+
+/// Rows of a form for how `glows` glow, one per element: whether they do,
+/// and if they all do, the first's colour, brightness and match, which
+/// changing sets for all. `start(i)` gives the colour element `i`'s glow
+/// starts with. Returns the undo label and whether it continues the last
+/// frame's edit.
+pub fn glow_rows(
+    ui: &mut egui::Ui,
+    glows: &mut [Option<Glow>],
+    start: &dyn Fn(usize) -> Color,
+) -> Option<(&'static str, bool)> {
+    let mut edit = None;
+    let on = glows.iter().filter(|g| g.is_some()).count();
+    let mut all = on > 0 && on == glows.len();
+    let label = ui.label("Glow");
+    let r = ui
+        .add(egui::Checkbox::without_text(&mut all).indeterminate(on > 0 && on < glows.len()))
+        .labelled_by(label.id)
+        .on_hover_text(
+            "Shows in its own colours even in the dark, and lights what's near it. \
+             Only Mappie draws this.",
+        );
+    if r.changed() {
+        for (i, g) in glows.iter_mut().enumerate() {
+            *g = if all {
+                g.or_else(|| Some(Glow::of(start(i))))
+            } else {
+                None
+            };
+        }
+        edit = Some((if all { "Turn glow on" } else { "Turn glow off" }, false));
+    }
+    ui.end_row();
+    let Some(&Some(first)) = glows.first() else {
+        return edit;
+    };
+    if glows.iter().any(Option::is_none) {
+        return edit;
+    }
+    let set = |glows: &mut [Option<Glow>], f: &dyn Fn(&mut Glow, usize)| {
+        for (i, g) in glows.iter_mut().enumerate() {
+            if let Some(g) = g {
+                f(g, i);
+            }
+        }
+    };
+
+    ui.label("Glow colour")
+        .on_hover_text("The colour of the art that glows. Brighter, paler parts of it glow too.");
+    ui.horizontal(|ui| {
+        let c = first.color;
+        let mut rgb = [c.r, c.g, c.b];
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            set(glows, &|g, _| {
+                g.color = Color::rgba(rgb[0], rgb[1], rgb[2], 255)
+            });
+            // The picker changes the colour every frame while open.
+            edit = Some(("Edit glow colour", true));
+        }
+        if ui
+            .small_button("From art")
+            .on_hover_text("Choose the art's brightest colour again")
+            .clicked()
+        {
+            set(glows, &|g, i| g.color = start(i));
+            edit = Some(("Edit glow colour", false));
+        }
+    });
+    ui.end_row();
+
+    let label = ui.label("Brightness");
+    let mut strength = first.strength;
+    let r = ui
+        .add(
+            egui::Slider::new(&mut strength, 0.0..=Glow::MAX_STRENGTH)
+                .logarithmic(true)
+                .smallest_positive(0.1)
+                .max_decimals(2),
+        )
+        .labelled_by(label.id)
+        .on_hover_text("1 shows it in its own colours, as in full light; more is brighter still");
+    if r.changed() {
+        set(glows, &|g, _| g.strength = strength);
+        edit = Some(("Edit glow brightness", r.dragged() && !r.drag_started()));
+    }
+    ui.end_row();
+
+    let label = ui.label("Glow match");
+    let mut matching = first.matching;
+    let r = ui
+        .add(egui::Slider::new(&mut matching, 0.0..=1.0).max_decimals(2))
+        .labelled_by(label.id)
+        .on_hover_text(
+            "How far from the glow colour the art still glows. All the way right, all of it does.",
+        );
+    if r.changed() {
+        set(glows, &|g, _| g.matching = matching);
+        edit = Some(("Edit glow match", r.dragged() && !r.drag_started()));
+    }
+    ui.end_row();
+    edit
 }
 
 /// Which edit, if any, the widgets made this frame.
@@ -748,6 +928,7 @@ mod tests {
 
     fn path(width: f32) -> Element {
         Element::Path(mappie_doc::PathElement {
+            glow: Default::default(),
             id: 1,
             transform: Transform::default(),
             points: vec![glam::Vec2::ZERO, glam::Vec2::X],
@@ -826,7 +1007,7 @@ mod tests {
         let group = vec![wall(1, LightAndVision), wall(2, None), wall(3, Vision)];
         let mut h = Harness::new_ui_state(
             |ui, group: &mut Vec<Element>| {
-                if let Some((edited, label, _)) = group_ui(ui, group, 2.5) {
+                if let Some((edited, label, _)) = group_ui(ui, group, 2.5, &|_| Color::WHITE) {
                     assert_eq!(label, BLOCKS_UNDO);
                     *group = edited;
                 }
@@ -849,7 +1030,9 @@ mod tests {
     fn one_element_chooses_what_it_blocks() {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &Lighting::default()) {
+                if let Some((edited, label, _)) =
+                    super::ui(ui, e, 256.0, &Lighting::default(), &|_| Color::WHITE)
+                {
                     assert_eq!(label, BLOCKS_UNDO);
                     *e = edited;
                 }
@@ -882,7 +1065,9 @@ mod tests {
         });
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &Lighting::default()) {
+                if let Some((edited, label, _)) =
+                    super::ui(ui, e, 256.0, &Lighting::default(), &|_| Color::WHITE)
+                {
                     assert_eq!(label, "Edit kind");
                     *e = edited;
                 }
@@ -904,6 +1089,7 @@ mod tests {
     #[test]
     fn mixed_kinds_share_nothing() {
         let object = Element::Object(mappie_doc::Object {
+            glow: Default::default(),
             id: 2,
             transform: Transform::default(),
             mirror: false,
@@ -915,7 +1101,12 @@ mod tests {
             height: Default::default(),
         });
         let h = Harness::new_ui(|ui| {
-            assert!(group_ui(ui, &[wall(1, Blocks::None), object.clone()], 2.5).is_none());
+            assert!(
+                group_ui(ui, &[wall(1, Blocks::None), object.clone()], 2.5, &|_| {
+                    Color::WHITE
+                })
+                .is_none()
+            );
         });
         assert!(h.query_by_label("Blocks").is_none());
     }

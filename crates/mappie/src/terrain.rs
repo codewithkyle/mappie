@@ -2,15 +2,16 @@
 
 use eframe::egui::{self, CursorIcon, Key, Modifiers, Sense};
 use glam::Vec2;
+use mappie_assets::AssetLibrary;
 use mappie_doc::terrain::{Brush, MAX_SLOTS, Stroke};
-use mappie_doc::{Grid, Terrain};
+use mappie_doc::{Color, Grid, Terrain};
 
-use crate::browser;
 use crate::objects::{AssetBrowser, Catalog};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
+use crate::{browser, inspector};
 
 /// Grounds a new map can start with: Dungeondraft's built-ins.
 pub const STARTING_TEXTURES: [&str; 4] = [
@@ -19,6 +20,15 @@ pub const STARTING_TEXTURES: [&str; 4] = [
     "res://textures/terrain/terrain_gravel.png",
     "res://textures/terrain/terrain_sand.png",
 ];
+/// The colour a glow on terrain `texture` starts with: its brightest
+/// strong colour.
+pub fn glow_start(assets: &AssetLibrary, texture: &str) -> Color {
+    match assets.load_image(texture) {
+        Ok(img) => mappie_render::glow::color_of_ground(&mappie_assets::shrink(img, 256)),
+        Err(_) => Color::WHITE,
+    }
+}
+
 /// Keys that choose the first layers.
 const LAYER_KEYS: [Key; 9] = [
     Key::Num1,
@@ -278,12 +288,16 @@ impl TerrainTool {
 
     /// The brush and terrain settings. Returns new terrain, and what to
     /// call the change, if the settings were edited.
+    /// The terrain's settings and the brush's. `glow_start` gives the
+    /// colour a texture's glow starts with. Returns new terrain, what to
+    /// call the change and whether it continues the last frame's.
     pub fn options_ui(
         &mut self,
         ui: &mut egui::Ui,
         terrain: Option<&Terrain>,
         grid: &Grid,
-    ) -> Option<(Terrain, &'static str)> {
+        glow_start: &dyn Fn(&str) -> Color,
+    ) -> Option<(Terrain, &'static str, bool)> {
         theme::section(ui, "Terrain");
         let mut on = terrain.is_some_and(|t| t.enabled);
         if ui.checkbox(&mut on, "Terrain on").changed() {
@@ -296,7 +310,7 @@ impl TerrainTool {
             } else {
                 "Turn terrain off"
             };
-            return Some((t, label));
+            return Some((t, label, false));
         }
         let terrain = terrain.filter(|t| t.enabled)?;
 
@@ -308,7 +322,23 @@ impl TerrainTool {
         if blending.changed() {
             let mut t = terrain.clone();
             t.smooth_blending = smooth;
-            edited = Some((t, "Change terrain blending"));
+            edited = Some((t, "Change terrain blending", false));
+        }
+        if let Some(Some(texture)) = terrain.slots.get(self.slot) {
+            theme::section(ui, &format!("Layer {} glow", self.slot + 1));
+            ui.weak("Wherever this layer's texture is painted.");
+            theme::form(ui, "terrain glow", |ui| {
+                let mut glows = [terrain.glow.get(texture).copied()];
+                let start = |_| glow_start(texture);
+                if let Some((label, merge)) = inspector::glow_rows(ui, &mut glows, &start) {
+                    let mut t = terrain.clone();
+                    match glows[0] {
+                        Some(g) => t.glow.insert(texture.clone(), g),
+                        None => t.glow.remove(texture),
+                    };
+                    edited = Some((t, label, merge));
+                }
+            });
         }
         theme::section(ui, "Brush");
         theme::form(ui, "brush", |ui| {

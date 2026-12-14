@@ -323,6 +323,7 @@ impl Importer {
                 .patterns
                 .iter()
                 .map(|p| Pattern {
+                    glow: Default::default(),
                     id: self.id(&p.node_id),
                     transform: transform(p.position, p.rotation, p.scale),
                     shape_rotation: p.shape_rotation,
@@ -339,6 +340,7 @@ impl Importer {
                 .paths
                 .iter()
                 .map(|p| PathElement {
+                    glow: Default::default(),
                     id: self.id(&p.node_id),
                     transform: transform(p.position, p.rotation, p.scale),
                     points: p.edit_points.iter().map(v).collect(),
@@ -360,6 +362,7 @@ impl Importer {
                 .objects
                 .iter()
                 .map(|o| Object {
+                    glow: Default::default(),
                     id: self.id(&o.node_id),
                     transform: transform(o.position, o.rotation, o.scale),
                     mirror: o.mirror,
@@ -428,6 +431,7 @@ impl Importer {
             ));
         }
         let mut terrain = Terrain {
+            glow: Default::default(),
             enabled: t.enabled,
             smooth_blending: t.smooth_blending,
             slots,

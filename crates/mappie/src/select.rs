@@ -237,13 +237,17 @@ impl Target<'_> {
     }
 
     /// Replaces the level's terrain as one undo step.
-    pub fn set_terrain(&mut self, terrain: Terrain, label: &str) -> Changed {
+    /// Replaces the level's terrain as one undo step; `merge` folds it
+    /// into the last step if that was the same kind of change, as when
+    /// dragging a slider.
+    pub fn set_terrain(&mut self, terrain: Terrain, label: &str, merge: bool) -> Changed {
         let before = self.doc.levels[self.level].terrain.replace(terrain.clone());
         let change = TerrainChange::Replaced {
             before,
             after: Some(terrain),
         };
-        self.commit_terrain(label, change);
+        self.history
+            .push_merging(Edit::terrain(label, self.level, change), merge);
         Changed {
             lighting: true,
             terrain: true,

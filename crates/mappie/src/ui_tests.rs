@@ -1991,6 +1991,7 @@ fn the_map_grows_and_shrinks_on_any_side() {
     h.state_mut().create(crate::new_map::NewMap::default());
     h.run_steps(3);
     let object = |x: f32| mappie_doc::Object {
+        glow: Default::default(),
         id: x as u64 + 1000,
         transform: mappie_doc::Transform {
             position: Vec2::new(x, 256.0),
@@ -3368,6 +3369,7 @@ fn a_paste_asks_for_the_packs_it_needs() {
     h.run_steps(2);
 
     let object = |pack: &str| mappie_doc::Object {
+        glow: Default::default(),
         id: 1,
         transform: mappie_doc::Transform {
             position: Vec2::splat(512.0),
@@ -3673,6 +3675,7 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     ));
     level.ambient_light = mappie_doc::Color::rgba(40, 40, 50, 255);
     level.objects.push(mappie_doc::Object {
+        glow: Default::default(),
         id: object,
         transform: mappie_doc::Transform {
             position: Vec2::new(5.0, 4.0) * cell,
@@ -3856,6 +3859,7 @@ fn the_sun_is_set_on_the_map_page() {
     level.portals.clear();
     for (i, x) in [9.5_f32, 11.0].into_iter().enumerate() {
         level.objects.push(mappie_doc::Object {
+            glow: Default::default(),
             id: 2 + i as u64,
             transform: mappie_doc::Transform {
                 position: Vec2::new(x, 5.0) * cell,
@@ -3923,4 +3927,110 @@ fn the_sun_is_set_on_the_map_page() {
     h.run_steps(2);
     let toggle = h.get_by_label("Sun or moon on this level");
     assert!(egui_kittest::kittest::NodeT::accesskit_node(&toggle).is_disabled());
+}
+
+#[test]
+fn glow_is_set_on_objects_and_terrain_textures() {
+    let Some(mut h) = harness() else { return };
+    let embers = "res://packs/FA35OB02/textures/objects/Lightsources/Bonfire_Pyres/\
+                  Bonfire_Pyre_Wood_Embers_C1_2x2.webp";
+    if !h.state().assets.contains(embers) {
+        eprintln!("ember art missing; skipping");
+        return;
+    }
+    // A dark map with a dying bonfire.
+    let mut doc = mappie_doc::Document::new(10, 8);
+    let cell = doc.grid.cell_size;
+    let ground = crate::terrain::STARTING_TEXTURES[1];
+    doc.next_id = 2;
+    let level = &mut doc.levels[0];
+    level.terrain = Some(mappie_doc::Terrain::new(
+        &doc.grid,
+        vec![Some(ground.to_owned())],
+    ));
+    level.ambient_light = mappie_doc::Color::rgba(20, 20, 28, 255);
+    level.objects.push(mappie_doc::Object {
+        id: 1,
+        transform: mappie_doc::Transform {
+            position: Vec2::new(5.0, 4.0) * cell,
+            ..Default::default()
+        },
+        mirror: false,
+        texture: embers.to_owned(),
+        layer: 100,
+        shadow: false,
+        blocks: Blocks::None,
+        custom_color: None,
+        height: Default::default(),
+        glow: None,
+    });
+    h.state_mut().show_document(doc, None, Vec::new());
+    h.run_steps(3);
+    let undo_label = |h: &Harness<App>| {
+        let label = h.state().doc.as_ref().unwrap().history.undo_label();
+        label.map(str::to_owned)
+    };
+    let glow = |h: &Harness<App>| current_level(h).objects[0].glow;
+    h.state_mut().doc.as_mut().unwrap().selection = [ElementRef {
+        kind: Kind::Object,
+        id: 1,
+    }]
+    .into_iter()
+    .collect();
+    h.run_steps(2);
+    shot(&mut h, "glow-off");
+
+    // Turned on, it glows in the embers' orange.
+    assert!(h.query_by_label("Brightness").is_none());
+    h.get_by_role_and_label(Role::CheckBox, "Glow").click();
+    h.run_steps(3);
+    let g = glow(&h).expect("glowing");
+    let c = g.color;
+    assert!(c.r > c.g && c.g > c.b && c.r > 150, "{c:?}");
+    assert_eq!(
+        (g.strength, g.matching),
+        (1.0, mappie_doc::Glow::DEFAULT_MATCH)
+    );
+    assert_eq!(undo_label(&h).as_deref(), Some("Turn glow on"));
+    shot(&mut h, "glow-on");
+
+    h.get_by_role_and_label(Role::Slider, "Brightness")
+        .set_value_accesskit(3.0);
+    h.run_steps(3);
+    assert_eq!(glow(&h).unwrap().strength, 3.0);
+    assert_eq!(undo_label(&h).as_deref(), Some("Edit glow brightness"));
+    shot(&mut h, "glow-brighter");
+    h.get_by_role_and_label(Role::Slider, "Glow match")
+        .set_value_accesskit(1.0);
+    h.run_steps(3);
+    assert_eq!(glow(&h).unwrap().matching, 1.0);
+    shot(&mut h, "glow-all");
+
+    // Undo goes back through each, to no glow.
+    for _ in 0..3 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    h.run_steps(2);
+    assert_eq!(glow(&h), None);
+
+    // A terrain texture glows wherever it's painted.
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    h.state_mut().set_tool(crate::app::Tool::Terrain);
+    h.run_steps(3);
+    assert!(h.query_by_label("Layer 1 glow").is_some());
+    h.get_by_role_and_label(Role::CheckBox, "Glow").click();
+    h.run_steps(3);
+    let terrain = current_level(&h).terrain.unwrap();
+    assert!(terrain.glow.contains_key(ground), "{:?}", terrain.glow);
+    assert_eq!(undo_label(&h).as_deref(), Some("Turn glow on"));
+    h.get_by_role_and_label(Role::Slider, "Brightness")
+        .set_value_accesskit(0.5);
+    h.run_steps(3);
+    let terrain = current_level(&h).terrain.unwrap();
+    assert_eq!(terrain.glow[ground].strength, 0.5);
+    shot(&mut h, "glow-terrain");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    assert!(current_level(&h).terrain.unwrap().glow.is_empty());
 }

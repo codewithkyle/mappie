@@ -148,6 +148,7 @@ pub fn pattern(texture: &str, layer: i32, shape: Vec<Vec2>) -> Option<Pattern> {
         return None;
     }
     Some(Pattern {
+        glow: Default::default(),
         id: 0,
         transform: Transform::default(),
         shape_rotation: 0.0,

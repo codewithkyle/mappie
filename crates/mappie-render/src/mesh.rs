@@ -6,8 +6,8 @@ use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
 use mappie_doc::{
-    BlockedSide, Cave, Color, DropShadow, Height, Level, Object, PathElement, Pattern, Portal,
-    Tiles, Transform, Wall,
+    BlockedSide, Cave, Color, DropShadow, Glow, Height, Level, Object, PathElement, Pattern,
+    Portal, Tiles, Transform, Wall,
 };
 
 use mappie_assets::RecolorRule;
@@ -27,6 +27,11 @@ pub struct Vertex {
     /// Which pixels `recolor` replaces: `RecolorRule`'s min redness, min
     /// saturation and red tolerance.
     pub rule: [f32; 4],
+    /// How it glows ([`mappie_doc::Glow`]): its colour (sRGB) and
+    /// strength; a strength of 0 doesn't glow.
+    pub glow: [f32; 4],
+    /// The glow's match.
+    pub glow_match: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +177,7 @@ pub fn build_level_parts(
         } else {
             &mut over
         };
+        let first = mesh.vertices.len();
         match item {
             Item::Pattern(p) => pattern(mesh, p, size(&p.texture)),
             Item::Path(p) => path(mesh, p, size(&p.texture), Color::WHITE),
@@ -228,6 +234,19 @@ pub fn build_level_parts(
                     false,
                     Color::WHITE,
                 );
+            }
+        }
+        let glow = match item {
+            Item::Pattern(p) => p.glow,
+            Item::Path(p) => p.glow,
+            Item::Object(o) => o.glow,
+            _ => None,
+        };
+        if let Some(g) = glow {
+            let [r, gr, b, _] = g.color.to_f32();
+            for v in &mut mesh.vertices[first..] {
+                v.glow = [r, gr, b, g.strength.clamp(0.0, Glow::MAX_STRENGTH)];
+                v.glow_match = g.matching.clamp(0.0, 1.0);
             }
         }
     }
@@ -1302,6 +1321,7 @@ mod tests {
 
     fn object(texture: &str, layer: i32, x: f32) -> Object {
         Object {
+            glow: Default::default(),
             id: 0,
             transform: Transform {
                 position: Vec2::new(x, 0.0),
@@ -1618,6 +1638,7 @@ mod tests {
     #[test]
     fn paths_block_light_when_asked() {
         let fence = PathElement {
+            glow: Default::default(),
             id: 1,
             transform: Transform::default(),
             points: vec![Vec2::ZERO, Vec2::new(200.0, 0.0)],
@@ -1823,6 +1844,7 @@ mod tests {
     #[test]
     fn square_pattern_triangulates() {
         let p = Pattern {
+            glow: Default::default(),
             id: 1,
             transform: Transform::default(),
             shape_rotation: 0.0,
@@ -1849,6 +1871,7 @@ mod tests {
     #[test]
     fn a_patterns_tiles_move_with_it() {
         let p = Pattern {
+            glow: Default::default(),
             id: 1,
             transform: Transform {
                 position: Vec2::new(128.0, 0.0),

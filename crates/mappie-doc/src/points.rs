@@ -437,6 +437,7 @@ mod tests {
     fn path_level() -> Level {
         Level {
             paths: vec![PathElement {
+                glow: Default::default(),
                 id: 4,
                 transform: Transform {
                     position: Vec2::new(100.0, 50.0),
@@ -522,6 +523,7 @@ mod tests {
     fn pattern_level() -> Level {
         Level {
             patterns: vec![Pattern {
+                glow: Default::default(),
                 id: 5,
                 transform: Transform {
                     position: Vec2::new(100.0, 50.0),
