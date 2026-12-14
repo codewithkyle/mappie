@@ -473,36 +473,41 @@ impl Blocks {
     }
 }
 
-/// How high lights hang on a new map, in cells; [`Height`]s are shares of
-/// it.
+/// How high lights hang on a new map, in cells.
 pub const STANDARD_LIGHT_HEIGHT: f32 = 1.5;
 
 /// How tall walls are on a new map, in cells (about 12 feet).
 pub const DEFAULT_WALL_HEIGHT: f32 = 2.5;
 
 /// How tall a path or object that blocks light is. Full is as tall as the
-/// walls ([`Lighting::wall_height`]), which blocks light completely, as
-/// everything does in Dungeondraft, unless it's hung higher or it's the
-/// sun. The others are ¾, ½ and ¼ of [`STANDARD_LIGHT_HEIGHT`], whatever
-/// height the map's lights hang at: their shadows end, shorter the lower
-/// they are and the higher the light, and bounced light passes over them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// walls ([`Lighting::wall_height`]), whatever they're set to, which
+/// blocks light completely, as everything does in Dungeondraft, unless
+/// it's hung higher or it's the sun. Otherwise it's a height in cells
+/// ([`Height::MIN`] to [`Height::MAX`]): lower than the walls, its shadows
+/// end, shorter the lower it is and the higher the light, and bounced
+/// light passes over it; taller, it stands over the walls, in the sun's
+/// way and in the way of lights hung above the walls.
+///
+/// Saved as a number of cells. Maps saved when there were only four
+/// heights say `"three_quarters"`, `"half"` or `"quarter"` (of 1.5 cells),
+/// which load as the same heights.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Height {
     #[default]
     Full,
-    ThreeQuarters,
-    Half,
-    Quarter,
+    Cells(f32),
 }
 
 impl Height {
-    pub const ALL: [Height; 4] = [
-        Height::Full,
-        Height::ThreeQuarters,
-        Height::Half,
-        Height::Quarter,
-    ];
+    /// The lowest a height can be, in cells.
+    pub const MIN: f32 = 0.1;
+    /// The tallest a height can be, in cells (75 feet in 5-foot cells).
+    pub const MAX: f32 = 15.0;
+
+    /// `cells` tall, kept within [`Height::MIN`] and [`Height::MAX`].
+    pub fn cells_tall(cells: f32) -> Self {
+        Self::Cells(cells.clamp(Self::MIN, Self::MAX))
+    }
 
     pub fn is_full(&self) -> bool {
         *self == Self::Full
@@ -510,26 +515,53 @@ impl Height {
 
     /// How tall it is in cells; `None` when it's full.
     pub fn cells(self) -> Option<f32> {
-        self.fraction().map(|f| f * STANDARD_LIGHT_HEIGHT)
-    }
-
-    /// Its share of [`STANDARD_LIGHT_HEIGHT`]; `None` when it's full.
-    pub fn fraction(self) -> Option<f32> {
         match self {
             Self::Full => None,
-            Self::ThreeQuarters => Some(0.75),
-            Self::Half => Some(0.5),
-            Self::Quarter => Some(0.25),
+            Self::Cells(c) => Some(c),
         }
     }
 
-    pub fn name(self) -> &'static str {
+    /// How tall it is in cells when the walls are `wall_height`.
+    pub fn cells_with(self, wall_height: f32) -> f32 {
+        self.cells().unwrap_or(wall_height)
+    }
+}
+
+impl Serialize for Height {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Full => "Full",
-            Self::ThreeQuarters => "¾",
-            Self::Half => "½",
-            Self::Quarter => "¼",
+            Self::Full => s.serialize_str("full"),
+            Self::Cells(c) => s.serialize_f32(*c),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Height {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Cells(f32),
+            Named(String),
+        }
+        Ok(match Saved::deserialize(d)? {
+            Saved::Cells(c) => Self::cells_tall(c),
+            Saved::Named(name) => {
+                let share = match name.as_str() {
+                    "full" => return Ok(Self::Full),
+                    "three_quarters" => 0.75,
+                    "half" => 0.5,
+                    "quarter" => 0.25,
+                    other => {
+                        return Err(serde::de::Error::unknown_variant(
+                            other,
+                            &["full", "three_quarters", "half", "quarter"],
+                        ));
+                    }
+                };
+                Self::Cells(share * STANDARD_LIGHT_HEIGHT)
+            }
+        })
     }
 }
 
@@ -1018,13 +1050,32 @@ mod tests {
         assert!(json.get("height").is_none());
         let back: Object = serde_json::from_value(json).unwrap();
         assert_eq!(back.height, Height::Full);
-        o.height = Height::ThreeQuarters;
+        o.height = Height::Cells(3.5);
         let json = serde_json::to_value(&o).unwrap();
-        assert_eq!(json["height"], "three_quarters");
+        assert_eq!(json["height"], 3.5);
         let back: Object = serde_json::from_value(json).unwrap();
-        assert_eq!(back.height, Height::ThreeQuarters);
-        assert_eq!(Height::Half.cells(), Some(0.75));
+        assert_eq!(back.height, Height::Cells(3.5));
         assert_eq!(Height::Full.cells(), None);
+        assert_eq!(Height::Full.cells_with(2.5), 2.5);
+
+        // Saved when there were only four heights, as shares of 1.5 cells.
+        let mut json = serde_json::to_value(&o).unwrap();
+        for (name, cells) in [
+            ("three_quarters", 1.125),
+            ("half", 0.75),
+            ("quarter", 0.375),
+        ] {
+            json["height"] = name.into();
+            let back: Object = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(back.height, Height::Cells(cells), "{name}");
+        }
+        json["height"] = "full".into();
+        let back: Object = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.height, Height::Full);
+        // Out of range, it's kept in.
+        json["height"] = 100.0.into();
+        let back: Object = serde_json::from_value(json).unwrap();
+        assert_eq!(back.height, Height::Cells(Height::MAX));
 
         // Lighting saved before light heights.
         let lighting: Lighting = serde_json::from_str(r#"{"enabled": true}"#).unwrap();

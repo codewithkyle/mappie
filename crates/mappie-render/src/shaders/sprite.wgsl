@@ -81,15 +81,19 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     return recolor(sample, v.recolor, v.rule) * v.color;
 }
 
-/// Light-blocking coverage, for the lighting's occluder mask: red is the
-/// occluder's height as a share of the standard light height, 1 for full
-/// (`mesh::occluder_color`). The pipeline keeps the largest.
+/// Light-blocking coverage, for the lighting's occluder mask: red where
+/// it's as tall as the walls, otherwise its height in blue
+/// (`mesh::occluder_color`). The pipeline keeps the largest of each.
 @fragment
 fn fs_mask(v: VsOut) -> @location(0) vec4<f32> {
     if textureSample(tex, samp, v.uv).a * v.color.a < 0.5 {
         discard;
     }
-    return vec4(v.color.r / v.color.a, 0.0, 0.0, 1.0);
+    let c = v.color.rgb / v.color.a;
+    if c.r > 0.5 {
+        return vec4(1.0, 0.0, 0.0, 1.0);
+    }
+    return vec4(0.0, 0.0, c.b, 1.0);
 }
 
 /// Where the sky is covered, for sunlight: the occluder mask's green

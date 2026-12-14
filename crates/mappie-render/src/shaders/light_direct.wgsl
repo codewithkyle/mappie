@@ -1,7 +1,9 @@
 // Light arriving straight from each light, with soft shadows: every light
 // is a disk, and a texel sees the fraction of it not hidden by occluders.
-// Occluders lower than full stop only rays that pass below their tops, on
-// the way up from the floor (or from their own tops) to the light's height.
+// Occluders lower than the walls stop only rays that pass below their
+// tops, on the way up from the floor (or from their own tops) to the
+// light's height; those taller than the walls stand in the way of the sun
+// and of lights hung above the walls.
 
 struct Light {
     pos: vec2<f32>,
@@ -56,19 +58,33 @@ fn falloff(l: Light, p: vec2<f32>) -> f32 {
 /// it leaves from doesn't shadow it.
 const LIFT: f32 = 1.0;
 
-/// Distance from `at`, `z` texels up, to the nearest lower-than-full
-/// occluder in 3D (across the floor to its outline, and up to its top), or
+/// Distance from `at`, `z` texels up, to the nearest occluder lower than
+/// the walls in 3D (across the floor to its outline, and up to its top), or
 /// `d` if none is nearer than that; 0 inside one. Only when `low`.
 fn low_distance(at: vec2<f32>, z: f32, d: f32, low: bool) -> f32 {
-    // Class 3 holds every lower occluder, so none is nearer than its
-    // distance across the floor (give or take the blend, under a texel).
-    if !low || sdf_class_at(3u, at) - 1.5 >= d {
+    // The last of their fields holds every lower occluder, so none is
+    // nearer than its distance across the floor (give or take the blend,
+    // under a texel).
+    if !low || sdf_class_at(grid.low_count, at) - 1.5 >= d {
         return d;
     }
+    // Of the fields taller than the ray, the lowest is nearest: it holds
+    // all the others' occluders. Those lower than the ray are each further
+    // above, and once that's further than what's been found, so are the
+    // rest.
+    var first = 1u;
+    for (var k = 2u; k <= grid.low_count; k++) {
+        if class_height(k) > z {
+            first = k;
+        }
+    }
     var nearest = d;
-    for (var k = 1u; k <= 3u; k++) {
-        let across = sdf_class_smooth(k, at) - 0.5;
+    for (var k = first; k <= grid.low_count; k++) {
         let over = z - class_height(k);
+        if over >= nearest {
+            break;
+        }
+        let across = sdf_class_smooth(k, at) - 0.5;
         if across <= 0.0 && over <= 0.0 {
             return 0.0;
         }
@@ -121,7 +137,7 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, height: f32, max_skip: f32) -> f32
     // Lower occluders only matter to rays from the floor or from their own
     // tops; from the top of a wall a ray passes over them. The ray climbs
     // from `start` to the light's height.
-    let low = grid.low_occluders != 0u && on_floor;
+    let low = grid.low_count > 0u && on_floor;
     let start = select(0.0, low_top(p) + LIFT, low);
     // A light hung above the walls sees over them.
     let over_walls = height > grid.wall_height;
@@ -200,12 +216,12 @@ fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
         return grid.sun_covered;
     }
     let on_floor = t == 0.0;
-    let low = grid.low_occluders != 0u && on_floor;
+    let low = grid.low_count > 0u && on_floor;
     if low {
         start = low_top(p) + LIFT;
     }
     // Past the tallest occluder's height, nothing is in the way.
-    let top = max(grid.wall_height, class_height(1u));
+    let top = tallest();
     if start >= top {
         return 1.0;
     }

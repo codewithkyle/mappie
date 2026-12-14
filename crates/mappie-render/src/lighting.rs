@@ -79,8 +79,8 @@ struct GridUniform {
     bounce: f32,
     pass_arg: u32,
     cascade_count: u32,
-    standard_height: f32,
-    low_occluders: u32,
+    cell: f32,
+    low_count: u32,
     wall_height: f32,
     sun_on: u32,
     sun_dir: [f32; 2],
@@ -90,14 +90,36 @@ struct GridUniform {
     sun_step: f32,
     sun_covered: f32,
     sky_on: u32,
-    _pad: [u32; 2],
+    tall_count: u32,
+    _pad: u32,
     sky_color: [f32; 3],
     _pad2: u32,
+    /// After the walls' field, the heights of the others, in texels
+    /// (light_trace.wgsl).
+    class_heights: [[f32; 4]; 3],
 }
 
-/// Occluder distance fields: full height, then lower ones at least ¾, ½
-/// and ¼ of the standard light height (light_trace.wgsl).
-const SDF_CLASSES: u32 = 4;
+/// The heights of the distance fields after the walls' (lower ones, then
+/// taller ones; see [`crate::mesh::HeightClasses`]), in texels, as
+/// `GridUniform::class_heights` holds them.
+fn class_heights(classes: &crate::mesh::HeightClasses, texels_per_cell: f32) -> [[f32; 4]; 3] {
+    let mut out = [[0.0; 4]; 3];
+    for (i, h) in classes.low.iter().chain(&classes.tall).enumerate() {
+        out[i / 4][i % 4] = h * texels_per_cell;
+    }
+    out
+}
+
+/// The longest jump when flooding the distance fields of heights other
+/// than the walls': they find what's within about twice this many texels,
+/// and further than that is as good as nowhere. Rays step at most 32
+/// texels, and penumbras are seldom that wide.
+const HEIGHT_REACH: u32 = 128;
+
+const _: () = assert!(
+    crate::mesh::MAX_LOW_HEIGHTS + crate::mesh::MAX_TALL_HEIGHTS <= 12,
+    "class_heights holds 12"
+);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -574,6 +596,7 @@ impl LightBaker {
         if lights.is_empty() {
             lights.push(bytemuck::Zeroable::zeroed());
         }
+        let classes = crate::mesh::HeightClasses::of(level, settings.wall_height);
         let [ar, ag, ab, _] = level.ambient_light.to_f32();
         let sun = &level.sun;
         let [sr, sg, sb, _] = sun.color.to_f32();
@@ -589,8 +612,8 @@ impl LightBaker {
             bounce: settings.bounce,
             pass_arg: 0,
             cascade_count: grid.cascades,
-            standard_height: mappie_doc::STANDARD_LIGHT_HEIGHT * cell_size / grid.texel,
-            low_occluders: u32::from(crate::mesh::has_low_occluders(level)),
+            cell: cell_size / grid.texel,
+            low_count: classes.low.len() as u32,
             wall_height: settings.wall_height * cell_size / grid.texel,
             sun_on: u32::from(sun.enabled && sun.intensity > 0.0),
             sun_dir: sun.toward().into(),
@@ -601,9 +624,11 @@ impl LightBaker {
             sun_step: sun.elevation().cos(),
             sun_covered: if covered { 0.0 } else { 1.0 },
             sky_on: u32::from(sky.is_on()),
-            _pad: [0; 2],
+            tall_count: classes.tall.len() as u32,
+            _pad: 0,
             sky_color: [kr, kg, kb].map(|c| c * sky.intensity),
             _pad2: 0,
+            class_heights: class_heights(&classes, cell_size / grid.texel),
         };
         let uniform = |pass_arg: u32| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -657,10 +682,10 @@ impl LightBaker {
         let groups = |s: UVec2| (s.x.div_ceil(8), s.y.div_ceil(8), 1);
         let (gx, gy, gz) = groups(size);
 
-        // Occluder distance fields, one per height class; the lower ones
-        // only when something is lower than full.
+        // Occluder distance fields: the walls', and one per other height.
+        let fields = 1 + base.low_count + base.tall_count;
         let seeds = [storage("seeds a", texels), storage("seeds b", texels)];
-        let sdf = storage("sdf", texels * u64::from(SDF_CLASSES));
+        let sdf = storage("sdf", texels * u64::from(fields));
         let sdf_group = |u: &wgpu::Buffer, from: usize| {
             self.sdf.bind(
                 device,
@@ -689,19 +714,21 @@ impl LightBaker {
                 [sdf_group(&u, 0), sdf_group(&u, 1)]
             })
             .collect();
-        let classes = if base.low_occluders != 0 {
-            SDF_CLASSES
-        } else {
-            1
-        };
-        for class in 0..classes {
+        for class in 0..fields {
             let u = uniform(class);
             pass.set_pipeline(&self.sdf.pipelines[0]);
             pass.set_bind_group(0, &sdf_group(&u, 1), &[]);
             pass.dispatch_workgroups(gx, gy, gz);
             let mut current = 0; // seeds[current] holds the latest result
             pass.set_pipeline(&self.sdf.pipelines[1]);
-            for groups in &jump_groups {
+            // Distances to what's lower or taller than the walls only
+            // matter near them (see `HEIGHT_REACH`).
+            let skip = if class == 0 {
+                0
+            } else {
+                jumps.iter().take_while(|&&j| j > HEIGHT_REACH).count()
+            };
+            for groups in &jump_groups[skip..] {
                 pass.set_bind_group(0, &groups[current], &[]);
                 pass.dispatch_workgroups(gx, gy, gz);
                 current = 1 - current;

@@ -3724,7 +3724,7 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     );
 
     // Until it blocks light, it has no height to set.
-    let height = h.get_by_role_and_label(Role::ComboBox, "Height");
+    let height = h.get_by_role_and_label(Role::SpinButton, "Height");
     assert!(egui_kittest::kittest::NodeT::accesskit_node(&height).is_disabled());
     h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
     h.run_steps(2);
@@ -3732,14 +3732,17 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     h.run_steps(3);
     assert_eq!(object_of(&h).blocks, Blocks::LightAndVision);
     assert_eq!(object_of(&h).height, Height::Full);
+    // As tall as the walls until it's changed.
+    let spin = h.get_by_role_and_label(Role::SpinButton, "Height");
+    assert_eq!(spin.value().as_deref(), Some("Full"));
+    assert!(h.query_by_label("Full").is_none());
     shot(&mut h, "height-full");
 
     // Lower, its shadow ends.
-    h.get_by_role_and_label(Role::ComboBox, "Height").click();
-    h.run_steps(2);
-    h.get_by_label("½").click();
+    h.get_by_role_and_label(Role::SpinButton, "Height")
+        .set_value_accesskit(0.75);
     h.run_steps(3);
-    assert_eq!(object_of(&h).height, Height::Half);
+    assert_eq!(object_of(&h).height, Height::Cells(0.75));
     assert_eq!(
         undo_label(&h).as_deref(),
         Some(crate::inspector::HEIGHT_UNDO)
@@ -3797,6 +3800,30 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     assert_eq!(light_of(&h).height, None);
     key(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(object_of(&h).height, Height::Full);
+
+    // Taller than the walls, then back to full with the button.
+    h.get_by_label("Properties").click();
+    h.run_steps(2);
+    select(
+        &mut h,
+        ElementRef {
+            kind: Kind::Object,
+            id: object,
+        },
+    );
+    h.get_by_role_and_label(Role::SpinButton, "Height")
+        .set_value_accesskit(4.0);
+    h.run_steps(3);
+    assert_eq!(object_of(&h).height, Height::Cells(4.0));
+    h.get_by_label("Full").click();
+    h.run_steps(3);
+    assert_eq!(object_of(&h).height, Height::Full);
+    assert_eq!(
+        undo_label(&h).as_deref(),
+        Some(crate::inspector::HEIGHT_UNDO)
+    );
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(object_of(&h).height, Height::Cells(4.0));
 }
 
 #[test]
@@ -3844,7 +3871,7 @@ fn the_sun_is_set_on_the_map_page() {
                 Blocks::None
             },
             custom_color: None,
-            height: mappie_doc::Height::Half,
+            height: mappie_doc::Height::Cells(0.75),
         });
     }
     doc.next_id = 4;

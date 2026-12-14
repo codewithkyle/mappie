@@ -559,13 +559,8 @@ impl App {
                 None
             }
             [one] => {
-                let edited = inspector::ui(
-                    ui,
-                    one,
-                    open.doc.grid.cell_size,
-                    open.doc.lighting.light_height,
-                )
-                .map(|(e, label, merge)| (vec![e], label, merge));
+                let edited = inspector::ui(ui, one, open.doc.grid.cell_size, &open.doc.lighting)
+                    .map(|(e, label, merge)| (vec![e], label, merge));
                 if mappie_doc::points::editable(one.kind()) {
                     let r = one.reference();
                     let mut on = self.select.editing_points() == Some(r);
@@ -593,7 +588,7 @@ impl App {
                     .map(|(k, n)| format!("{n} {}{}", k.name(), if *n == 1 { "" } else { "s" }))
                     .collect();
                 ui.label(parts.join(", "));
-                inspector::group_ui(ui, many).map(|(es, label)| (es, label, false))
+                inspector::group_ui(ui, many, open.doc.lighting.wall_height)
             }
         };
         let edited = match new_art {

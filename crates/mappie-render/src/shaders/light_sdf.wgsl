@@ -1,8 +1,7 @@
 // Distance from every texel to the nearest light-blocking texel, by jump
 // flooding: each texel tracks the nearest occluder it has heard of, and
 // checks its neighbors' guesses at halving distances. Run once per height
-// class (see light_trace.wgsl): `init` and `finish` take the class as
-// `pass_arg`.
+// (see light_trace.wgsl): `init` and `finish` take which as `pass_arg`.
 
 @group(0) @binding(1) var mask: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read> seeds_in: array<u32>;
@@ -29,11 +28,18 @@ fn init(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= grid.size) {
         return;
     }
-    // The mask's red is the occluder's height: 1 full, 0.75, 0.5 or 0.25.
-    // Class 0 is the full ones; class k the lower ones at least that tall.
-    let height = textureLoad(mask, id.xy, 0).r;
-    let full = height > 0.875;
-    let blocked = select(full, !full && height > 0.875 - 0.25 * f32(grid.pass_arg), grid.pass_arg > 0u);
+    // Field 0 is what's as tall as the walls or taller; the lower ones
+    // each those at least their height, but lower than the walls; the
+    // taller ones each those at least their height (see `class_height`).
+    let height = mask_height(textureLoad(mask, id.xy, 0));
+    let k = grid.pass_arg;
+    let slack = height_slack();
+    let full = height >= grid.wall_height - slack;
+    var blocked = full;
+    if k > 0u {
+        let tall_enough = height >= class_height(k) - slack;
+        blocked = tall_enough && select(height > 0.0 && !full, true, k >= first_tall());
+    }
     seeds_out[texel_index(id.xy)] = select(NONE, pack(id.xy), blocked);
 }
 

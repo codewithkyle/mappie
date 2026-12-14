@@ -7,9 +7,9 @@
 //! Mappie's own `vision_only_line_of_sight` (walls and paths) or
 //! `vision_only_objects_line_of_sight` (objects) too, and walls and paths
 //! that block one way in `one_way_line_of_sight`, their points running so
-//! that the side they stop is on the right. Paths and objects lower than
-//! full height are in the lists as full walls, and in
-//! `low_line_of_sight` with their heights.
+//! that the side they stop is on the right. Paths and objects with a
+//! height of their own, lower or taller than the walls, are in the lists
+//! as walls, and in `low_line_of_sight` with their heights.
 //!
 //! Loose ends just short of another line are moved onto it, and ones a
 //! little further off are reported ([`seal`]).
@@ -419,7 +419,7 @@ struct Lists {
 impl Lists {
     /// `points` (world space) blocking what `blocks` says, on the side
     /// `side` says. `object` lines are objects' outlines, which have their
-    /// own list. `low` is its height in cells if it's lower than full.
+    /// own list. `low` is its height in cells if it has its own.
     fn add(
         &mut self,
         blocks: Blocks,
@@ -1192,17 +1192,17 @@ mod tests {
     }
 
     #[test]
-    fn lower_blockers_are_walls_with_their_heights_alongside() {
+    fn blockers_with_heights_are_walls_with_their_heights_alongside() {
         let mut low_path = path(&[(1.0, 1.0), (3.0, 1.0)], false, Blocks::LightAndVision);
-        low_path.height = Height::Half;
+        low_path.height = Height::Cells(1.3);
         let mut one_way = path(&[(1.0, 2.0), (3.0, 2.0)], false, Blocks::LightAndVision);
-        one_way.height = Height::Half;
+        one_way.height = Height::Cells(0.75);
         one_way.blocked_side = BlockedSide::Left;
         let mut vision = path(&[(1.0, 3.0), (3.0, 3.0)], false, Blocks::Vision);
-        vision.height = Height::Half;
+        vision.height = Height::Cells(0.75);
         let full = path(&[(1.0, 4.0), (3.0, 4.0)], false, Blocks::LightAndVision);
-        let mut low_object = object(Blocks::LightAndVision);
-        low_object.height = Height::Quarter;
+        let mut tall_object = object(Blocks::LightAndVision);
+        tall_object.height = Height::Cells(5.0);
         let light = |id, height| Light {
             id,
             position: Vec2::new(2.0, 6.0) * CELL,
@@ -1216,7 +1216,7 @@ mod tests {
         };
         let level = Level {
             paths: vec![low_path, one_way, vision, full],
-            objects: vec![low_object],
+            objects: vec![tall_object],
             lights: vec![light(1, None), light(2, Some(3.0))],
             ..Default::default()
         };
@@ -1237,7 +1237,7 @@ mod tests {
         assert_eq!(f.line_of_sight.len(), 4);
         assert_eq!(f.objects_line_of_sight.len(), 1);
         // ...and ours knows how tall the two lit with a height are, in
-        // cells (a share of 1.5, whatever the map's light height).
+        // cells, lower or taller than the walls.
         let low: Vec<(f64, &Line)> = f
             .low_line_of_sight
             .iter()
@@ -1246,8 +1246,8 @@ mod tests {
         assert_eq!(
             low,
             [
-                (0.75, &f.line_of_sight[0]),
-                (0.375, &f.objects_line_of_sight[0])
+                (1.3, &f.line_of_sight[0]),
+                (5.0, &f.objects_line_of_sight[0])
             ]
         );
         assert_eq!(points(low[0].1), [(1.0, 1.0), (3.0, 1.0)]);
@@ -1259,7 +1259,7 @@ mod tests {
         f.write(&mut json).unwrap();
         let json = String::from_utf8(json).unwrap();
         assert!(
-            json.contains(r#""low_line_of_sight":[{"height":0.75,"line":[{"x":1.0,"y":1.0}"#),
+            json.contains(r#""low_line_of_sight":[{"height":1.3,"line":[{"x":1.0,"y":1.0}"#),
             "{json}"
         );
     }

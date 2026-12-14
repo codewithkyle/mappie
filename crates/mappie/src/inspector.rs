@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use mappie_doc::edit::{Element, Kind};
-use mappie_doc::{BlockedSide, Blocks, Color, Height, PortalKind, Transform};
+use mappie_doc::{BlockedSide, Blocks, Color, Height, Lighting, PortalKind, Transform};
 
 use crate::theme;
 
@@ -45,8 +45,8 @@ pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>
 }
 
 /// Shows `e`'s properties. Positions, ranges and heights are in grid cells;
-/// `light_height` is the map's ([`mappie_doc::Lighting::light_height`]).
-pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, light_height: f32) -> Option<Edited> {
+/// `lighting` is the map's, for the heights lights hang at and walls stand.
+pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, lighting: &Lighting) -> Option<Edited> {
     let mut out = e.clone();
     let mut n = Notes::default();
 
@@ -109,7 +109,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, light_height: f32) -> Optio
                 ui.label("Shadows");
                 n.note(ui.checkbox(&mut l.shadows, ""), "Edit shadows");
                 ui.end_row();
-                light_height_row(ui, &mut l.height, light_height, &mut n);
+                light_height_row(ui, &mut l.height, lighting.light_height, &mut n);
             }
             Element::Object(o) => {
                 transform(ui, &mut o.transform, cell, &mut n);
@@ -127,7 +127,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, light_height: f32) -> Optio
                 ui.end_row();
                 blocks_row(ui, &mut o.blocks, &mut n);
                 let usable = has_height(o.blocks, BlockedSide::Both);
-                height_row(ui, usable, &mut o.height, &mut n);
+                height_row(ui, usable, &mut o.height, lighting.wall_height, &mut n);
             }
             Element::Tiles(t) => {
                 ui.label("Tint");
@@ -181,7 +181,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, light_height: f32) -> Optio
                 ui.end_row();
                 blocks_row(ui, &mut p.blocks, &mut n);
                 let usable = has_height(p.blocks, p.blocked_side);
-                height_row(ui, usable, &mut p.height, &mut n);
+                height_row(ui, usable, &mut p.height, lighting.wall_height, &mut n);
                 side_row(ui, p.blocks, &mut p.blocked_side, &mut n);
             }
             Element::Pattern(p) => {
@@ -277,52 +277,81 @@ pub fn blocks_ui(
 pub const HEIGHT_UNDO: &str = "Edit height";
 
 /// The "Height" row of a form; off unless `usable` ([`has_height`]).
-fn height_row(ui: &mut egui::Ui, usable: bool, height: &mut Height, n: &mut Notes) {
+/// `wall_height` is the map's, which full height is.
+fn height_row(
+    ui: &mut egui::Ui,
+    usable: bool,
+    height: &mut Height,
+    wall_height: f32,
+    n: &mut Notes,
+) {
     let label = ui.label("Height");
-    if let Some(h) = height_ui(ui, "height", Some(*height), usable, label.id) {
+    if let Some((h, merge)) = height_ui(ui, "height", Some(*height), usable, wall_height, label.id)
+    {
         *height = h;
-        n.edit = Some((HEIGHT_UNDO, false));
+        n.edit = Some((HEIGHT_UNDO, merge));
     }
     ui.end_row();
 }
 
-/// A dropdown of how tall something that blocks light is. `None` shows as
-/// mixed, for a group that doesn't agree. Off unless `usable`.
-/// Returns the choice when one is made. `label` names it for screen
-/// readers.
+/// How tall something that blocks light is, in cells: "Full" (as tall as
+/// the walls, `wall_height`) until it's changed, with a button to go back
+/// to that. `None` shows as mixed, for a group that doesn't agree. Off
+/// unless `usable`. Returns the new height when it's changed, and whether
+/// it's a drag going on (to fold into one undo step). `label` names it for
+/// screen readers.
 pub fn height_ui(
     ui: &mut egui::Ui,
     id: &str,
     current: Option<Height>,
     usable: bool,
+    wall_height: f32,
     label: egui::Id,
-) -> Option<Height> {
+) -> Option<(Height, bool)> {
     let mut chosen = None;
     ui.add_enabled_ui(usable, |ui| {
-        egui::ComboBox::from_id_salt(id)
-            .selected_text(current.map_or("Mixed", Height::name))
-            .show_ui(ui, |ui| {
-                for h in Height::ALL {
-                    if ui.selectable_label(current == Some(h), h.name()).clicked()
-                        && current != Some(h)
-                    {
-                        chosen = Some(h);
-                    }
+        ui.horizontal(|ui| {
+            ui.push_id(id, |ui| {
+                let mut value = current.map_or(wall_height, |h| h.cells_with(wall_height));
+                let drag = egui::DragValue::new(&mut value)
+                    .speed(0.05)
+                    .range(Height::MIN..=Height::MAX);
+                let drag = match current {
+                    None => drag.custom_formatter(|_, _| "Mixed".to_owned()),
+                    Some(Height::Full) => drag.custom_formatter(|_, _| "Full".to_owned()),
+                    Some(Height::Cells(_)) => drag.suffix(" cells"),
+                };
+                let r = ui
+                    .add(drag)
+                    .labelled_by(label)
+                    .on_hover_text(format!(
+                        "How tall it is. Full is as tall as the walls ({wall_height} \
+                         cells, Map › Lighting) and blocks light completely, as \
+                         walls do. Lower, its shadows end, shorter the lower it is \
+                         and the higher the light, and bounced light passes over \
+                         it. Taller, it stands over the walls, in the way of the sun \
+                         and of lights hung above the walls."
+                    ))
+                    .on_disabled_hover_text(
+                        "Only for what blocks light both ways: set Blocks to Light \
+                         and vision, and Direction to Both ways.",
+                    );
+                if r.changed() {
+                    chosen = Some((Height::cells_tall(value), r.dragged() && !r.drag_started()));
                 }
-            })
-            .response
-            .labelled_by(label)
-            .on_hover_text(
-                "How tall it is. Full blocks light completely, as walls do. \
-                 ¾, ½ and ¼ are shares of 1.5 cells, the height lights hang at \
-                 unless changed (Map › Lighting): lower ones cast shadows that \
-                 end, shorter the lower they are and the higher the light, and \
-                 bounced light passes over them.",
-            )
-            .on_disabled_hover_text(
-                "Only for what blocks light both ways: set Blocks to Light \
-                 and vision, and Direction to Both ways.",
-            );
+                if current != Some(Height::Full)
+                    && ui
+                        .button("Full")
+                        .on_hover_text(format!(
+                            "As tall as the walls ({wall_height} cells), whatever \
+                             they're set to."
+                        ))
+                        .clicked()
+                {
+                    chosen = Some((Height::Full, false));
+                }
+            });
+        });
     });
     chosen
 }
@@ -539,7 +568,11 @@ impl Toggle {
 /// they block. A toggle that's on for only some of them shows as mixed;
 /// clicking it sets it for all. Returns the edited copies and the undo
 /// label.
-pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &'static str)> {
+pub fn group_ui(
+    ui: &mut egui::Ui,
+    group: &[Element],
+    wall_height: f32,
+) -> Option<(Vec<Element>, &'static str, bool)> {
     let kind = group.first()?.kind();
     if group.iter().any(|e| e.kind() != kind) {
         return None;
@@ -565,7 +598,7 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
                         *v = all;
                     }
                 }
-                edited = Some((copies, toggle.undo_label()));
+                edited = Some((copies, toggle.undo_label(), false));
             }
             ui.end_row();
         }
@@ -580,7 +613,7 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
                         *v = b;
                     }
                 }
-                edited = Some((copies, BLOCKS_UNDO));
+                edited = Some((copies, BLOCKS_UNDO, false));
             }
             ui.end_row();
         }
@@ -594,13 +627,14 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
             let shared = heights.iter().all(|(_, h)| *h == first).then_some(first);
             let usable = heights.iter().any(|(usable, _)| *usable);
             let label = ui.label("Height");
-            if let Some(h) = height_ui(ui, "group height", shared, usable, label.id) {
+            let chosen = height_ui(ui, "group height", shared, usable, wall_height, label.id);
+            if let Some((h, merge)) = chosen {
                 for e in &mut copies {
                     if let Some((_, v)) = height_of(e) {
                         *v = h;
                     }
                 }
-                edited = Some((copies, HEIGHT_UNDO));
+                edited = Some((copies, HEIGHT_UNDO, merge));
             }
             ui.end_row();
         }
@@ -631,7 +665,7 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
                         change.apply(side);
                     }
                 }
-                edited = Some((copies, change.undo_label()));
+                edited = Some((copies, change.undo_label(), false));
             }
             ui.end_row();
         }
@@ -792,7 +826,7 @@ mod tests {
         let group = vec![wall(1, LightAndVision), wall(2, None), wall(3, Vision)];
         let mut h = Harness::new_ui_state(
             |ui, group: &mut Vec<Element>| {
-                if let Some((edited, label)) = group_ui(ui, group) {
+                if let Some((edited, label, _)) = group_ui(ui, group, 2.5) {
                     assert_eq!(label, BLOCKS_UNDO);
                     *group = edited;
                 }
@@ -815,7 +849,7 @@ mod tests {
     fn one_element_chooses_what_it_blocks() {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, 1.5) {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &Lighting::default()) {
                     assert_eq!(label, BLOCKS_UNDO);
                     *e = edited;
                 }
@@ -848,7 +882,7 @@ mod tests {
         });
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, 1.5) {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &Lighting::default()) {
                     assert_eq!(label, "Edit kind");
                     *e = edited;
                 }
@@ -881,7 +915,7 @@ mod tests {
             height: Default::default(),
         });
         let h = Harness::new_ui(|ui| {
-            assert!(group_ui(ui, &[wall(1, Blocks::None), object.clone()]).is_none());
+            assert!(group_ui(ui, &[wall(1, Blocks::None), object.clone()], 2.5).is_none());
         });
         assert!(h.query_by_label("Blocks").is_none());
     }

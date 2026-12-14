@@ -3,7 +3,7 @@
 
 use glam::{UVec2, Vec2};
 use mappie_assets::AssetLibrary;
-use mappie_doc::{Blocks, Cave, Color, Document, Height, Light, PathElement, Transform};
+use mappie_doc::{Blocks, Cave, Color, Document, Height, Light, PathElement, Pattern, Transform};
 use mappie_render::headless::Headless;
 use mappie_render::{Camera, ViewOptions};
 
@@ -126,13 +126,13 @@ fn lower_blockers_cast_shadows_that_end() {
     );
 
     let full = lit(&mut gpu, Some(Height::Full), None);
-    let three_quarters = lit(&mut gpu, Some(Height::ThreeQuarters), None);
-    let half = lit(&mut gpu, Some(Height::Half), None);
-    let quarter = lit(&mut gpu, Some(Height::Quarter), None);
-    let half_high_light = lit(&mut gpu, Some(Height::Half), Some(3.0));
-    let half_low_light = lit(&mut gpu, Some(Height::Half), Some(0.5));
+    let three_quarters = lit(&mut gpu, Some(Height::Cells(1.125)), None);
+    let half = lit(&mut gpu, Some(Height::Cells(0.75)), None);
+    let quarter = lit(&mut gpu, Some(Height::Cells(0.375)), None);
+    let half_high_light = lit(&mut gpu, Some(Height::Cells(0.75)), Some(3.0));
+    let half_low_light = lit(&mut gpu, Some(Height::Cells(0.75)), Some(0.5));
     // The map's lights all hanging higher.
-    let half_high_map = lit_under(&mut gpu, Some(Height::Half), None, 3.0);
+    let half_high_map = lit_under(&mut gpu, Some(Height::Cells(0.75)), None, 3.0);
     eprintln!(
         "open {open:?}, full {full:?}, ¾ {three_quarters:?}, half {half:?}, \
          quarter {quarter:?}, half under a high light {half_high_light:?}, \
@@ -162,4 +162,116 @@ fn lower_blockers_cast_shadows_that_end() {
     assert!(near(half_high_map[1], open[1]), "{half_high_map:?}");
     // A light lower than the fence: no end.
     assert!(dark(&half_low_light), "{half_low_light:?}");
+}
+
+/// `fence` of `height`, `id`, from `a` to `b`.
+fn fence_from(id: u64, height: Height, a: Vec2, b: Vec2) -> PathElement {
+    PathElement {
+        id,
+        points: vec![a, b],
+        ..fence(height)
+    }
+}
+
+#[test]
+fn any_height_casts_a_shadow_as_long_as_it_is_tall() {
+    let mut gpu = match Headless::new() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("no GPU ({e}); skipping");
+            return;
+        }
+    };
+    let lit = |gpu: &mut Headless, doc: &Document, spots: &[Vec2]| brightness(gpu, doc, spots);
+
+    // A fence a cell tall under the light at 1.5 cells: its shadow runs
+    // 1.125 × 1 / 0.5 = 2.25 cells past its far side, to 6.375, then fades
+    // over a cell or so. Before and after that, and the same with eight
+    // other heights about the map (more than are told apart, so some are
+    // rounded), away from the light's row.
+    let spots = [cells(6.0, 3.0), cells(7.5, 3.0)];
+    let mut doc = map(None);
+    doc.levels[0].paths.push(fence(Height::Cells(1.0)));
+    let one = lit(&mut gpu, &doc, &spots);
+    for (i, h) in [0.2, 0.4, 0.5, 1.3, 1.4, 2.0, 3.0, 6.0]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 7.0 + i as f32 * 0.5;
+        let path = fence_from(
+            10 + i as u64,
+            Height::Cells(h),
+            cells(x, 5.6),
+            cells(x, 6.0),
+        );
+        doc.levels[0].paths.push(path);
+    }
+    let one_among_many = lit(&mut gpu, &doc, &spots);
+    let open = lit(&mut gpu, &map(None), &spots);
+    eprintln!("a cell tall {one:?}, among others {one_among_many:?}, open {open:?}");
+    for b in [&one, &one_among_many] {
+        assert!(b[0] < 5.0, "in its shadow: {b:?}");
+        assert!(b[1] > open[1] * 0.95, "past its shadow: {b:?} vs {open:?}");
+    }
+
+    // In the sun from the west at 45°, with no light: a fence as tall as
+    // the walls (2.5 cells) shades 2.5 cells past its far side, to 6.625;
+    // one 5 cells tall, to 9.125.
+    let sunny = |height| {
+        let mut doc = map(None);
+        let level = &mut doc.levels[0];
+        level.lights.clear();
+        // A cave counts as roofed; a plain floor is in the open.
+        level.cave = None;
+        level.patterns.push(Pattern {
+            id: 1,
+            transform: Transform::default(),
+            shape_rotation: 0.0,
+            points: vec![
+                cells(-1.0, -1.0),
+                cells(13.0, -1.0),
+                cells(13.0, 7.0),
+                cells(-1.0, 7.0),
+            ],
+            layer: 0,
+            color: Color::WHITE,
+            outline: false,
+            texture: "mappie:white".into(),
+        });
+        level.sun.enabled = true;
+        level.sun.direction = 270.0;
+        level.sun.angle = 45.0;
+        level.sun.color = Color::WHITE;
+        level.paths.push(fence(height));
+        doc
+    };
+    let spots = [
+        cells(6.3, 3.0),
+        cells(7.0, 3.0),
+        cells(8.8, 3.0),
+        cells(9.5, 3.0),
+    ];
+    let full = lit(&mut gpu, &sunny(Height::Full), &spots);
+    let tall = lit(&mut gpu, &sunny(Height::Cells(5.0)), &spots);
+    eprintln!("in the sun: full {full:?}, 5 cells {tall:?}");
+    assert!(full[0] < 5.0 && full[1] > 200.0, "full: {full:?}");
+    assert!(tall[..3].iter().all(|&b| b < 5.0), "5 cells: {tall:?}");
+    assert!(tall[3] > 200.0, "past 5 cells: {tall:?}");
+
+    // A light hung at 4 cells, above the walls, sees over a full fence: its
+    // shadow runs 1.125 × 2.5 / 1.5 = 1.875 cells, to 6. Over one 6 cells
+    // tall, it doesn't.
+    let spots = [cells(5.6, 3.0), cells(7.0, 3.0)];
+    let high = |height| {
+        let mut doc = map(Some(4.0));
+        doc.levels[0].paths.push(fence(height));
+        doc
+    };
+    let open = lit(&mut gpu, &map(Some(4.0)), &spots);
+    let full = lit(&mut gpu, &high(Height::Full), &spots);
+    let tower = lit(&mut gpu, &high(Height::Cells(6.0)), &spots);
+    eprintln!("a light above the walls: open {open:?}, full {full:?}, 6 cells {tower:?}");
+    assert!(full[0] < 5.0, "full: {full:?}");
+    assert!(full[1] > open[1] * 0.95, "past full: {full:?} vs {open:?}");
+    assert!(tower.iter().all(|&b| b < 5.0), "6 cells: {tower:?}");
 }

@@ -1,20 +1,15 @@
 // Read access to the occluder distance fields.
 //
-// There is one per height class: class 0 is the occluders that block light
-// completely (walls, doors, caves, and paths and objects at full height);
-// class k (1 to 3) is every lower occluder at least `class_height(k)`
-// tall, so class 3 is all of them. A ray at some height is stopped by
-// class k's occluders only where it's below `class_height(k)`; taken
-// together, the classes give the distance to the nearest occluder in 3D.
-// Classes 1 to 3 are only filled when `grid.low_occluders` is set.
+// There is one per height the map's occluders come in (`class_height`):
+// field 0 is the occluders as tall as the walls (walls, doors, caves, and
+// paths and objects at full height) or taller; then one per height lower
+// than the walls, holding every lower occluder at least that tall, so the
+// last of them is all of them; then one per height taller than the walls,
+// holding everything at least that tall. A ray at some height is stopped
+// by a field's occluders only where it's below the field's height; taken
+// together, the fields give the distance to the nearest occluder in 3D.
 
 @group(0) @binding(1) var<storage, read> sdf: array<f32>;
-
-/// Height of class `k`'s occluders (1 to 3), in texels: ¾, ½ and ¼ of the
-/// standard light height.
-fn class_height(k: u32) -> f32 {
-    return (1.0 - 0.25 * f32(k)) * grid.standard_height;
-}
 
 /// Distance to the nearest occluder texel of class `k`; 0 inside one.
 fn sdf_class_at(k: u32, p: vec2<f32>) -> f32 {
@@ -47,21 +42,55 @@ fn sdf_smooth(p: vec2<f32>) -> f32 {
     return sdf_class_smooth(0u, p);
 }
 
-/// Distance from `p`, `z` texels up, to the nearest full occluder in 3D:
-/// across the floor to its outline and up to its top, at
-/// `grid.wall_height`; 0 inside one. `blend` as in `visibility`.
+/// Distance from `p`, `z` texels up, to the nearest occluder as tall as
+/// the walls or taller, in 3D: across the floor to its outline and up to
+/// its top; 0 inside one. `blend` as in `visibility`.
 fn sdf_full_3d(p: vec2<f32>, z: f32, blend: bool) -> f32 {
     let across = select(sdf_at(p), sdf_smooth(p), blend) - 0.5;
-    return length(max(vec2(across, z - grid.wall_height), vec2(0.0)));
+    var d = length(max(vec2(across, z - grid.wall_height), vec2(0.0)));
+    // Below the walls' tops every one of them is in the way.
+    if z <= grid.wall_height || d <= 0.0 {
+        return d;
+    }
+    for (var k = first_tall(); k < first_tall() + grid.tall_count; k++) {
+        let over = z - class_height(k);
+        // Those taller ones are further across than the walls, and higher
+        // still would be further again.
+        if over <= 0.0 && across >= d {
+            break;
+        }
+        let a = select(sdf_class_at(k, p), sdf_class_smooth(k, p), blend) - 0.5;
+        d = min(d, length(max(vec2(a, over), vec2(0.0))));
+    }
+    return d;
 }
 
-/// Height of the top of the lower-than-full occluder `p` is in, in texels;
-/// 0 on open floor.
+/// Height of the top of the lower-than-the-walls occluder `p` is in, in
+/// texels; 0 on open floor.
 fn low_top(p: vec2<f32>) -> f32 {
-    for (var k = 1u; k <= 3u; k++) {
+    for (var k = 1u; k <= grid.low_count; k++) {
         if sdf_class_at(k, p) < 0.5 {
             return class_height(k);
         }
     }
     return 0.0;
+}
+
+/// Height of the top of the occluder `p` is in, as tall as the walls or
+/// taller, in texels.
+fn full_top(p: vec2<f32>) -> f32 {
+    for (var k = first_tall() + grid.tall_count; k > first_tall(); k--) {
+        if sdf_class_at(k - 1u, p) < 0.5 {
+            return class_height(k - 1u);
+        }
+    }
+    return grid.wall_height;
+}
+
+/// The tallest any occluder is, in texels.
+fn tallest() -> f32 {
+    if grid.tall_count > 0u {
+        return class_height(grid.low_count + grid.tall_count);
+    }
+    return grid.wall_height;
 }

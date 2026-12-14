@@ -18,12 +18,11 @@ struct LightGrid {
     /// Pass-specific: the jump distance for flooding, the cascade index...
     pass_arg: u32,
     cascade_count: u32,
-    /// The standard light height (`mappie_doc::STANDARD_LIGHT_HEIGHT`), in
-    /// texels. Lower occluders are a share of it.
-    standard_height: f32,
-    /// Whether there are occluders lower than full, which have distance
-    /// fields of their own (see light_trace.wgsl).
-    low_occluders: u32,
+    /// Texels per cell.
+    cell: f32,
+    /// How many heights lower than the walls occluders come in, each with
+    /// a distance field of its own (see light_trace.wgsl).
+    low_count: u32,
     /// How tall full occluders (walls) are, in texels.
     wall_height: f32,
     /// Whether the sun shines (light_direct.wgsl).
@@ -44,8 +43,13 @@ struct LightGrid {
     sun_covered: f32,
     /// Whether light from the open sky shines (light_sky.wgsl).
     sky_on: u32,
+    /// How many heights taller than the walls occluders come in.
+    tall_count: u32,
     /// sRGB-encoded, intensity included, like a light's.
     sky_color: vec3<f32>,
+    /// The heights of the distance fields after the first (see
+    /// `class_height`), in texels, four to a vector.
+    class_heights: array<vec4<f32>, 3>,
 }
 
 @group(0) @binding(0) var<uniform> grid: LightGrid;
@@ -69,4 +73,34 @@ fn albedo_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 fn in_grid(p: vec2<f32>) -> bool {
     return all(p >= vec2(0.0)) && all(p < vec2<f32>(grid.size));
+}
+
+/// Height of distance field `k`'s occluders, in texels. Field 0 is the
+/// walls and everything as tall (`grid.wall_height`); 1 to `low_count` are
+/// lower occluders at least each height, tallest first; then come those
+/// taller than the walls at least each height, lowest first.
+fn class_height(k: u32) -> f32 {
+    if k == 0u {
+        return grid.wall_height;
+    }
+    return grid.class_heights[(k - 1u) / 4u][(k - 1u) % 4u];
+}
+
+/// The first distance field of those taller than the walls.
+fn first_tall() -> u32 {
+    return grid.low_count + 1u;
+}
+
+/// How far heights may be from a field's and still count as it: half a
+/// step of the occluder mask's (`mesh::HEIGHT_STEPS`).
+fn height_slack() -> f32 {
+    return grid.cell / 32.0;
+}
+
+/// How tall an occluder mask texel is, in texels: red is as tall as the
+/// walls, blue its own height in sixteenths of a cell; 0 where nothing
+/// blocks light.
+fn mask_height(m: vec4<f32>) -> f32 {
+    let own = round(m.b * 255.0) / 16.0 * grid.cell;
+    return select(own, max(own, grid.wall_height), m.r > 0.5);
 }

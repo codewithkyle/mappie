@@ -213,7 +213,7 @@ pub fn build_level_parts(
                     }
                 }
             }
-            Item::Wall(w) => wall(mesh, w, &level.portals, size(&w.texture)),
+            Item::Wall(w) => wall(mesh, w, &level.portals, size(&w.texture), w.color),
             Item::Portal(p) => {
                 let mut t = p.transform;
                 if let Some(dir) = p.direction {
@@ -246,7 +246,8 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
     // ways; the lighting checks them as lines ([`one_way_occluders`]).
     for w in level.walls.iter().filter(|w| w.blocks.light()) {
         if !w.blocked_side.one_way() {
-            wall(&mut mesh, w, &open, size(&w.texture));
+            // Full height whatever it's tinted.
+            wall(&mut mesh, w, &open, size(&w.texture), Color::WHITE);
         }
     }
     for p in closed.iter().filter(|p| p.wall.is_none()) {
@@ -268,23 +269,96 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
     mesh
 }
 
-/// Whether any of `level`'s occluders is lower than full.
-pub fn has_low_occluders(level: &Level) -> bool {
-    let low = |blocks: mappie_doc::Blocks, height: Height| blocks.light() && !height.is_full();
-    level.objects.iter().any(|o| low(o.blocks, o.height))
-        || level
-            .paths
-            .iter()
-            .any(|p| low(p.blocks, p.height) && !p.blocked_side.one_way())
+/// How many steps a cell's height is split into in the occluder mask.
+pub const HEIGHT_STEPS: f32 = 16.0;
+
+/// `cells` in steps of [`HEIGHT_STEPS`] a cell, as the occluder mask holds
+/// heights (up to 15.9 cells).
+pub fn height_step(cells: f32) -> u8 {
+    (cells * HEIGHT_STEPS).round().clamp(1.0, 255.0) as u8
 }
 
-/// What an occluder of `height` writes to the occluder mask: red is its
-/// share of the standard light height ([`Height::fraction`]), 1 when full
-/// (as walls, doors and caves are). The mask keeps the tallest where they
-/// overlap.
+/// What an occluder of `height` writes to the occluder mask: red when it's
+/// full, as walls, doors and caves are (as tall as the walls, whatever
+/// they're set to); otherwise its height in blue ([`height_step`]). The
+/// mask keeps the tallest of each where they overlap.
 pub fn occluder_color(height: Height) -> Color {
-    let red = height.fraction().map_or(255, |f| (f * 255.0).round() as u8);
-    Color::rgba(red, 0, 0, 255)
+    match height.cells() {
+        None => Color::WHITE,
+        Some(cells) => Color::rgba(0, 0, height_step(cells), 255),
+    }
+}
+
+/// How many heights lower than the walls the lighting tells apart; more
+/// are rounded down to the nearest of them.
+pub const MAX_LOW_HEIGHTS: usize = 6;
+/// How many heights taller than the walls the lighting tells apart.
+pub const MAX_TALL_HEIGHTS: usize = 3;
+
+/// The heights, in cells, that a level's paths and objects that block light
+/// come in, apart from the walls' (each gets a distance field of its own in
+/// the lighting): those lower than the walls tallest first, and those
+/// taller lowest first. Heights are as the occluder mask holds them
+/// ([`height_step`]); past [`MAX_LOW_HEIGHTS`] or [`MAX_TALL_HEIGHTS`] the
+/// higher of the closest two are left out, so what's that tall counts as
+/// the next height down.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeightClasses {
+    pub low: Vec<f32>,
+    pub tall: Vec<f32>,
+}
+
+impl HeightClasses {
+    pub fn of(level: &Level, wall_height: f32) -> Self {
+        let heights = level
+            .objects
+            .iter()
+            .filter(|o| o.blocks.light())
+            .map(|o| o.height)
+            .chain(
+                level
+                    .paths
+                    .iter()
+                    .filter(|p| p.blocks.light() && !p.blocked_side.one_way())
+                    .map(|p| p.height),
+            )
+            .filter_map(Height::cells);
+        let mut steps: Vec<u8> = heights.map(height_step).collect();
+        steps.sort_unstable();
+        steps.dedup();
+        // Within half a step of the walls counts as the walls.
+        let wall = wall_height * HEIGHT_STEPS;
+        let near_wall = |s: &u8| (f32::from(*s) - wall).abs() < 0.5;
+        let cells = |s: Vec<u8>, max| {
+            let mut c: Vec<f32> = s.iter().map(|&s| f32::from(s) / HEIGHT_STEPS).collect();
+            while c.len() > max {
+                let closest = (1..c.len())
+                    .min_by(|&a, &b| (c[a] - c[a - 1]).total_cmp(&(c[b] - c[b - 1])))
+                    .unwrap_or(1);
+                c.remove(closest);
+            }
+            c
+        };
+        let (low, tall): (Vec<u8>, Vec<u8>) = steps
+            .into_iter()
+            .filter(|s| !near_wall(s))
+            .partition(|&s| f32::from(s) < wall);
+        let mut low = cells(low, MAX_LOW_HEIGHTS);
+        low.reverse();
+        Self {
+            low,
+            tall: cells(tall, MAX_TALL_HEIGHTS),
+        }
+    }
+
+    /// The tallest of them, or 0.
+    pub fn tallest(&self) -> f32 {
+        self.tall
+            .last()
+            .or(self.low.first())
+            .copied()
+            .unwrap_or(0.0)
+    }
 }
 
 /// What a covered area writes to the occluder mask (green): it has a roof,
@@ -1132,7 +1206,7 @@ pub(crate) fn wall_gaps(w: &Wall, portals: &[Portal]) -> Vec<(f32, f32)> {
     merged
 }
 
-fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
+fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2, color: Color) {
     if w.points.len() < 2 {
         return;
     }
@@ -1144,7 +1218,7 @@ fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2) {
         w.closed,
         tex_size.y,
         tex_size.x,
-        w.color,
+        color,
         &merged,
         w.joint == WALL_JOINT_BEVEL,
     );
@@ -1490,6 +1564,55 @@ mod tests {
         // A wall can be made to let light through.
         level.walls[0].blocks = Blocks::None;
         assert_eq!(batches(&level)[0].0, "gate");
+    }
+
+    #[test]
+    fn heights_are_told_apart_up_to_a_few_each_side_of_the_walls() {
+        let blocker = |i: usize, height: Height| {
+            let mut o = object("crate", 0, i as f32);
+            o.id = i as u64;
+            o.blocks = Blocks::LightAndVision;
+            o.height = height;
+            o
+        };
+        let cells = [
+            0.2, 0.4, 0.5, 1.0, 1.3, 1.4, 2.0, 2.0, 2.5, 3.0, 6.0, 8.0, 10.0,
+        ];
+        let mut level = Level {
+            objects: cells
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| blocker(i, Height::Cells(c)))
+                .collect(),
+            ..Default::default()
+        };
+        level.objects.push(blocker(20, Height::Full));
+        // Not counted: what doesn't block light.
+        let mut see_through = blocker(21, Height::Cells(0.7));
+        see_through.blocks = Blocks::Vision;
+        level.objects.push(see_through);
+        let classes = HeightClasses::of(&level, 2.5);
+        // In sixteenths of a cell; seven lower than the walls are one too
+        // many, so the higher of the closest two (1.3125 and 1.375) goes.
+        // As tall as the walls counts as them.
+        assert_eq!(classes.low, [2.0, 1.3125, 1.0, 0.5, 0.375, 0.1875]);
+        // Four taller: the higher of 6 and 8 and of 8 and 10 are as close,
+        // and the first goes.
+        assert_eq!(classes.tall, [3.0, 6.0, 10.0]);
+        assert_eq!(classes.tallest(), 10.0);
+        // Walls higher, and what was taller is lower.
+        let classes = HeightClasses::of(&level, 12.0);
+        assert_eq!(classes.low.len(), MAX_LOW_HEIGHTS);
+        assert!(classes.tall.is_empty());
+        assert_eq!(classes.tallest(), 10.0);
+        assert_eq!(HeightClasses::of(&Level::default(), 2.5).tallest(), 0.0);
+
+        assert_eq!(occluder_color(Height::Full), Color::WHITE);
+        assert_eq!(
+            occluder_color(Height::Cells(0.75)),
+            Color::rgba(0, 0, 12, 255)
+        );
+        assert_eq!(occluder_color(Height::Cells(100.0)).b, 255);
     }
 
     #[test]

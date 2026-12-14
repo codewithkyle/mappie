@@ -58,8 +58,8 @@ pub fn round(v: f64) -> f64 {
 /// A run of points that blocks sight. Loops end on their first point.
 pub type Line = Vec<Point>;
 
-/// Something that blocks light but stands lower than full height: see
-/// [`Uvtt::low_line_of_sight`].
+/// Something that blocks light at a height of its own, lower or taller
+/// than the walls: see [`Uvtt::low_line_of_sight`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LowLine {
     /// How tall it is, in cells.
@@ -134,7 +134,8 @@ pub struct Environment {
 /// the floor sees a light (`height` cells up, its disk's centre) past
 /// either only over its top. So its shadow ends, after
 /// `d × height / (light height − height)` for a light `d` cells away, and
-/// a light hanging lower than it can't be seen past it at all.
+/// a light hanging lower than it can't be seen past it at all. Lights hung
+/// above the walls see over them the same way, but not over what's taller.
 ///
 /// Sunlight ([`SunSettings`]) is always in the picture already.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,8 +149,8 @@ pub struct LightingSettings {
     pub bounce: f64,
     /// How far bounced light carries, in cells: it fades as
     /// `exp(-distance / bounce_reach)` and is stopped by what blocks light
-    /// at full height, passing over what's in
-    /// [`Uvtt::low_line_of_sight`].
+    /// at full height or taller, passing over what's in
+    /// [`Uvtt::low_line_of_sight`] lower than `wall_height`.
     pub bounce_reach: f64,
     /// How high lights hang, in cells, unless they say otherwise
     /// ([`Light::height`]).
@@ -279,8 +280,10 @@ pub struct Uvtt {
     /// the left both cross freely. Always written, empty when there's none.
     #[serde(default)]
     pub one_way_line_of_sight: Vec<Line>,
-    /// Mappie's own: what blocks light at less than full height, as a
-    /// couch or a low wall does, and how tall it is. Each line is also in
+    /// Mappie's own: what blocks light at a height of its own, and how tall
+    /// it is: lower than the walls, as a couch or a low wall, or taller, as
+    /// a tower (despite the key's name, from when only lower ones could
+    /// be). Each line is also in
     /// `line_of_sight` or `objects_line_of_sight`, with exactly the same
     /// points, so apps that don't know this key treat it as a full wall.
     /// Lighting with heights is described at [`LightingSettings`]. Always

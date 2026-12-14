@@ -79,7 +79,7 @@ fn map() -> Document {
         shrink: false,
         blocks: Blocks::LightAndVision,
         blocked_side: Default::default(),
-        height: Height::Half,
+        height: Height::Cells(0.75),
     });
     doc
 }

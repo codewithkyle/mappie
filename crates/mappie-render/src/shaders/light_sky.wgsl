@@ -41,10 +41,12 @@ fn heights(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let p = vec2<f32>(id.xy) + 0.5;
     var h = 0.0;
-    // A covered area has a roof as high as the walls around it.
-    if blocked(p) || textureLoad(occluder_mask, id.xy, 0).g > 0.5 {
+    if blocked(p) {
+        h = full_top(p);
+    } else if textureLoad(occluder_mask, id.xy, 0).g > 0.5 {
+        // A covered area has a roof as high as the walls around it.
         h = grid.wall_height;
-    } else if grid.low_occluders != 0u {
+    } else if grid.low_count > 0u {
         h = low_top(p);
     }
     textureStore(out_tex, id.xy, vec4(h, 0.0, 0.0, 1.0));
@@ -133,10 +135,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // One spot per 2x2 texels, at their middle.
     let p = vec2<f32>(id.xy * 2u) + 1.0;
     var z = 0.0;
-    var top = grid.wall_height;
-    if grid.low_occluders != 0u {
+    let top = tallest();
+    if grid.low_count > 0u {
         z = low_top(p);
-        top = max(top, class_height(1u));
     }
     // Neighbouring spots look between each other's directions, so blended
     // they see four times as many.
