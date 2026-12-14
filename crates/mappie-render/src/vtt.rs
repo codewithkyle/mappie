@@ -21,7 +21,9 @@ use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::edit::{ElementRef, Kind};
 use mappie_doc::vtt::{self, Line, Point, Uvtt};
-use mappie_doc::{BlockedSide, Blocks, Grid, Level, Lighting, Object, Portal, Wall, area};
+use mappie_doc::{
+    BlockedSide, Blocks, DropShadow, Grid, Level, Lighting, Object, Portal, Wall, area,
+};
 
 use crate::mesh::{self, path_centerline};
 use crate::textures::AlphaMask;
@@ -90,15 +92,17 @@ pub struct Export {
 }
 
 /// `level` as a tabletop file, without its picture yet
-/// ([`Uvtt::set_picture`]). `sprite` gives what's loaded of a texture, for
-/// tracing objects' outlines.
+/// ([`Uvtt::set_picture`]). `lighting` and `shadows` are the map's.
+/// `sprite` gives what's loaded of a texture, for tracing objects'
+/// outlines.
 ///
 /// With the map's lighting off, it's shown fully lit, so the file has white
-/// ambient light and no lights.
+/// ambient light, no lights and no lighting settings.
 pub fn build<'a>(
     level: &Level,
     grid: &Grid,
     lighting: &Lighting,
+    shadows: &DropShadow,
     options: &Options,
     sprite: impl Fn(&str) -> Option<Sprite<'a>>,
 ) -> Export {
@@ -109,6 +113,18 @@ pub fn build<'a>(
     file.environment.baked_lighting = options.baked_lighting && lit;
     if lit {
         file.environment.ambient_light = vtt::hex(level.ambient_light);
+        file.environment.lighting = Some(vtt::LightingSettings {
+            light_size: vtt::round((lighting.light_size / cell) as f64),
+            bounce: vtt::round(lighting.bounce as f64),
+            bounce_reach: vtt::round((lighting.bounce_reach / cell) as f64),
+        });
+    }
+    if mesh::casts_shadows(shadows) {
+        file.environment.object_shadows = Some(vtt::ShadowSettings {
+            color: vtt::hex(shadows.color),
+            offset: Point::cells(shadows.offset, cell),
+            blur: vtt::round((shadows.blur.max(0.0) / cell) as f64),
+        });
     }
     let mut out = Lists::default();
 
@@ -661,7 +677,15 @@ mod tests {
     }
 
     fn file(level: &Level, options: Options) -> Uvtt {
-        build(level, &grid(), &Lighting::default(), &options, |_| None).file
+        build(
+            level,
+            &grid(),
+            &Lighting::default(),
+            &DropShadow::default(),
+            &options,
+            |_| None,
+        )
+        .file
     }
 
     fn points(line: &Line) -> Vec<(f64, f64)> {
@@ -727,6 +751,7 @@ mod tests {
             &level,
             &grid(),
             &Lighting::default(),
+            &DropShadow::default(),
             &Options::default(),
             |_| None,
         );
@@ -959,6 +984,7 @@ mod tests {
             &level,
             &grid(),
             &Lighting::default(),
+            &DropShadow::default(),
             &Options::default(),
             |_| Some(sprite),
         )
@@ -986,6 +1012,7 @@ mod tests {
             &level,
             &grid(),
             &Lighting::default(),
+            &DropShadow::default(),
             &Options::default(),
             |_| Some(sprite),
         )
@@ -1049,7 +1076,15 @@ mod tests {
             baked_lighting: true,
             ..Default::default()
         };
-        let f = build(&level, &grid(), &lighting, &options, |_| None).file;
+        let f = build(
+            &level,
+            &grid(),
+            &lighting,
+            &DropShadow::default(),
+            &options,
+            |_| None,
+        )
+        .file;
         assert_eq!(f.environment.ambient_light, "ff434343");
         assert!(f.environment.baked_lighting);
         let l = &f.lights[0];
@@ -1067,15 +1102,51 @@ mod tests {
         );
         assert_eq!(f.resolution.map_size, Point { x: 10.0, y: 8.0 });
         assert_eq!(f.resolution.pixels_per_grid, 140);
+        // How it's lit and shadowed, in cells; brightness is in the
+        // intensities already.
+        assert_eq!(
+            f.environment.lighting,
+            Some(vtt::LightingSettings {
+                light_size: 0.125,
+                bounce: 2.0,
+                bounce_reach: 1.5,
+            })
+        );
+        assert_eq!(
+            f.environment.object_shadows,
+            Some(vtt::ShadowSettings {
+                color: "8c000000".into(),
+                offset: Point {
+                    x: 0.046875,
+                    y: 0.070313
+                },
+                blur: 0.1875,
+            })
+        );
+        let no_shadows = DropShadow {
+            enabled: false,
+            ..DropShadow::default()
+        };
+        let f = build(&level, &grid(), &lighting, &no_shadows, &options, |_| None).file;
+        assert_eq!(f.environment.object_shadows, None);
 
         // With lighting off the map is seen fully lit, so the file says so.
         let off = Lighting {
             enabled: false,
             ..lighting
         };
-        let f = build(&level, &grid(), &off, &options, |_| None).file;
+        let f = build(
+            &level,
+            &grid(),
+            &off,
+            &DropShadow::default(),
+            &options,
+            |_| None,
+        )
+        .file;
         assert_eq!(f.environment.ambient_light, "ffffffff");
         assert!(!f.environment.baked_lighting);
+        assert_eq!(f.environment.lighting, None);
         assert!(f.lights.is_empty());
     }
 

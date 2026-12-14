@@ -8,8 +8,9 @@
 //! which other apps ignore: [`Uvtt::vision_only_line_of_sight`],
 //! [`Uvtt::vision_only_objects_line_of_sight`] and
 //! [`Uvtt::one_way_line_of_sight`], who wrote the file
-//! ([`Uvtt::software`]), and each door's and light's id and each door's
-//! kind.
+//! ([`Uvtt::software`]), how the map is lit and its objects shadowed
+//! ([`Environment::lighting`], [`Environment::object_shadows`]), and each
+//! door's and light's id and each door's kind.
 
 use std::io::Write;
 
@@ -94,6 +95,52 @@ pub struct Environment {
     pub baked_lighting: bool,
     /// `aarrggbb`.
     pub ambient_light: String,
+    /// Mappie's own: how Mappie lights the map, for an app that lights it
+    /// itself to match. Written whenever the map has lighting on, baked or
+    /// not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting: Option<LightingSettings>,
+    /// Mappie's own: the drop shadow under objects. It's already in the
+    /// picture; this is for shadowing what an app adds on top, such as
+    /// tokens, to match. Written when the map's objects have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_shadows: Option<ShadowSettings>,
+}
+
+/// How Mappie lights a map.
+///
+/// Light adds up in sRGB-encoded terms, as in Dungeondraft: the ambient
+/// light plus each light's `color` times `intensity` times its falloff,
+/// with that sum then decoded (as gamma 2.2) to linear light that
+/// multiplies the picture's (linear) colours. Each light is a disk
+/// `light_size` cells in radius, and a spot it lights sees the fraction of
+/// that disk not hidden by what blocks light, which softens shadow edges.
+/// The light's overall brightness setting is already in each light's
+/// `intensity`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LightingSettings {
+    /// Radius of each light's glowing core, in cells. Bigger lights cast
+    /// softer shadows.
+    pub light_size: f64,
+    /// Bounced light: each lit spot of floor glows with its (linear) colour
+    /// times the (linear) light from the lights reaching it times this.
+    /// 0 turns bouncing off.
+    pub bounce: f64,
+    /// How far bounced light carries, in cells: it fades as
+    /// `exp(-distance / bounce_reach)` and is stopped by what blocks light.
+    pub bounce_reach: f64,
+}
+
+/// A soft shadow cast by an object's silhouette onto what's beneath it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowSettings {
+    /// `aarrggbb`; the alpha is the shadow's opacity.
+    pub color: String,
+    /// How far the shadow is moved from the silhouette, in cells.
+    pub offset: Point,
+    /// The silhouette is blurred (Gaussian) so its edge fades out over
+    /// about this many cells.
+    pub blur: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +227,8 @@ impl Uvtt {
             environment: Environment {
                 baked_lighting: false,
                 ambient_light: hex(Color::WHITE),
+                lighting: None,
+                object_shadows: None,
             },
             lights: Vec::new(),
             image: String::new(),
@@ -282,6 +331,8 @@ mod tests {
         assert!(file.vision_only_objects_line_of_sight.is_empty());
         assert!(file.one_way_line_of_sight.is_empty());
         assert_eq!(file.software, None);
+        assert_eq!(file.environment.lighting, None);
+        assert_eq!(file.environment.object_shadows, None);
         assert_eq!(file.resolution.map_size, Point { x: 2.0, y: 1.0 });
     }
 

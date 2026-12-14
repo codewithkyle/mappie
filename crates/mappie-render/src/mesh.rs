@@ -96,12 +96,17 @@ pub fn shadow_kind(shadow: &DropShadow) -> TextureKind {
     TextureKind::Shadow(shadow.blur.max(0.0).round() as u32)
 }
 
+/// Whether `shadow` shows at all.
+pub fn casts_shadows(shadow: &DropShadow) -> bool {
+    shadow.enabled && shadow.color.to_f32()[3] > 0.0
+}
+
 /// Objects that cast `shadow`.
 pub fn shadow_casters<'a>(
     level: &'a Level,
     shadow: &DropShadow,
 ) -> impl Iterator<Item = &'a Object> + use<'a> {
-    let enabled = shadow.enabled && shadow.color.to_f32()[3] > 0.0;
+    let enabled = casts_shadows(shadow);
     level.objects.iter().filter(move |o| enabled && o.shadow)
 }
 

@@ -35,13 +35,31 @@ fn compare(map: &str, export: &str, unsaved_lines: usize) {
         baked_lighting: dd.environment.baked_lighting,
         ..Default::default()
     };
-    let out = vtt::build(&doc.levels[0], &doc.grid, &doc.lighting, &options, |_| None);
+    let out = vtt::build(
+        &doc.levels[0],
+        &doc.grid,
+        &doc.lighting,
+        &doc.object_shadows,
+        &options,
+        |_| None,
+    );
     // Dungeondraft's walls all meet where they should.
     assert_eq!(out.sealed, 0);
     let ours = out.file;
 
     assert_eq!(ours.resolution, dd.resolution);
-    assert_eq!(ours.environment, dd.environment);
+    // Dungeondraft's keys; the rest are our own.
+    assert_eq!(
+        (
+            &ours.environment.baked_lighting,
+            &ours.environment.ambient_light
+        ),
+        (
+            &dd.environment.baked_lighting,
+            &dd.environment.ambient_light
+        )
+    );
+    assert!(ours.environment.lighting.is_some());
 
     // The same walls, cut at the same doors, in the same order.
     let walls = dd.line_of_sight.len() - unsaved_lines;

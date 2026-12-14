@@ -750,10 +750,14 @@ impl App {
             return false;
         };
         let level = &open.doc.levels[self.level];
-        let out =
-            mappie_render::vtt::build(level, &open.doc.grid, &open.doc.lighting, &options, |p| {
-                r.vtt_sprite(p)
-            });
+        let out = mappie_render::vtt::build(
+            level,
+            &open.doc.grid,
+            &open.doc.lighting,
+            &open.doc.object_shadows,
+            &options,
+            |p| r.vtt_sprite(p),
+        );
         self.tabletop_check = Some(export::Check {
             options,
             level: self.level,
@@ -859,9 +863,14 @@ impl App {
         let tabletop = (format == export::Format::Vtt).then(|| {
             let options = settings.vtt_options();
             let level = &open.doc.levels[self.level];
-            let file = mappie_render::vtt::build(level, grid, &open.doc.lighting, &options, |p| {
-                r.vtt_sprite(p)
-            })
+            let file = mappie_render::vtt::build(
+                level,
+                grid,
+                &open.doc.lighting,
+                &open.doc.object_shadows,
+                &options,
+                |p| r.vtt_sprite(p),
+            )
             .file;
             let summary = export::summary(&file, &options);
             (file, summary)

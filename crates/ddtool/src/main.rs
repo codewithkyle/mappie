@@ -392,7 +392,14 @@ fn export_vtt(
         mut file,
         sealed,
         gaps,
-    } = vtt::build(lvl, &doc.grid, &doc.lighting, options, |p| r.vtt_sprite(p));
+    } = vtt::build(
+        lvl,
+        &doc.grid,
+        &doc.lighting,
+        &doc.object_shadows,
+        options,
+        |p| r.vtt_sprite(p),
+    );
     let camera = mappie_render::Camera {
         center: doc.grid.world_size() * 0.5,
         zoom: options.pixels_per_grid as f32 / doc.grid.cell_size,
