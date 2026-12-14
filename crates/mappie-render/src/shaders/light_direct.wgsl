@@ -62,19 +62,30 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, max_skip: f32) -> f32 {
             return 0.0;
         }
     }
-    // A light inside an occluder (a torch on a wall) shines out of it.
+    // A light inside an occluder (a torch on a wall) shines out of it, from
+    // a little clear of its face: right at the face, where in a texel the
+    // ray stops would show as grain.
     var end = dist;
-    while end > t && dist - end < MAX_SKIP && blocked(p + dir * end) {
+    while end > t && dist - end < MAX_SKIP && sdf_smooth(p + dir * end) < 1.0 {
         end -= 1.0;
     }
 
     // Soft shadows from the distance field: at distance t the cone from p
     // to the light's disk is `w` wide, and an occluder `d` from the ray
-    // covers more of it the closer it gets.
-    let r = max(grid.light_radius, 0.5);
+    // covers more of it the closer it gets. The disk shrinks to clear the
+    // occluder the light is next to (or shines out of): that one would
+    // otherwise half-hide it from everywhere, and the tiny gaps it leaves
+    // make grain and bands.
+    let r = clamp(sdf_smooth(p + dir * end) - 0.5, 0.5, max(grid.light_radius, 0.5));
+    // The blended distance keeps penumbras on open floor smooth. A ray
+    // from inside an occluder starts at its edge, where the blend is noisy
+    // (it depends on where in a texel the ray left); the texel's own
+    // distance is steady there.
+    let on_floor = t == 0.0;
     var vis = 1.0;
     for (var i = 0; i < MAX_STEPS && t < end; i++) {
-        let d = sdf_at(p + dir * t) - 0.5;
+        let at = p + dir * t;
+        let d = select(sdf_at(at), sdf_smooth(at), on_floor) - 0.5;
         if d <= 0.0 {
             return 0.0;
         }

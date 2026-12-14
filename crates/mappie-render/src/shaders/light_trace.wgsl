@@ -11,3 +11,14 @@ fn sdf_at(p: vec2<f32>) -> f32 {
 fn blocked(p: vec2<f32>) -> bool {
     return sdf_at(p) < 0.5;
 }
+
+/// `sdf_at` blended between the four nearest texel centers, for soft
+/// shadows: the nearest texel's distance steps, which shows as bands.
+fn sdf_smooth(p: vec2<f32>) -> f32 {
+    let q = p - 0.5;
+    let f = fract(q);
+    let a = floor(q) + 0.5;
+    let top = mix(sdf_at(a), sdf_at(a + vec2(1.0, 0.0)), f.x);
+    let bottom = mix(sdf_at(a + vec2(0.0, 1.0)), sdf_at(a + vec2(1.0, 1.0)), f.x);
+    return mix(top, bottom, f.y);
+}
