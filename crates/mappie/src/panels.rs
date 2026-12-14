@@ -559,8 +559,13 @@ impl App {
                 None
             }
             [one] => {
-                let edited = inspector::ui(ui, one, open.doc.grid.cell_size)
-                    .map(|(e, label, merge)| (vec![e], label, merge));
+                let edited = inspector::ui(
+                    ui,
+                    one,
+                    open.doc.grid.cell_size,
+                    open.doc.lighting.light_height,
+                )
+                .map(|(e, label, merge)| (vec![e], label, merge));
                 if mappie_doc::points::editable(one.kind()) {
                     let r = one.reference();
                     let mut on = self.select.editing_points() == Some(r);
@@ -727,6 +732,15 @@ impl App {
                 ui.label("Reach")
                     .on_hover_text("How far reflected light carries, in world units");
                 ui.add(egui::Slider::new(&mut lighting.bounce_reach, 32.0..=2048.0).integer());
+                ui.end_row();
+
+                let label = ui.label("Light height").on_hover_text(
+                    "How high lights hang, in cells, unless a light has its own. \
+                     Higher lights cast shorter shadows from paths and objects \
+                     lower than full height.",
+                );
+                ui.add(egui::Slider::new(&mut lighting.light_height, 0.25..=6.0).step_by(0.05))
+                    .labelled_by(label.id);
                 ui.end_row();
             });
         });

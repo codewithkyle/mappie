@@ -646,6 +646,7 @@ impl ObjectTool {
             shadow: self.shadow,
             blocks: mappie_doc::Blocks::None,
             custom_color: None,
+            height: Default::default(),
         }
     }
 

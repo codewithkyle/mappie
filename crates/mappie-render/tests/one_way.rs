@@ -44,6 +44,7 @@ fn map() -> Document {
         color: Color::WHITE,
         texture: "res://textures/lights/point.png".to_owned(),
         shadows: true,
+        height: Default::default(),
     });
     doc
 }
@@ -83,6 +84,7 @@ fn path(side: BlockedSide) -> PathElement {
         shrink: false,
         blocks: Blocks::LightAndVision,
         blocked_side: side,
+        height: Default::default(),
     }
 }
 

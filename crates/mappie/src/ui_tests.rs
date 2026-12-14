@@ -1964,6 +1964,7 @@ fn the_map_grows_and_shrinks_on_any_side() {
         shadow: false,
         blocks: Blocks::None,
         custom_color: None,
+        height: Default::default(),
     };
     h.state_mut().doc.as_mut().unwrap().doc.levels[0]
         .objects
@@ -3340,6 +3341,7 @@ fn a_paste_asks_for_the_packs_it_needs() {
         shadow: true,
         blocks: Blocks::None,
         custom_color: None,
+        height: Default::default(),
     };
     let pack_ref = |id: &str, name: &str| mappie_doc::PackRef {
         id: id.to_owned(),
@@ -3522,6 +3524,7 @@ fn a_room_with_a_light_is_a_lit_prefab_that_stays_a_room() {
             color: mappie_doc::Color::WHITE,
             texture: "res://textures/lights/point.png".into(),
             shadows: true,
+            height: Default::default(),
         };
         let app = h.state_mut();
         let level = app.level;
@@ -3605,4 +3608,155 @@ fn a_room_with_a_light_is_a_lit_prefab_that_stays_a_room() {
     let origin = level.tiles[0].origin - prefab.clip.elements.tiles[0].origin;
     assert_eq!((origin / cell).round() * cell, origin);
     shot(&mut h, "prefab-room-placed");
+}
+
+#[test]
+fn heights_are_set_on_what_blocks_light_and_on_lights() {
+    use mappie_doc::Height;
+
+    let Some(mut h) = harness() else { return };
+    // A small dark map, a light, and a crate two cells to its right that
+    // blocks nothing yet.
+    let crate_art = current_level(&h)
+        .objects
+        .iter()
+        .find(|o| o.texture.contains("Crate"))
+        .expect("a crate")
+        .texture
+        .clone();
+    let mut doc = mappie_doc::Document::new(12, 8);
+    let cell = doc.grid.cell_size;
+    let (object, light) = (1, 2);
+    doc.next_id = 3;
+    let level = &mut doc.levels[0];
+    level.terrain = Some(mappie_doc::Terrain::new(
+        &doc.grid,
+        vec![Some(crate::terrain::STARTING_TEXTURES[1].to_owned())],
+    ));
+    level.ambient_light = mappie_doc::Color::rgba(40, 40, 50, 255);
+    level.objects.push(mappie_doc::Object {
+        id: object,
+        transform: mappie_doc::Transform {
+            position: Vec2::new(5.0, 4.0) * cell,
+            ..Default::default()
+        },
+        mirror: false,
+        texture: crate_art,
+        layer: 100,
+        shadow: true,
+        blocks: Blocks::None,
+        custom_color: None,
+        height: Default::default(),
+    });
+    level.lights.push(mappie_doc::Light {
+        id: light,
+        position: Vec2::new(3.0, 4.0) * cell,
+        rotation: 0.0,
+        range: 9.0,
+        intensity: 1.0,
+        color: mappie_doc::Color::rgba(0xff, 0xad, 0x58, 0xff),
+        texture: "res://textures/lights/point.png".to_owned(),
+        shadows: true,
+        height: None,
+    });
+    h.state_mut().show_document(doc, None, Vec::new());
+    h.run_steps(3);
+    let object_of = |h: &Harness<App>| {
+        let level = current_level(h);
+        level.objects.into_iter().find(|o| o.id == object).unwrap()
+    };
+    let light_of = |h: &Harness<App>| {
+        let level = current_level(h);
+        level.lights.into_iter().find(|l| l.id == light).unwrap()
+    };
+    let undo_label = |h: &Harness<App>| {
+        let label = h.state().doc.as_ref().unwrap().history.undo_label();
+        label.map(str::to_owned)
+    };
+    let select = |h: &mut Harness<App>, r: ElementRef| {
+        h.state_mut().doc.as_mut().unwrap().selection = [r].into_iter().collect();
+        h.run_steps(2);
+    };
+    select(
+        &mut h,
+        ElementRef {
+            kind: Kind::Object,
+            id: object,
+        },
+    );
+
+    // Until it blocks light, it has no height to set.
+    let height = h.get_by_role_and_label(Role::ComboBox, "Height");
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&height).is_disabled());
+    h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
+    h.run_steps(2);
+    h.get_by_label("Light and vision").click();
+    h.run_steps(3);
+    assert_eq!(object_of(&h).blocks, Blocks::LightAndVision);
+    assert_eq!(object_of(&h).height, Height::Full);
+    shot(&mut h, "height-full");
+
+    // Lower, its shadow ends.
+    h.get_by_role_and_label(Role::ComboBox, "Height").click();
+    h.run_steps(2);
+    h.get_by_label("½").click();
+    h.run_steps(3);
+    assert_eq!(object_of(&h).height, Height::Half);
+    assert_eq!(
+        undo_label(&h).as_deref(),
+        Some(crate::inspector::HEIGHT_UNDO)
+    );
+    shot(&mut h, "height-half");
+    // Close up on where its shadow ends.
+    {
+        let viewport = &mut h.state_mut().viewport;
+        viewport.zoom_by(3.0);
+        viewport.camera.center = Vec2::new(6.5, 4.0) * cell;
+    }
+    h.run_steps(2);
+    shot(&mut h, "height-half-close");
+
+    // A light hangs at the map's height until it's given its own.
+    select(
+        &mut h,
+        ElementRef {
+            kind: Kind::Light,
+            id: light,
+        },
+    );
+    assert_eq!(light_of(&h).height, None);
+    assert!(h.query_by_label("Reset").is_none());
+    let spin = h.get_by_role_and_label(Role::SpinButton, "Height");
+    assert_eq!(spin.value().as_deref(), Some("1.50 cells"));
+    spin.set_value_accesskit(3.0);
+    h.run_steps(3);
+    assert_eq!(light_of(&h).height, Some(3.0));
+    assert_eq!(
+        undo_label(&h).as_deref(),
+        Some(crate::inspector::LIGHT_HEIGHT_UNDO)
+    );
+    shot(&mut h, "height-half-high-light");
+    h.get_by_label("Reset").click();
+    h.run_steps(2);
+    assert_eq!(light_of(&h).height, None);
+
+    // The map's light height is on the Map page.
+    h.get_by_label("Map").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Slider, "Light height")
+        .set_value_accesskit(2.0);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().doc.as_ref().unwrap().doc.lighting.light_height,
+        2.0
+    );
+    shot(&mut h, "height-half-map-light-2");
+
+    // Undo goes back through each.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(light_of(&h).height, Some(3.0));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(light_of(&h).height, None);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(object_of(&h).height, Height::Full);
 }

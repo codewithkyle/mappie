@@ -114,6 +114,17 @@ pub struct Lighting {
     pub bounce_reach: f32,
     /// Multiplies every light's intensity.
     pub brightness: f32,
+    /// How high lights hang, in cells, unless a light says otherwise. The
+    /// higher a light, the shorter the shadows of what blocks light at less
+    /// than full height ([`Height`]).
+    pub light_height: f32,
+}
+
+impl Lighting {
+    /// How high `light` hangs, in cells.
+    pub fn height_of(&self, light: &Light) -> f32 {
+        light.height.unwrap_or(self.light_height)
+    }
 }
 
 impl Default for Lighting {
@@ -124,6 +135,7 @@ impl Default for Lighting {
             bounce: 2.0,
             bounce_reach: 384.0,
             brightness: 1.0,
+            light_height: STANDARD_LIGHT_HEIGHT,
         }
     }
 }
@@ -448,6 +460,62 @@ impl Blocks {
     }
 }
 
+/// How high lights hang on a new map, in cells; [`Height`]s are shares of
+/// it.
+pub const STANDARD_LIGHT_HEIGHT: f32 = 1.5;
+
+/// How tall a path or object that blocks light is. Full blocks light
+/// completely, as everything does in Dungeondraft. The others are ¾, ½ and
+/// ¼ of [`STANDARD_LIGHT_HEIGHT`], whatever height the map's lights hang
+/// at: their shadows end, shorter the lower they are and the higher the
+/// light, and bounced light passes over them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Height {
+    #[default]
+    Full,
+    ThreeQuarters,
+    Half,
+    Quarter,
+}
+
+impl Height {
+    pub const ALL: [Height; 4] = [
+        Height::Full,
+        Height::ThreeQuarters,
+        Height::Half,
+        Height::Quarter,
+    ];
+
+    pub fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+
+    /// How tall it is in cells; `None` when it's full.
+    pub fn cells(self) -> Option<f32> {
+        self.fraction().map(|f| f * STANDARD_LIGHT_HEIGHT)
+    }
+
+    /// Its share of [`STANDARD_LIGHT_HEIGHT`]; `None` when it's full.
+    pub fn fraction(self) -> Option<f32> {
+        match self {
+            Self::Full => None,
+            Self::ThreeQuarters => Some(0.75),
+            Self::Half => Some(0.5),
+            Self::Quarter => Some(0.25),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "Full",
+            Self::ThreeQuarters => "¾",
+            Self::Half => "½",
+            Self::Quarter => "¼",
+        }
+    }
+}
+
 /// Which side of a wall or path its blocking stops, by the order of its
 /// points. Walking from its first point to its last, as the map is shown
 /// (y down), `Left` stops what's on your left: players there can't see
@@ -614,6 +682,9 @@ pub struct PathElement {
     /// Which side its blocking stops.
     #[serde(default, skip_serializing_if = "BlockedSide::is_both")]
     pub blocked_side: BlockedSide,
+    /// How tall it is, when it blocks light.
+    #[serde(default, skip_serializing_if = "Height::is_full")]
+    pub height: Height,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -627,6 +698,9 @@ pub struct Object {
     #[serde(alias = "block_light")]
     pub blocks: Blocks,
     pub custom_color: Option<Color>,
+    /// How tall it is, when it blocks light.
+    #[serde(default, skip_serializing_if = "Height::is_full")]
+    pub height: Height,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -640,6 +714,10 @@ pub struct Light {
     pub color: Color,
     pub texture: AssetPath,
     pub shadows: bool,
+    /// How high it hangs, in cells; the map's
+    /// [`Lighting::light_height`] when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
 }
 
 /// The layers a new level starts with: the ones Dungeondraft gives its maps.
@@ -796,6 +874,7 @@ mod tests {
             shadow: false,
             blocks: Blocks::None,
             custom_color: None,
+            height: Default::default(),
         }
     }
 
@@ -888,5 +967,47 @@ mod tests {
         assert_eq!(back.blocked_side, BlockedSide::Left);
         assert_eq!(BlockedSide::Left.flipped(), BlockedSide::Right);
         assert_eq!(BlockedSide::Both.flipped(), BlockedSide::Both);
+    }
+
+    /// Heights are full, and lights hang at the map's height, unless told
+    /// otherwise; only what's been changed is written.
+    #[test]
+    fn heights_are_written_only_when_changed() {
+        let mut o = object("crate");
+        let json = serde_json::to_value(&o).unwrap();
+        assert!(json.get("height").is_none());
+        let back: Object = serde_json::from_value(json).unwrap();
+        assert_eq!(back.height, Height::Full);
+        o.height = Height::ThreeQuarters;
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["height"], "three_quarters");
+        let back: Object = serde_json::from_value(json).unwrap();
+        assert_eq!(back.height, Height::ThreeQuarters);
+        assert_eq!(Height::Half.cells(), Some(0.75));
+        assert_eq!(Height::Full.cells(), None);
+
+        // Lighting saved before light heights.
+        let lighting: Lighting = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(lighting.light_height, 1.5);
+        let mut light = Light {
+            id: 1,
+            position: Vec2::ZERO,
+            rotation: 0.0,
+            range: 5.0,
+            intensity: 1.0,
+            color: Color::WHITE,
+            texture: String::new(),
+            shadows: true,
+            height: None,
+        };
+        assert!(
+            serde_json::to_value(&light)
+                .unwrap()
+                .get("height")
+                .is_none()
+        );
+        assert_eq!(lighting.height_of(&light), 1.5);
+        light.height = Some(3.0);
+        assert_eq!(lighting.height_of(&light), 3.0);
     }
 }

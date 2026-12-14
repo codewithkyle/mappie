@@ -351,6 +351,7 @@ impl Importer {
                     shrink: p.shrink,
                     blocks: p.block_light.into(),
                     blocked_side: Default::default(),
+                    height: Default::default(),
                 })
                 .collect(),
             objects: l
@@ -365,6 +366,7 @@ impl Importer {
                     shadow: o.shadow,
                     blocks: o.block_light.into(),
                     custom_color: o.custom_color.map(Into::into),
+                    height: Default::default(),
                 })
                 .collect(),
             lights: l
@@ -379,6 +381,7 @@ impl Importer {
                     color: li.color.into(),
                     texture: li.texture.clone(),
                     shadows: li.shadows,
+                    height: Default::default(),
                 })
                 .collect(),
             unmodeled: l.extra.clone(),

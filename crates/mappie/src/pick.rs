@@ -354,6 +354,7 @@ mod tests {
             shadow: false,
             blocks: mappie_doc::Blocks::None,
             custom_color: None,
+            height: Default::default(),
         }
     }
 
@@ -416,6 +417,7 @@ mod tests {
                 color: mappie_doc::Color::WHITE,
                 texture: String::new(),
                 shadows: true,
+                height: Default::default(),
             }],
             ..Default::default()
         };

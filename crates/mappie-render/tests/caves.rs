@@ -42,6 +42,7 @@ fn map() -> Document {
         color: Color::WHITE,
         texture: "res://textures/lights/point.png".to_owned(),
         shadows: true,
+        height: Default::default(),
     });
     doc
 }

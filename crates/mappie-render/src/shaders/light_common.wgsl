@@ -18,6 +18,12 @@ struct LightGrid {
     /// Pass-specific: the jump distance for flooding, the cascade index...
     pass_arg: u32,
     cascade_count: u32,
+    /// The standard light height (`mappie_doc::STANDARD_LIGHT_HEIGHT`), in
+    /// texels. Lower occluders are a share of it.
+    standard_height: f32,
+    /// Whether there are occluders lower than full, which have distance
+    /// fields of their own (see light_trace.wgsl).
+    low_occluders: u32,
 }
 
 @group(0) @binding(0) var<uniform> grid: LightGrid;

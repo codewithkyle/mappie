@@ -79,7 +79,14 @@ struct GridUniform {
     bounce: f32,
     pass_arg: u32,
     cascade_count: u32,
+    standard_height: f32,
+    low_occluders: u32,
+    _pad: [u32; 2],
 }
+
+/// Occluder distance fields: full height, then lower ones at least ¾, ½
+/// and ¼ of the standard light height (light_trace.wgsl).
+const SDF_CLASSES: u32 = 4;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -90,7 +97,8 @@ struct GpuLight {
     color: [f32; 3],
     layer: u32,
     shadows: u32,
-    _pad: [u32; 3],
+    height: f32,
+    _pad: [u32; 2],
 }
 
 /// A segment of a wall or path that stops light one way
@@ -494,7 +502,8 @@ impl LightBaker {
                     color: [r, g, b].map(|c| c * strength),
                     layer,
                     shadows: u32::from(l.shadows),
-                    _pad: [0; 3],
+                    height: settings.height_of(l) * cell_size / grid.texel,
+                    _pad: [0; 2],
                 }
             })
             .collect();
@@ -513,6 +522,9 @@ impl LightBaker {
             bounce: settings.bounce,
             pass_arg: 0,
             cascade_count: grid.cascades,
+            standard_height: mappie_doc::STANDARD_LIGHT_HEIGHT * cell_size / grid.texel,
+            low_occluders: u32::from(crate::mesh::has_low_occluders(level)),
+            _pad: [0; 2],
         };
         let uniform = |pass_arg: u32| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -523,10 +535,10 @@ impl LightBaker {
         };
         let size = grid.size;
         let texels = u64::from(size.x * size.y);
-        let storage = |label| {
+        let storage = |label, values: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: texels * 4,
+                size: values * 4,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             })
@@ -566,9 +578,10 @@ impl LightBaker {
         let groups = |s: UVec2| (s.x.div_ceil(8), s.y.div_ceil(8), 1);
         let (gx, gy, gz) = groups(size);
 
-        // Occluder distance field.
-        let seeds = [storage("seeds a"), storage("seeds b")];
-        let sdf = storage("sdf");
+        // Occluder distance fields, one per height class; the lower ones
+        // only when something is lower than full.
+        let seeds = [storage("seeds a", texels), storage("seeds b", texels)];
+        let sdf = storage("sdf", texels * u64::from(SDF_CLASSES));
         let sdf_group = |u: &wgpu::Buffer, from: usize| {
             self.sdf.bind(
                 device,
@@ -582,9 +595,6 @@ impl LightBaker {
             )
         };
         let u = uniform(0);
-        pass.set_pipeline(&self.sdf.pipelines[0]);
-        pass.set_bind_group(0, &sdf_group(&u, 1), &[]);
-        pass.dispatch_workgroups(gx, gy, gz);
         // Jumps halve from half the grid down to 1, plus a final 1 to fix stragglers.
         let mut jumps = Vec::new();
         let mut jump = size.max_element().next_power_of_two() / 2;
@@ -593,16 +603,34 @@ impl LightBaker {
             jump /= 2;
         }
         jumps.push(1);
-        let mut current = 0; // seeds[current] holds the latest result
-        pass.set_pipeline(&self.sdf.pipelines[1]);
-        for &jump in &jumps {
-            pass.set_bind_group(0, &sdf_group(&uniform(jump), current), &[]);
+        let jump_groups: Vec<[wgpu::BindGroup; 2]> = jumps
+            .iter()
+            .map(|&jump| {
+                let u = uniform(jump);
+                [sdf_group(&u, 0), sdf_group(&u, 1)]
+            })
+            .collect();
+        let classes = if base.low_occluders != 0 {
+            SDF_CLASSES
+        } else {
+            1
+        };
+        for class in 0..classes {
+            let u = uniform(class);
+            pass.set_pipeline(&self.sdf.pipelines[0]);
+            pass.set_bind_group(0, &sdf_group(&u, 1), &[]);
             pass.dispatch_workgroups(gx, gy, gz);
-            current = 1 - current;
+            let mut current = 0; // seeds[current] holds the latest result
+            pass.set_pipeline(&self.sdf.pipelines[1]);
+            for groups in &jump_groups {
+                pass.set_bind_group(0, &groups[current], &[]);
+                pass.dispatch_workgroups(gx, gy, gz);
+                current = 1 - current;
+            }
+            pass.set_pipeline(&self.sdf.pipelines[2]);
+            pass.set_bind_group(0, &sdf_group(&u, current), &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
-        pass.set_pipeline(&self.sdf.pipelines[2]);
-        pass.set_bind_group(0, &sdf_group(&u, current), &[]);
-        pass.dispatch_workgroups(gx, gy, gz);
 
         // Direct light.
         let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

@@ -38,6 +38,9 @@ pub(super) struct Piece {
     pub object: bool,
     /// It stops only what's on its right.
     pub one_way: bool,
+    /// How tall it is in cells, when it blocks light at less than full
+    /// height.
+    pub low: Option<f32>,
 }
 
 /// A loose end that comes close to a line without touching it, in world
@@ -289,6 +292,7 @@ mod tests {
             blocks: Blocks::LightAndVision,
             object: false,
             one_way: false,
+            low: None,
         }
     }
 

@@ -500,6 +500,7 @@ mod tests {
             shadow: true,
             blocks: Blocks::None,
             custom_color: None,
+            height: Default::default(),
         }
     }
 
@@ -668,6 +669,7 @@ mod tests {
             color: Color::WHITE,
             texture: "res://textures/lights/point.png".into(),
             shadows: true,
+            height: Default::default(),
         });
         let refs = [r(Kind::Object, 1), r(Kind::Object, 2), r(Kind::Light, 3)];
         let clip = Clip::from_selection(&from, 0, refs, no_packs).unwrap();

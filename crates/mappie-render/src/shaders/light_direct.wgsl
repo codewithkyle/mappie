@@ -1,5 +1,7 @@
 // Light arriving straight from each light, with soft shadows: every light
 // is a disk, and a texel sees the fraction of it not hidden by occluders.
+// Occluders lower than full stop only rays that pass below their tops, on
+// the way up from the floor (or from their own tops) to the light's height.
 
 struct Light {
     pos: vec2<f32>,
@@ -10,6 +12,8 @@ struct Light {
     /// Layer of `cookies` holding the light's falloff.
     layer: u32,
     shadows: u32,
+    /// How high it hangs, in texels.
+    height: f32,
 }
 
 @group(0) @binding(2) var<storage, read> lights: array<Light>;
@@ -42,9 +46,14 @@ fn falloff(l: Light, p: vec2<f32>) -> f32 {
     return textureSampleLevel(cookies, cookie_sampler, uv, l.layer, 0.0).r;
 }
 
-/// Fraction of a light's disk at `light` visible from `p`. Occluders `p` or
-/// the light sit in are ignored for up to `max_skip` texels.
-fn visibility(p: vec2<f32>, light: vec2<f32>, max_skip: f32) -> f32 {
+/// How far above its own floor (or top) a ray starts, in texels, so the top
+/// it leaves from doesn't shadow it.
+const LIFT: f32 = 1.0;
+
+/// Fraction of a light's disk at `light`, hanging `height` texels up,
+/// visible from `p`. Occluders `p` or the light sit in are ignored for up
+/// to `max_skip` texels.
+fn visibility(p: vec2<f32>, light: vec2<f32>, height: f32, max_skip: f32) -> f32 {
     let to_light = light - p;
     let dist = length(to_light);
     if dist < 1.0 {
@@ -82,12 +91,33 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, max_skip: f32) -> f32 {
     // (it depends on where in a texel the ray left); the texel's own
     // distance is steady there.
     let on_floor = t == 0.0;
+    // Lower occluders only matter to rays from the floor or from their own
+    // tops; from the top of a wall a ray passes over them. The ray climbs
+    // from `start` to the light's height.
+    let low = grid.low_occluders != 0u && on_floor;
+    let start = select(0.0, low_top(p) + LIFT, low);
     var vis = 1.0;
     for (var i = 0; i < MAX_STEPS && t < end; i++) {
         let at = p + dir * t;
-        let d = select(sdf_at(at), sdf_smooth(at), on_floor) - 0.5;
+        var d = select(sdf_at(at), sdf_smooth(at), on_floor) - 0.5;
         if d <= 0.0 {
             return 0.0;
+        }
+        // Class 3 holds every lower occluder, so none is nearer than its
+        // distance across the floor (give or take the blend, under a
+        // texel): past the nearest full one, they can't matter here.
+        if low && sdf_class_at(3u, at) - 1.5 < d {
+            // Distance to each class's occluders in 3D: across the floor
+            // to their outline, and up to their tops.
+            let z = start + (height - start) * t / dist;
+            for (var k = 1u; k <= 3u; k++) {
+                let across = sdf_class_smooth(k, at) - 0.5;
+                let over = z - class_height(k);
+                if across <= 0.0 && over <= 0.0 {
+                    return 0.0;
+                }
+                d = min(d, length(max(vec2(across, over), vec2(0.0))));
+            }
         }
         let w = max(r * t / dist, 0.5);
         vis = min(vis, smoothstep(0.0, 1.0, d / w));
@@ -117,10 +147,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         var vis = 1.0;
         var vis_surface = 1.0;
         if l.shadows != 0u {
-            vis = visibility(p, l.pos, MAX_SKIP);
+            vis = visibility(p, l.pos, l.height, MAX_SKIP);
             // Only an occluder's face toward the light reflects it; deeper
             // texels would leak light to the far side.
-            vis_surface = select(vis, visibility(p, l.pos, 1.5), inside);
+            vis_surface = select(vis, visibility(p, l.pos, l.height, 1.5), inside);
         }
         shown += l.color * (f * vis);
         surface += l.color * (f * vis_surface);

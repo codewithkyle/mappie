@@ -683,6 +683,7 @@ mod tests {
             shadow: false,
             blocks: Blocks::None,
             custom_color: None,
+            height: Default::default(),
         }
     }
 

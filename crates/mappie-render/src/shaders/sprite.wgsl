@@ -52,11 +52,13 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     return s * v.color;
 }
 
-/// Light-blocking coverage, for the lighting's occluder mask.
+/// Light-blocking coverage, for the lighting's occluder mask: red is the
+/// occluder's height as a share of the standard light height, 1 for full
+/// (`mesh::occluder_color`). The pipeline keeps the largest.
 @fragment
 fn fs_mask(v: VsOut) -> @location(0) vec4<f32> {
     if textureSample(tex, samp, v.uv).a * v.color.a < 0.5 {
         discard;
     }
-    return vec4(1.0);
+    return vec4(v.color.r / v.color.a, 1.0, 1.0, 1.0);
 }

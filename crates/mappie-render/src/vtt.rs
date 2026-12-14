@@ -7,7 +7,9 @@
 //! Mappie's own `vision_only_line_of_sight` (walls and paths) or
 //! `vision_only_objects_line_of_sight` (objects) too, and walls and paths
 //! that block one way in `one_way_line_of_sight`, their points running so
-//! that the side they stop is on the right.
+//! that the side they stop is on the right. Paths and objects lower than
+//! full height are in the lists as full walls, and in
+//! `low_line_of_sight` with their heights.
 //!
 //! Loose ends just short of another line are moved onto it, and ones a
 //! little further off are reported ([`seal`]).
@@ -22,7 +24,7 @@ use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::edit::{ElementRef, Kind};
 use mappie_doc::vtt::{self, Line, Point, Uvtt};
 use mappie_doc::{
-    BlockedSide, Blocks, DropShadow, Grid, Level, Lighting, Object, Portal, Wall, area,
+    BlockedSide, Blocks, DropShadow, Grid, Height, Level, Lighting, Object, Portal, Wall, area,
 };
 
 use crate::mesh::{self, path_centerline};
@@ -117,6 +119,7 @@ pub fn build<'a>(
             light_size: vtt::round((lighting.light_size / cell) as f64),
             bounce: vtt::round(lighting.bounce as f64),
             bounce_reach: vtt::round((lighting.bounce_reach / cell) as f64),
+            light_height: vtt::round(lighting.light_height as f64),
         });
     }
     if mesh::casts_shadows(shadows) {
@@ -132,7 +135,7 @@ pub fn build<'a>(
         for w in &level.walls {
             let gaps = mesh::wall_gaps(w, &level.portals);
             for line in wall_lines(w, &gaps) {
-                out.add(w.blocks, w.blocked_side, line, false);
+                out.add(w.blocks, w.blocked_side, line, false, None);
             }
         }
         if let Some(cave) = &level.cave
@@ -144,17 +147,23 @@ pub fn build<'a>(
                 if closed {
                     line.push(line[0]);
                 }
-                out.add(cave.blocks, BlockedSide::Both, line, false);
+                out.add(cave.blocks, BlockedSide::Both, line, false, None);
             }
         }
     }
     if options.paths_and_objects {
+        // As lit: only what blocks light both ways can be lower.
+        let low = |blocks: Blocks, side: BlockedSide, height: Height| {
+            height.cells().filter(|_| blocks.light() && !side.one_way())
+        };
         for p in &level.paths {
-            out.add(p.blocks, p.blocked_side, path_line(p), false);
+            let height = low(p.blocks, p.blocked_side, p.height);
+            out.add(p.blocks, p.blocked_side, path_line(p), false, height);
         }
         for o in level.objects.iter().filter(|o| o.blocks != Blocks::None) {
+            let height = low(o.blocks, BlockedSide::Both, o.height);
             for ring in object_outlines(o, sprite(&o.texture)) {
-                out.add(o.blocks, BlockedSide::Both, ring, true);
+                out.add(o.blocks, BlockedSide::Both, ring, true, height);
             }
         }
     }
@@ -181,6 +190,7 @@ pub fn build<'a>(
             intensity: vtt::round((l.intensity * lighting.brightness) as f64),
             color: vtt::hex(l.color),
             shadows: l.shadows,
+            height: Some(vtt::round(lighting.height_of(l) as f64)),
             id: Some(l.id),
         }));
     }
@@ -296,14 +306,22 @@ struct Lists {
 impl Lists {
     /// `points` (world space) blocking what `blocks` says, on the side
     /// `side` says. `object` lines are objects' outlines, which have their
-    /// own list.
-    fn add(&mut self, blocks: Blocks, side: BlockedSide, points: Vec<Vec2>, object: bool) {
+    /// own list. `low` is its height in cells if it's lower than full.
+    fn add(
+        &mut self,
+        blocks: Blocks,
+        side: BlockedSide,
+        points: Vec<Vec2>,
+        object: bool,
+        low: Option<f32>,
+    ) {
         if points.len() >= 2 && blocks != Blocks::None {
             self.pieces.push(Piece {
                 points: mesh::blocked_on_right(points, side),
                 blocks,
                 object,
                 one_way: side.one_way(),
+                low,
             });
         }
     }
@@ -332,6 +350,12 @@ fn out_line(file: &mut Uvtt, piece: &Piece, cell: f32, vision_only_as_walls: boo
     };
     if piece.one_way && !piece.object && piece.blocks != Blocks::None {
         file.one_way_line_of_sight.push(line.clone());
+    }
+    if let Some(height) = piece.low {
+        file.low_line_of_sight.push(vtt::LowLine {
+            height: vtt::round(height as f64),
+            line: line.clone(),
+        });
     }
     match piece.blocks {
         Blocks::None => {}
@@ -657,6 +681,7 @@ mod tests {
             shrink: false,
             blocks,
             blocked_side: Default::default(),
+            height: Default::default(),
         }
     }
 
@@ -673,6 +698,7 @@ mod tests {
             shadow: false,
             blocks,
             custom_color: None,
+            height: Default::default(),
         }
     }
 
@@ -1053,6 +1079,79 @@ mod tests {
     }
 
     #[test]
+    fn lower_blockers_are_walls_with_their_heights_alongside() {
+        let mut low_path = path(&[(1.0, 1.0), (3.0, 1.0)], false, Blocks::LightAndVision);
+        low_path.height = Height::Half;
+        let mut one_way = path(&[(1.0, 2.0), (3.0, 2.0)], false, Blocks::LightAndVision);
+        one_way.height = Height::Half;
+        one_way.blocked_side = BlockedSide::Left;
+        let mut vision = path(&[(1.0, 3.0), (3.0, 3.0)], false, Blocks::Vision);
+        vision.height = Height::Half;
+        let full = path(&[(1.0, 4.0), (3.0, 4.0)], false, Blocks::LightAndVision);
+        let mut low_object = object(Blocks::LightAndVision);
+        low_object.height = Height::Quarter;
+        let light = |id, height| Light {
+            id,
+            position: Vec2::new(2.0, 6.0) * CELL,
+            rotation: 0.0,
+            range: 4.0,
+            intensity: 1.0,
+            color: Color::WHITE,
+            texture: "res://textures/lights/point.png".into(),
+            shadows: true,
+            height,
+        };
+        let level = Level {
+            paths: vec![low_path, one_way, vision, full],
+            objects: vec![low_object],
+            lights: vec![light(1, None), light(2, Some(3.0))],
+            ..Default::default()
+        };
+        let lighting = Lighting {
+            light_height: 2.0,
+            ..Default::default()
+        };
+        let f = build(
+            &level,
+            &grid(),
+            &lighting,
+            &DropShadow::default(),
+            &Options::default(),
+            |_| None,
+        )
+        .file;
+        // Every app still sees them as walls...
+        assert_eq!(f.line_of_sight.len(), 4);
+        assert_eq!(f.objects_line_of_sight.len(), 1);
+        // ...and ours knows how tall the two lit with a height are, in
+        // cells (a share of 1.5, whatever the map's light height).
+        let low: Vec<(f64, &Line)> = f
+            .low_line_of_sight
+            .iter()
+            .map(|l| (l.height, &l.line))
+            .collect();
+        assert_eq!(
+            low,
+            [
+                (0.75, &f.line_of_sight[0]),
+                (0.375, &f.objects_line_of_sight[0])
+            ]
+        );
+        assert_eq!(points(low[0].1), [(1.0, 1.0), (3.0, 1.0)]);
+        // How high each light hangs, and the map's.
+        let heights: Vec<Option<f64>> = f.lights.iter().map(|l| l.height).collect();
+        assert_eq!(heights, [Some(2.0), Some(3.0)]);
+        assert_eq!(f.environment.lighting.unwrap().light_height, 2.0);
+        let mut json = Vec::new();
+        f.write(&mut json).unwrap();
+        let json = String::from_utf8(json).unwrap();
+        assert!(
+            json.contains(r#""low_line_of_sight":[{"height":0.75,"line":[{"x":1.0,"y":1.0}"#),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn lights_and_ambient_are_in_cells_and_hex() {
         let level = Level {
             ambient_light: Color::rgba(0x43, 0x43, 0x43, 0xff),
@@ -1065,6 +1164,7 @@ mod tests {
                 color: Color::rgba(0xff, 0xad, 0x58, 0xff),
                 texture: "res://textures/lights/point.png".into(),
                 shadows: false,
+                height: Default::default(),
             }],
             ..Default::default()
         };
@@ -1110,6 +1210,7 @@ mod tests {
                 light_size: 0.125,
                 bounce: 2.0,
                 bounce_reach: 1.5,
+                light_height: 1.5,
             })
         );
         assert_eq!(

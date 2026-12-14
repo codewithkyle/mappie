@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use mappie_doc::edit::{Element, Kind};
-use mappie_doc::{BlockedSide, Blocks, Color, PortalKind, Transform};
+use mappie_doc::{BlockedSide, Blocks, Color, Height, PortalKind, Transform};
 
 use crate::theme;
 
@@ -44,8 +44,9 @@ pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>
     out
 }
 
-/// Shows `e`'s properties. Positions and ranges are in grid cells.
-pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
+/// Shows `e`'s properties. Positions, ranges and heights are in grid cells;
+/// `light_height` is the map's ([`mappie_doc::Lighting::light_height`]).
+pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, light_height: f32) -> Option<Edited> {
     let mut out = e.clone();
     let mut n = Notes::default();
 
@@ -108,6 +109,7 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 ui.label("Shadows");
                 n.note(ui.checkbox(&mut l.shadows, ""), "Edit shadows");
                 ui.end_row();
+                light_height_row(ui, &mut l.height, light_height, &mut n);
             }
             Element::Object(o) => {
                 transform(ui, &mut o.transform, cell, &mut n);
@@ -124,6 +126,8 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 n.note(ui.checkbox(&mut o.shadow, ""), "Edit shadow");
                 ui.end_row();
                 blocks_row(ui, &mut o.blocks, &mut n);
+                let usable = has_height(o.blocks, BlockedSide::Both);
+                height_row(ui, usable, &mut o.height, &mut n);
             }
             Element::Tiles(t) => {
                 ui.label("Tint");
@@ -176,6 +180,8 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32) -> Option<Edited> {
                 );
                 ui.end_row();
                 blocks_row(ui, &mut p.blocks, &mut n);
+                let usable = has_height(p.blocks, p.blocked_side);
+                height_row(ui, usable, &mut p.height, &mut n);
                 side_row(ui, p.blocks, &mut p.blocked_side, &mut n);
             }
             Element::Pattern(p) => {
@@ -265,6 +271,98 @@ pub fn blocks_ui(
              in tabletop apps.",
         );
     chosen
+}
+
+/// The undo label for changing how tall something is.
+pub const HEIGHT_UNDO: &str = "Edit height";
+
+/// The "Height" row of a form; off unless `usable` ([`has_height`]).
+fn height_row(ui: &mut egui::Ui, usable: bool, height: &mut Height, n: &mut Notes) {
+    let label = ui.label("Height");
+    if let Some(h) = height_ui(ui, "height", Some(*height), usable, label.id) {
+        *height = h;
+        n.edit = Some((HEIGHT_UNDO, false));
+    }
+    ui.end_row();
+}
+
+/// A dropdown of how tall something that blocks light is. `None` shows as
+/// mixed, for a group that doesn't agree. Off unless `usable`.
+/// Returns the choice when one is made. `label` names it for screen
+/// readers.
+pub fn height_ui(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: Option<Height>,
+    usable: bool,
+    label: egui::Id,
+) -> Option<Height> {
+    let mut chosen = None;
+    ui.add_enabled_ui(usable, |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(current.map_or("Mixed", Height::name))
+            .show_ui(ui, |ui| {
+                for h in Height::ALL {
+                    if ui.selectable_label(current == Some(h), h.name()).clicked()
+                        && current != Some(h)
+                    {
+                        chosen = Some(h);
+                    }
+                }
+            })
+            .response
+            .labelled_by(label)
+            .on_hover_text(
+                "How tall it is. Full blocks light completely, as walls do. \
+                 ¾, ½ and ¼ are shares of 1.5 cells, the height lights hang at \
+                 unless changed (Map › Lighting): lower ones cast shadows that \
+                 end, shorter the lower they are and the higher the light, and \
+                 bounced light passes over them.",
+            )
+            .on_disabled_hover_text(
+                "Only for what blocks light both ways: set Blocks to Light \
+                 and vision, and Direction to Both ways.",
+            );
+    });
+    chosen
+}
+
+/// The undo label for changing how high a light hangs.
+pub const LIGHT_HEIGHT_UNDO: &str = "Edit light height";
+
+/// The "Height" row of a light's form: the map's light height until it's
+/// changed here, and a button to go back to it.
+fn light_height_row(ui: &mut egui::Ui, height: &mut Option<f32>, map: f32, n: &mut Notes) {
+    let label = ui.label("Height");
+    ui.horizontal(|ui| {
+        let mut value = height.unwrap_or(map);
+        let r = ui
+            .add(
+                egui::DragValue::new(&mut value)
+                    .speed(0.05)
+                    .range(0.1..=20.0)
+                    .suffix(" cells"),
+            )
+            .labelled_by(label.id)
+            .on_hover_text(
+                "How high it hangs. Higher lights shorten the shadows of what's \
+                 lower than full height.",
+            );
+        if r.changed() {
+            *height = Some(value);
+        }
+        n.note(r, LIGHT_HEIGHT_UNDO);
+        if height.is_some()
+            && ui
+                .button("Reset")
+                .on_hover_text(format!("Use the map's light height, {map} cells."))
+                .clicked()
+        {
+            *height = None;
+            n.edit = Some((LIGHT_HEIGHT_UNDO, false));
+        }
+    });
+    ui.end_row();
 }
 
 /// The undo labels for changing which way something blocks.
@@ -363,6 +461,22 @@ fn side_of(e: &mut Element) -> Option<(Blocks, &mut BlockedSide)> {
     match e {
         Element::Path(p) => Some((p.blocks, &mut p.blocked_side)),
         Element::Wall(w) => Some((w.blocks, &mut w.blocked_side)),
+        _ => None,
+    }
+}
+
+/// Whether something blocking `blocks` on `side` is lit with its height:
+/// one-way lines stop light as lines, however tall.
+fn has_height(blocks: Blocks, side: BlockedSide) -> bool {
+    blocks.light() && !side.one_way()
+}
+
+/// Whether `e`'s height counts ([`has_height`]), and its height, if it's
+/// something that can be lower than full.
+fn height_of(e: &mut Element) -> Option<(bool, &mut Height)> {
+    match e {
+        Element::Object(o) => Some((has_height(o.blocks, BlockedSide::Both), &mut o.height)),
+        Element::Path(p) => Some((has_height(p.blocks, p.blocked_side), &mut p.height)),
         _ => None,
     }
 }
@@ -467,6 +581,26 @@ pub fn group_ui(ui: &mut egui::Ui, group: &[Element]) -> Option<(Vec<Element>, &
                     }
                 }
                 edited = Some((copies, BLOCKS_UNDO));
+            }
+            ui.end_row();
+        }
+        let mut copies = group.to_vec();
+        let heights: Vec<(bool, Height)> = copies
+            .iter_mut()
+            .filter_map(height_of)
+            .map(|(b, h)| (b, *h))
+            .collect();
+        if let Some(&(_, first)) = heights.first() {
+            let shared = heights.iter().all(|(_, h)| *h == first).then_some(first);
+            let usable = heights.iter().any(|(usable, _)| *usable);
+            let label = ui.label("Height");
+            if let Some(h) = height_ui(ui, "group height", shared, usable, label.id) {
+                for e in &mut copies {
+                    if let Some((_, v)) = height_of(e) {
+                        *v = h;
+                    }
+                }
+                edited = Some((copies, HEIGHT_UNDO));
             }
             ui.end_row();
         }
@@ -594,6 +728,7 @@ mod tests {
             shrink: false,
             blocks: Blocks::None,
             blocked_side: Default::default(),
+            height: Default::default(),
         })
     }
 
@@ -680,7 +815,7 @@ mod tests {
     fn one_element_chooses_what_it_blocks() {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0) {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, 1.5) {
                     assert_eq!(label, BLOCKS_UNDO);
                     *e = edited;
                 }
@@ -713,7 +848,7 @@ mod tests {
         });
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0) {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, 1.5) {
                     assert_eq!(label, "Edit kind");
                     *e = edited;
                 }
@@ -743,6 +878,7 @@ mod tests {
             shadow: false,
             blocks: Blocks::None,
             custom_color: None,
+            height: Default::default(),
         });
         let h = Harness::new_ui(|ui| {
             assert!(group_ui(ui, &[wall(1, Blocks::None), object.clone()]).is_none());

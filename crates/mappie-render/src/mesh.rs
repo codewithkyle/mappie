@@ -6,8 +6,8 @@ use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
 use mappie_doc::{
-    BlockedSide, Cave, Color, DropShadow, Level, Object, PathElement, Pattern, Portal, Tiles,
-    Transform, Wall,
+    BlockedSide, Cave, Color, DropShadow, Height, Level, Object, PathElement, Pattern, Portal,
+    Tiles, Transform, Wall,
 };
 
 use mappie_assets::RecolorRule;
@@ -167,7 +167,7 @@ pub fn build_level_parts(
         };
         match item {
             Item::Pattern(p) => pattern(mesh, p, size(&p.texture)),
-            Item::Path(p) => path(mesh, p, size(&p.texture)),
+            Item::Path(p) => path(mesh, p, size(&p.texture), Color::WHITE),
             Item::Shadow(o) => {
                 let kind = shadow_kind(shadow);
                 let TextureKind::Shadow(pad) = kind else {
@@ -236,15 +236,35 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
     }
     for p in level.paths.iter().filter(|p| p.blocks.light()) {
         if !p.blocked_side.one_way() {
-            path(&mut mesh, p, size(&p.texture));
+            path(&mut mesh, p, size(&p.texture), occluder_color(p.height));
         }
     }
     for o in level.objects.iter().filter(|o| o.blocks.light()) {
         let half = size(&o.texture) * 0.5;
         let kind = TextureKind::Color;
-        mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
+        let color = occluder_color(o.height);
+        mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, color);
     }
     mesh
+}
+
+/// Whether any of `level`'s occluders is lower than full.
+pub fn has_low_occluders(level: &Level) -> bool {
+    let low = |blocks: mappie_doc::Blocks, height: Height| blocks.light() && !height.is_full();
+    level.objects.iter().any(|o| low(o.blocks, o.height))
+        || level
+            .paths
+            .iter()
+            .any(|p| low(p.blocks, p.height) && !p.blocked_side.one_way())
+}
+
+/// What an occluder of `height` writes to the occluder mask: red is its
+/// share of the standard light height ([`Height::fraction`]), 1 when full
+/// (as walls, doors and caves are). The mask keeps the tallest where they
+/// overlap.
+pub fn occluder_color(height: Height) -> Color {
+    let red = height.fraction().map_or(255, |f| (f * 255.0).round() as u8);
+    Color::rgba(red, 255, 255, 255)
 }
 
 /// Walls and paths that stop light one way, as lines in world space whose
@@ -956,7 +976,7 @@ pub fn pattern_outline(p: &Pattern) -> Vec<Vec2> {
     p.outline()
 }
 
-fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
+fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2, color: Color) {
     let pts = path_centerline(p);
     // The texture's height spans the path width; keep its aspect along the length.
     let repeat_len = tex_size.x * (p.width / tex_size.y);
@@ -966,7 +986,7 @@ fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2) {
         p.closed,
         p.width,
         repeat_len,
-        Color::WHITE,
+        color,
         &[],
         false,
     );
@@ -1123,6 +1143,7 @@ mod tests {
             shadow: false,
             blocks: Blocks::None,
             custom_color: None,
+            height: Default::default(),
         }
     }
 
@@ -1335,6 +1356,7 @@ mod tests {
             shrink: false,
             blocks: Blocks::None,
             blocked_side: Default::default(),
+            height: Default::default(),
         };
         let mut level = Level {
             paths: vec![fence],

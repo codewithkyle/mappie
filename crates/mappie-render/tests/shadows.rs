@@ -45,6 +45,7 @@ fn map(x: f32) -> Document {
         color: Color::WHITE,
         texture: "res://textures/lights/point.png".to_owned(),
         shadows: true,
+        height: Default::default(),
     });
     level.walls.push(Wall {
         id: 2,

@@ -319,7 +319,15 @@ impl Renderer {
             &vertex_layout,
             ("vs_main", "fs_mask"),
             lighting::MASK_FORMAT,
-            None,
+            // The tallest occluder wins where they overlap.
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
+                },
+                alpha: wgpu::BlendComponent::REPLACE,
+            }),
         );
 
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {

@@ -194,6 +194,7 @@ impl PathTool {
             shrink: false,
             blocks: mappie_doc::Blocks::None,
             blocked_side: Default::default(),
+            height: Default::default(),
         }
     }
 

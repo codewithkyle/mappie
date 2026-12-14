@@ -270,6 +270,7 @@ mod tests {
             shadow: false,
             blocks: Blocks::None,
             custom_color: None,
+            height: Default::default(),
         }
     }
 
@@ -338,6 +339,7 @@ mod tests {
             color: crate::Color::WHITE,
             texture: "res://light.png".into(),
             shadows: true,
+            height: Default::default(),
         }
     }
 

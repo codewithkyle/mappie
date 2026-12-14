@@ -7,10 +7,11 @@
 //! The picture is base64 inside the file. Mappie adds keys of its own,
 //! which other apps ignore: [`Uvtt::vision_only_line_of_sight`],
 //! [`Uvtt::vision_only_objects_line_of_sight`] and
-//! [`Uvtt::one_way_line_of_sight`], who wrote the file
-//! ([`Uvtt::software`]), how the map is lit and its objects shadowed
-//! ([`Environment::lighting`], [`Environment::object_shadows`]), and each
-//! door's and light's id and each door's kind.
+//! [`Uvtt::one_way_line_of_sight`] and [`Uvtt::low_line_of_sight`], who
+//! wrote the file ([`Uvtt::software`]), how the map is lit and its objects
+//! shadowed ([`Environment::lighting`], [`Environment::object_shadows`]),
+//! how high each light hangs, and each door's and light's id and each
+//! door's kind.
 
 use std::io::Write;
 
@@ -56,6 +57,16 @@ pub fn round(v: f64) -> f64 {
 
 /// A run of points that blocks sight. Loops end on their first point.
 pub type Line = Vec<Point>;
+
+/// Something that blocks light but stands lower than full height: see
+/// [`Uvtt::low_line_of_sight`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LowLine {
+    /// How tall it is, in cells.
+    pub height: f64,
+    /// Exactly as it is in `line_of_sight` or `objects_line_of_sight`.
+    pub line: Line,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Resolution {
@@ -117,6 +128,13 @@ pub struct Environment {
 /// that disk not hidden by what blocks light, which softens shadow edges.
 /// The light's overall brightness setting is already in each light's
 /// `intensity`.
+///
+/// What blocks light is a wall as tall as can be, except what's in
+/// [`Uvtt::low_line_of_sight`]: that stands `height` cells tall, and a
+/// spot on the floor sees a light (`height` cells up, its disk's centre)
+/// past it only over its top. So its shadow ends, after
+/// `d × height / (light height − height)` for a light `d` cells away, and
+/// a light hanging lower than it can't be seen past it at all.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LightingSettings {
     /// Radius of each light's glowing core, in cells. Bigger lights cast
@@ -127,8 +145,18 @@ pub struct LightingSettings {
     /// 0 turns bouncing off.
     pub bounce: f64,
     /// How far bounced light carries, in cells: it fades as
-    /// `exp(-distance / bounce_reach)` and is stopped by what blocks light.
+    /// `exp(-distance / bounce_reach)` and is stopped by what blocks light
+    /// at full height, passing over what's in
+    /// [`Uvtt::low_line_of_sight`].
     pub bounce_reach: f64,
+    /// How high lights hang, in cells, unless they say otherwise
+    /// ([`Light::height`]).
+    #[serde(default = "default_light_height")]
+    pub light_height: f64,
+}
+
+fn default_light_height() -> f64 {
+    crate::STANDARD_LIGHT_HEIGHT as f64
 }
 
 /// A soft shadow cast by an object's silhouette onto what's beneath it.
@@ -152,6 +180,10 @@ pub struct Light {
     /// `aarrggbb`.
     pub color: String,
     pub shadows: bool,
+    /// Mappie's own: how high it hangs, in cells (see
+    /// [`LightingSettings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
     /// Mappie's own: the same light keeps the same id in every export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<ElementId>,
@@ -195,6 +227,14 @@ pub struct Uvtt {
     /// the left both cross freely. Always written, empty when there's none.
     #[serde(default)]
     pub one_way_line_of_sight: Vec<Line>,
+    /// Mappie's own: what blocks light at less than full height, as a
+    /// couch or a low wall does, and how tall it is. Each line is also in
+    /// `line_of_sight` or `objects_line_of_sight`, with exactly the same
+    /// points, so apps that don't know this key treat it as a full wall.
+    /// Lighting with heights is described at [`LightingSettings`]. Always
+    /// written, empty when there's none.
+    #[serde(default)]
+    pub low_line_of_sight: Vec<LowLine>,
     pub portals: Vec<Portal>,
     pub environment: Environment,
     pub lights: Vec<Light>,
@@ -223,6 +263,7 @@ impl Uvtt {
             vision_only_line_of_sight: Vec::new(),
             vision_only_objects_line_of_sight: Vec::new(),
             one_way_line_of_sight: Vec::new(),
+            low_line_of_sight: Vec::new(),
             portals: Vec::new(),
             environment: Environment {
                 baked_lighting: false,
@@ -304,6 +345,7 @@ mod tests {
             "vision_only_line_of_sight",
             "vision_only_objects_line_of_sight",
             "one_way_line_of_sight",
+            "low_line_of_sight",
             "portals",
             "environment",
             "lights",
@@ -330,6 +372,7 @@ mod tests {
         assert!(file.vision_only_line_of_sight.is_empty());
         assert!(file.vision_only_objects_line_of_sight.is_empty());
         assert!(file.one_way_line_of_sight.is_empty());
+        assert!(file.low_line_of_sight.is_empty());
         assert_eq!(file.software, None);
         assert_eq!(file.environment.lighting, None);
         assert_eq!(file.environment.object_shadows, None);

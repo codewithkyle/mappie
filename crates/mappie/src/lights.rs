@@ -275,6 +275,7 @@ impl LightTool {
             color: self.color,
             texture,
             shadows: self.shadows,
+            height: Default::default(),
         }));
         let edit = b.finish();
         *t.selection = [placed].into_iter().collect();

@@ -455,6 +455,7 @@ mod tests {
                 shrink: false,
                 blocks: Blocks::None,
                 blocked_side: Default::default(),
+                height: Default::default(),
             }],
             ..Default::default()
         }

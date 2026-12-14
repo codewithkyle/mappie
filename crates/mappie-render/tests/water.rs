@@ -73,6 +73,7 @@ fn object(id: u64, at: Vec2, layer: i32) -> Object {
         shadow: false,
         blocks: Blocks::None,
         custom_color: None,
+        height: Default::default(),
     }
 }
 
@@ -194,6 +195,7 @@ fn water_does_not_block_light() {
         color: Color::WHITE,
         texture: "res://textures/lights/point.png".to_owned(),
         shadows: true,
+        height: Default::default(),
     });
     let img = render(&mut gpu, &doc, true, "water-lit");
     // Across the pond the ground is lit.
