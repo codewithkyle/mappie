@@ -2786,6 +2786,66 @@ fn only_floors_walls_or_paths_offer_a_change_of_art() {
 }
 
 #[test]
+fn the_pattern_tool_offers_the_packs_patterns() {
+    let Some(mut h) = harness() else { return };
+    let offered = &h.state().pattern_textures;
+    let cobble = offered
+        .iter()
+        .find(|a| {
+            a.path
+                .ends_with("/Stone_Floor_Pattern/Cobblestone_A_Earthy.webp")
+        })
+        .map(|a| (a.name.clone(), a.path.clone()))
+        .expect("FA's cobblestone pattern is offered");
+    assert!(
+        h.state()
+            .tilesets
+            .iter()
+            .all(|t| offered.iter().any(|a| a.path == t.path)),
+        "floor tiles are still offered"
+    );
+    assert!(
+        offered
+            .iter()
+            .all(|a| !a.path.contains("/textures/terrain/")),
+        "terrain isn't"
+    );
+
+    key(&mut h, Modifiers::NONE, Key::A);
+    h.state_mut().patterns.set_query(&cobble.0);
+    h.run_steps(3);
+    h.get_by_label(&cobble.0).click();
+    h.run_steps(3);
+    assert_eq!(h.state().patterns.tileset, cobble.1);
+    let before = current_level(&h).patterns.len();
+    let (_, at_a) = around_middle(&h, Vec2::new(-2.0, -2.0));
+    let (_, at_b) = around_middle(&h, Vec2::new(2.0, 1.0));
+    drag(&mut h, at_a, at_b);
+    let level = current_level(&h);
+    assert_eq!(level.patterns.len(), before + 1);
+    assert_eq!(level.patterns[before].texture, cobble.1);
+    h.state_mut().viewport.zoom_by(4.0);
+    h.run_steps(2);
+    shot(&mut h, "pattern-cobblestone");
+
+    // Its artwork can be swapped for another pattern.
+    let (name, other) = h
+        .state()
+        .pattern_textures
+        .iter()
+        .find(|a| a.path.ends_with("/Cobblestone_A_Slate.webp"))
+        .map(|a| (a.name.clone(), a.path.clone()))
+        .expect("another cobblestone");
+    open_art_menu(&mut h);
+    h.state_mut().art_query = name.clone();
+    h.run_steps(3);
+    h.get_by_label(&name).click();
+    h.run_steps(3);
+    assert_eq!(current_level(&h).patterns[before].texture, other);
+    no_art_failed(&h);
+}
+
+#[test]
 fn the_pattern_tool_fills_a_shape_with_tiles() {
     let Some(mut h) = bare_app() else { return };
     h.state_mut().open_new_map();

@@ -1,5 +1,6 @@
-//! The pattern tool: fill a shape with floor tiles, as a pattern that can
-//! be moved, reshaped and given other tiles later, apart from any room.
+//! The pattern tool: fill a shape with one of the packs' patterns or floor
+//! tiles, as a pattern that can be moved, reshaped and given other art
+//! later, apart from any room.
 //!
 //! Drawing is the room tool's: drag for a rectangle, or click corners and
 //! finish on the first one. The tiles are cut along the shape's edges,
@@ -21,7 +22,7 @@ use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
 pub struct PatternTool {
-    /// The floor tiles to fill with.
+    /// The pattern or floor tiles to fill with.
     pub tileset: AssetPath,
     pub layer: i32,
     pub snap: bool,
@@ -43,6 +44,11 @@ impl Default for PatternTool {
 }
 
 impl PatternTool {
+    #[cfg(test)]
+    pub fn set_query(&mut self, query: &str) {
+        self.query = query.to_owned();
+    }
+
     /// A shape is being drawn.
     pub fn is_busy(&self) -> bool {
         self.shape.is_busy()
@@ -59,14 +65,14 @@ impl PatternTool {
         }
     }
 
-    /// Picks tiles when none are chosen yet: the level's last pattern's, if
-    /// they're floor tiles, or else the first there are.
-    pub fn choose_defaults(&mut self, level: &Level, tilesets: &[Asset]) {
+    /// Picks art when none is chosen yet: the level's last pattern's, if
+    /// it's on offer, or else the first floor tiles there are.
+    pub fn choose_defaults(&mut self, level: &Level, offered: &[Asset], tilesets: &[Asset]) {
         if self.tileset.is_empty() {
             let last = level
                 .patterns
                 .last()
-                .filter(|p| tilesets.iter().any(|a| a.path == p.texture));
+                .filter(|p| offered.iter().any(|a| a.path == p.texture));
             self.tileset = last
                 .map(|p| p.texture.clone())
                 .or_else(|| tilesets.first().map(|a| a.path.clone()))
@@ -74,13 +80,13 @@ impl PatternTool {
         }
     }
 
-    pub fn assets_ui(&mut self, ui: &mut egui::Ui, tilesets: &[Asset], thumbs: &mut Thumbnails) {
+    pub fn assets_ui(&mut self, ui: &mut egui::Ui, offered: &[Asset], thumbs: &mut Thumbnails) {
         let height = ui.available_height();
         picker(
             ui,
             "pattern tool",
             &mut self.query,
-            tilesets,
+            offered,
             &mut self.tileset,
             Form::Thumb,
             thumbs,

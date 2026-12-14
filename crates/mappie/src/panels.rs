@@ -331,7 +331,7 @@ impl App {
             }
             Tool::Pattern => {
                 self.patterns
-                    .assets_ui(ui, &self.tilesets, &mut self.thumbs);
+                    .assets_ui(ui, &self.pattern_textures, &mut self.thumbs);
             }
             Tool::Wall => {
                 self.walls
@@ -525,7 +525,8 @@ impl App {
         // Floors, patterns, walls or paths, all of one kind, can have their art
         // swapped.
         let art_list = match selected.first().map(Element::kind) {
-            Some(Kind::Tiles | Kind::Pattern) => Some((&self.tilesets, Form::Thumb)),
+            Some(Kind::Tiles) => Some((&self.tilesets, Form::Thumb)),
+            Some(Kind::Pattern) => Some((&self.pattern_textures, Form::Thumb)),
             Some(Kind::Wall) => Some((&self.wall_textures, Form::Strip)),
             Some(Kind::Path) => Some((&self.path_textures, Form::Strip)),
             _ => None,
@@ -1038,7 +1039,7 @@ impl App {
                 "Drag for a rectangle  ·  Click corners for any shape  ·  Draw over a room to \
                  join it"
             }
-            Tool::Pattern if self.patterns.tileset.is_empty() => "Choose floor tiles from the list",
+            Tool::Pattern if self.patterns.tileset.is_empty() => "Choose a pattern from the list",
             Tool::Pattern if self.patterns.is_busy() => {
                 "Click the next corner  ·  Finish on the first corner, double-click or Enter  ·  \
                  Backspace undoes a corner"

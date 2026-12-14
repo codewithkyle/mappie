@@ -30,10 +30,21 @@ pub struct Asset {
     pub pack: String,
 }
 
-/// The floor tilesets, wall textures and path textures the loaded packs
-/// provide, by name.
-pub fn line_assets(lib: &AssetLibrary) -> (Vec<Asset>, Vec<Asset>, Vec<Asset>) {
+/// The textures the loaded packs provide for each tool, by name.
+pub struct LineAssets {
+    pub tilesets: Vec<Asset>,
+    pub walls: Vec<Asset>,
+    pub paths: Vec<Asset>,
+    /// What the pattern tool fills with: the packs' patterns and the floor
+    /// tilesets together.
+    pub patterns: Vec<Asset>,
+}
+
+/// The floor tilesets, wall textures, path textures and patterns the loaded
+/// packs provide, by name.
+pub fn line_assets(lib: &AssetLibrary) -> LineAssets {
     let (mut tilesets, mut walls, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+    let mut patterns = Vec::new();
     for (path, pack) in lib.textures() {
         let pack = &lib.packs()[pack];
         let file = path.rsplit('/').next().unwrap_or(path);
@@ -50,12 +61,24 @@ pub fn line_assets(lib: &AssetLibrary) -> (Vec<Asset>, Vec<Asset>, Vec<Asset>) {
             walls.push(asset());
         } else if path.contains("/textures/paths/") {
             paths.push(asset());
+        } else if path.contains("/textures/patterns/") {
+            patterns.push(asset());
         }
     }
-    for list in [&mut tilesets, &mut walls, &mut paths] {
+    patterns.extend(tilesets.iter().map(|a| Asset {
+        path: a.path.clone(),
+        name: a.name.clone(),
+        pack: a.pack.clone(),
+    }));
+    for list in [&mut tilesets, &mut walls, &mut paths, &mut patterns] {
         list.sort_by(|a, b| (&a.name, &a.pack).cmp(&(&b.name, &b.pack)));
     }
-    (tilesets, walls, paths)
+    LineAssets {
+        tilesets,
+        walls,
+        paths,
+        patterns,
+    }
 }
 
 pub struct RoomTool {

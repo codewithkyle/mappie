@@ -9,7 +9,7 @@ use mappie_assets::AssetLibrary;
 
 use crate::app::App;
 use crate::objects::Catalog;
-use crate::room::{Asset, line_assets};
+use crate::room::{Asset, LineAssets, line_assets};
 use crate::settings;
 use crate::theme::{self, icon};
 
@@ -81,6 +81,7 @@ pub struct Library {
     pub tilesets: Vec<Asset>,
     pub walls: Vec<Asset>,
     pub paths: Vec<Asset>,
+    pub patterns: Vec<Asset>,
     pub cave_floors: Vec<Asset>,
     pub cave_walls: Vec<Asset>,
 }
@@ -141,7 +142,12 @@ pub fn load(wanted: &Wanted) -> Library {
             errors.push(format!("{}: {e}", pack.path.display()));
         }
     }
-    let (tilesets, walls, paths) = line_assets(&lib);
+    let LineAssets {
+        tilesets,
+        walls,
+        paths,
+        patterns,
+    } = line_assets(&lib);
     let (cave_floors, cave_walls) = crate::caves::cave_assets(&lib, &tilesets);
     Library {
         assets: Arc::new(lib),
@@ -151,6 +157,7 @@ pub fn load(wanted: &Wanted) -> Library {
         tilesets,
         walls,
         paths,
+        patterns,
         cave_floors,
         cave_walls,
     }
