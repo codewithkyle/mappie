@@ -287,12 +287,12 @@ pub fn occluder_color(height: Height) -> Color {
     Color::rgba(red, 0, 0, 255)
 }
 
-/// What a covered area writes to the occluder mask (green): no sunlight
-/// falls there.
+/// What a covered area writes to the occluder mask (green): it has a roof,
+/// and sun and sky come in only through openings.
 pub const COVERED: Color = Color::rgba(0, 255, 0, 255);
 
 /// `covered` (from [`mappie_doc::sun::covered`]) as filled shapes for the
-/// occluder mask's green ([`COVERED`]): no sunlight falls there.
+/// occluder mask's green ([`COVERED`]).
 pub fn build_covered(covered: &mappie_doc::area::Mask, cell_size: f32) -> SceneMesh {
     let mut mesh = SceneMesh::default();
     let loops = covered.outlines(cell_size);

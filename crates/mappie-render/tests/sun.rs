@@ -1,9 +1,12 @@
 //! Sunlight, lit on the GPU: shadows as long as what casts them is tall,
-//! none inside rooms. Skipped where there's no GPU.
+//! none inside rooms but what comes in through doorways. Skipped where
+//! there's no GPU.
 
 use glam::{UVec2, Vec2};
 use mappie_assets::AssetLibrary;
-use mappie_doc::{Blocks, Color, Document, Height, PathElement, Pattern, Transform, Wall};
+use mappie_doc::{
+    Blocks, Color, Document, Height, PathElement, Pattern, Portal, Transform, Wall, WallAttachment,
+};
 use mappie_render::headless::Headless;
 use mappie_render::{Camera, ViewOptions};
 
@@ -218,4 +221,78 @@ fn sky_light_fills_open_ground_less_by_walls_and_not_in_rooms() {
     gpu.relight_with(&doc, 0, &assets, false);
     let picture = brightness(&mut gpu, &doc, &[cells(6.0, 5.0)]);
     assert!(picture[0] > 235.0, "{picture:?}");
+}
+
+#[test]
+fn the_sun_comes_into_rooms_through_doorways_as_far_as_the_roof_lets_it() {
+    let mut gpu = match Headless::new() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("no GPU ({e}); skipping");
+            return;
+        }
+    };
+    let assets = AssetLibrary::new();
+    // An open door a cell wide in the room's west wall (its last side, from
+    // (4, 7) to (4, 3)), facing the sun. The wall is a cell thick, so its
+    // inner face is at 4.5 and the doorway's jambs end at 4.5 and 5.5.
+    let mut doc = map();
+    doc.levels[0].portals.push(Portal {
+        id: 9,
+        transform: Transform::default(),
+        direction: None,
+        texture: "door".into(),
+        radius: 0.5 * CELL,
+        closed: false,
+        kind: None,
+        wall: Some(WallAttachment {
+            wall: 2,
+            segment: 3,
+            t: 0.5,
+        }),
+    });
+    // Just inside the doorway, and further in: the sun, 45° up, meets the
+    // roof (2.5 cells up) above the doorway at 2.5 cells in, at 6.5. Then
+    // beside the doorway, behind a jamb, and beyond where the roof shades.
+    let spots = [
+        cells(5.0, 5.0),
+        cells(6.0, 5.0),
+        cells(5.0, 3.9),
+        cells(7.3, 5.0),
+    ];
+    gpu.load_level(&doc, 0, &assets);
+    let lit = brightness(&mut gpu, &doc, &spots);
+    eprintln!("through the doorway {lit:?}");
+    let [inside, further, jamb, roofed] = lit[..] else {
+        unreachable!()
+    };
+    assert!(inside > 150.0 && further > 150.0, "{lit:?}");
+    assert!(jamb < 20.0 && roofed < 20.0, "{lit:?}");
+
+    // Shut, the door keeps it out.
+    doc.levels[0].portals[0].closed = true;
+    gpu.load_level(&doc, 0, &assets);
+    let shut = brightness(&mut gpu, &doc, &spots);
+    assert!(shut.iter().all(|&b| b < 20.0), "{shut:?}");
+
+    // The sky's light comes in too, less the further in: through the
+    // doorway, a tunnel as long as the wall is thick, a little of the sky
+    // is to be seen, up to the roof's edge.
+    doc.levels[0].portals[0].closed = false;
+    let level = &mut doc.levels[0];
+    level.sun.enabled = false;
+    level.sky.intensity = 1.0;
+    level.sky.color = Color::WHITE;
+    let sky_spots = [cells(4.8, 5.0), cells(5.5, 5.0), cells(7.0, 5.0)];
+    gpu.load_level(&doc, 0, &assets);
+    let sky = brightness(&mut gpu, &doc, &sky_spots);
+    eprintln!("sky through the doorway {sky:?}");
+    let [door, near, far] = sky[..] else {
+        unreachable!()
+    };
+    assert!(door > 10.0 && door > near && near > far, "{sky:?}");
+    doc.levels[0].portals[0].closed = true;
+    gpu.load_level(&doc, 0, &assets);
+    let shut = brightness(&mut gpu, &doc, &sky_spots);
+    assert!(shut.iter().all(|&b| b < 5.0), "{shut:?}");
 }

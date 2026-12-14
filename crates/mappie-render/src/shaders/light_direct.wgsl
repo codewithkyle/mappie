@@ -27,7 +27,8 @@ struct Light {
 /// Walls and paths that stop light one way (light_one_way.wgsl).
 @group(0) @binding(7) var<storage, read> one_way: array<OneWay>;
 /// The occluder mask; its green is where the sky is covered
-/// (`mesh::COVERED`), which the sun doesn't reach.
+/// (`mesh::COVERED`): roofed as high as the walls, so the sun only comes in
+/// through doorways and windows.
 @group(0) @binding(8) var occluder_mask: texture_2d<f32>;
 /// How open the sky is, per 2x2 texels (light_sky.wgsl).
 @group(0) @binding(9) var sky_open: texture_2d<f32>;
@@ -149,11 +150,38 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, height: f32, max_skip: f32) -> f32
     return min(vis, past_one_way);
 }
 
-/// Fraction of the sun's disk visible from `p`. Covered ground gets
-/// `grid.sun_covered`;
-/// tops of walls get all of it, unless `max_skip` is too short to leave the
-/// wall, as for the light a wall's faces reflect: then only the face
-/// towards the sun is lit.
+fn covered_at(p: vec2<f32>) -> bool {
+    return in_grid(p) && textureLoad(occluder_mask, vec2<u32>(p), 0).g > 0.5;
+}
+
+/// How many samples `roof_visibility` takes across a roof's edge.
+const ROOF_SAMPLES: i32 = 8;
+
+/// How much of the sun gets past the roofs on the way from `p`, whose ray
+/// towards it climbs from `start` and reaches the walls' height (and the
+/// roofs, which are as high) `t_roof` texels across. Whatever is covered
+/// there, the ray meets from below: it came in under the roof, through a
+/// doorway or a window, or through a wall, which stops it anyway. Its edge
+/// is soft as the walls' shadows are: a sample either side of where the
+/// ray meets the roof, over as far as the penumbra is wide there.
+fn roof_visibility(p: vec2<f32>, t_roof: f32) -> f32 {
+    let dir = grid.sun_dir;
+    let w = clamp(grid.sun_soft * t_roof, 0.5, min(t_roof, 16.0));
+    var open = 0.0;
+    for (var i = 0; i < ROOF_SAMPLES; i++) {
+        let s = (f32(i) + 0.5) / f32(ROOF_SAMPLES) * 2.0 - 1.0;
+        if !covered_at(p + dir * (t_roof + s * w)) {
+            open += 1.0;
+        }
+    }
+    return smoothstep(0.0, 1.0, open / f32(ROOF_SAMPLES));
+}
+
+/// Fraction of the sun's disk visible from `p`. Under a roof only what
+/// comes in through doorways and windows reaches; for a tabletop picture,
+/// with no roofs, all of it (`grid.sun_covered`). Tops of walls get all of
+/// it, unless `max_skip` is too short to leave the wall, as for the light a
+/// wall's faces reflect: then only the face towards the sun is lit.
 fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
     let dir = grid.sun_dir;
     var t = 0.0;
@@ -168,7 +196,7 @@ fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
                 return 0.0;
             }
         }
-    } else if textureLoad(occluder_mask, vec2<u32>(p), 0).g > 0.5 {
+    } else if grid.sun_covered > 0.0 && covered_at(p) {
         return grid.sun_covered;
     }
     let on_floor = t == 0.0;
@@ -190,6 +218,12 @@ fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
         }
     }
     var vis = 1.0;
+    if grid.sun_covered <= 0.0 && start < grid.wall_height {
+        vis = roof_visibility(p, (grid.wall_height - start) / grid.sun_slope);
+        if vis < 0.005 {
+            return 0.0;
+        }
+    }
     for (var i = 0; i < MAX_STEPS && t < end; i++) {
         let at = p + dir * t;
         if !in_grid(at) {
