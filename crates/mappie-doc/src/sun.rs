@@ -71,6 +71,44 @@ impl Sun {
     }
 }
 
+/// Light from the open sky. Each spot gets as much of it as it sees open
+/// sky above it, so open ground gets all of it, the foot of a wall and a
+/// narrow alley less, and roofed areas none: shade that looks lit, not
+/// just tinted. It's added to the level's ambient light the way lights
+/// are, and its intensity is 0 (none) unless set.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sky {
+    /// How strong it is; 1 adds its full colour where the sky is wide open.
+    pub intensity: f32,
+    pub color: Color,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self {
+            intensity: 0.0,
+            color: Color::rgba(170, 200, 255, 255),
+        }
+    }
+}
+
+impl Sky {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.intensity > 0.0
+    }
+}
+
+/// Whether lighting `level` needs to know where the sky is covered
+/// ([`covered`]): when the sun or the sky lights it.
+pub fn needs_covered(level: &Level) -> bool {
+    level.sun.enabled || level.sky.is_on()
+}
+
 /// A starting light for a new map's level: its sun (or moon) and ambient
 /// light together. Afterwards they're set one by one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -103,7 +141,7 @@ impl TimeOfDay {
         }
     }
 
-    /// Gives `level` this light: its sun and its ambient light.
+    /// Gives `level` this light: its sun, sky and ambient light.
     pub fn apply(self, level: &mut Level) {
         let sun = |angle, color, intensity, softness| Sun {
             enabled: true,
@@ -113,23 +151,30 @@ impl TimeOfDay {
             softness,
             ..Sun::default()
         };
-        let (sun, ambient) = match self {
-            // Sunlit ground adds up to about white.
+        let sky = |color, intensity| Sky { intensity, color };
+        let rgb = |r, g, b| Color::rgba(r, g, b, 255);
+        // Open sunlit ground adds up to about white, and open shade to
+        // about half of it; roofed areas get the ambient light alone.
+        let (sun, sky, ambient) = match self {
             Self::Day => (
-                sun(45.0, Color::rgba(255, 244, 224, 255), 0.5, 1.5),
-                Color::rgba(125, 133, 150, 255),
+                sun(45.0, rgb(255, 244, 224), 0.5, 1.5),
+                sky(rgb(170, 200, 255), 0.35),
+                rgb(70, 70, 72),
             ),
             Self::GoldenHour => (
-                sun(15.0, Color::rgba(255, 186, 120, 255), 0.6, 2.0),
-                Color::rgba(112, 106, 128, 255),
+                sun(15.0, rgb(255, 186, 120), 0.6, 2.0),
+                sky(rgb(150, 160, 210), 0.3),
+                rgb(70, 62, 68),
             ),
             Self::Moonlight => (
-                sun(60.0, Color::rgba(170, 190, 255, 255), 0.25, 3.0),
-                Color::rgba(40, 46, 66, 255),
+                sun(60.0, rgb(170, 190, 255), 0.25, 3.0),
+                sky(rgb(90, 110, 170), 0.25),
+                rgb(20, 22, 28),
             ),
-            Self::NoMoon => (Sun::default(), Color::rgba(26, 28, 40, 255)),
+            Self::NoMoon => (Sun::default(), sky(rgb(60, 70, 120), 0.2), rgb(14, 15, 20)),
         };
         level.sun = sun;
+        level.sky = sky;
         level.ambient_light = ambient;
     }
 }
@@ -164,22 +209,32 @@ pub fn covered(level: &Level, grid: &Grid) -> Mask {
         return mask;
     }
     let to_samples = mask.samples_per_cell as f32 / grid.cell_size;
+    let half_gap = CLOSED_GAP * 0.5 * mask.samples_per_cell as f32;
+    // Worked out over the map and a margin around it, as open as the map's
+    // edge: a wall near the edge would otherwise close off the strip
+    // between them.
+    let m = half_gap.ceil() as usize + 1;
+    let (pw, ph) = (w + 2 * m, h + 2 * m);
+    let shift = Vec2::splat(m as f32);
     // Samples the walls' centre lines run through.
-    let mut lines = vec![false; w * h];
+    let mut lines = vec![false; pw * ph];
     for wall in level.walls.iter().filter(|w| w.blocks.light()) {
-        let points: Vec<Vec2> = wall.points.iter().map(|&p| p * to_samples).collect();
+        let points: Vec<Vec2> = wall
+            .points
+            .iter()
+            .map(|&p| p * to_samples + shift)
+            .collect();
         let closing =
             (wall.closed && points.len() > 2).then(|| [points[points.len() - 1], points[0]]);
         for [a, b] in points.windows(2).map(|s| [s[0], s[1]]).chain(closing) {
-            mark_segment(&mut lines, w, h, a, b);
+            mark_segment(&mut lines, pw, ph, a, b);
         }
     }
     // Thickened by half the widest gap, walls close their gaps; what the
-    // map's edge reaches past them is open...
-    let half_gap = CLOSED_GAP * 0.5 * mask.samples_per_cell as f32;
-    let to_line = area::squared_distance(&lines, w, h, true);
+    // margin reaches past them is open...
+    let to_line = area::squared_distance(&lines, pw, ph, true);
     let blocked: Vec<bool> = to_line.iter().map(|&d| d <= half_gap * half_gap).collect();
-    let mut open = vec![false; w * h];
+    let mut open = vec![false; pw * ph];
     let mut queue = VecDeque::new();
     let reach = |i: usize, open: &mut Vec<bool>, queue: &mut VecDeque<usize>| {
         if !blocked[i] && !open[i] {
@@ -187,34 +242,36 @@ pub fn covered(level: &Level, grid: &Grid) -> Mask {
             queue.push_back(i);
         }
     };
-    for x in 0..w {
+    for x in 0..pw {
         reach(x, &mut open, &mut queue);
-        reach((h - 1) * w + x, &mut open, &mut queue);
+        reach((ph - 1) * pw + x, &mut open, &mut queue);
     }
-    for y in 0..h {
-        reach(y * w, &mut open, &mut queue);
-        reach(y * w + w - 1, &mut open, &mut queue);
+    for y in 0..ph {
+        reach(y * pw, &mut open, &mut queue);
+        reach(y * pw + pw - 1, &mut open, &mut queue);
     }
     while let Some(i) = queue.pop_front() {
-        let (x, y) = (i % w, i / w);
+        let (x, y) = (i % pw, i / pw);
         if x > 0 {
             reach(i - 1, &mut open, &mut queue);
         }
-        if x + 1 < w {
+        if x + 1 < pw {
             reach(i + 1, &mut open, &mut queue);
         }
         if y > 0 {
-            reach(i - w, &mut open, &mut queue);
+            reach(i - pw, &mut open, &mut queue);
         }
-        if y + 1 < h {
-            reach(i + w, &mut open, &mut queue);
+        if y + 1 < ph {
+            reach(i + pw, &mut open, &mut queue);
         }
     }
     // ...as far as the walls themselves, which the thickening took back.
-    let to_open = area::squared_distance(&open, w, h, true);
-    for (i, v) in mask.data.iter_mut().enumerate() {
-        if to_open[i] > half_gap * half_gap {
-            *v = 255;
+    let to_open = area::squared_distance(&open, pw, ph, true);
+    for y in 0..h {
+        for x in 0..w {
+            if to_open[(y + m) * pw + x + m] > half_gap * half_gap {
+                mask.data[y * w + x] = 255;
+            }
         }
     }
     // The cave's floor, at the most of the cave's finer samples in each.
@@ -351,5 +408,19 @@ mod tests {
         assert!(covered_at(&glass, 5.0, 5.0));
         glass.walls[0].blocks = crate::Blocks::None;
         assert!(!covered_at(&glass, 5.0, 5.0));
+        // A room half a cell from the map's edge doesn't close off the
+        // strip between them.
+        let edge = Level {
+            walls: vec![room(
+                &[(2.0, 0.5), (8.0, 0.5), (8.0, 6.0), (2.0, 6.0)],
+                true,
+            )],
+            ..Default::default()
+        };
+        assert!(covered_at(&edge, 5.0, 3.0));
+        assert!(
+            !covered_at(&edge, 5.0, 0.2),
+            "between the room and the edge"
+        );
     }
 }

@@ -119,10 +119,10 @@ pub fn build<'a>(
     if lit {
         let sun = &level.sun;
         file.environment.ambient_light = vtt::hex(level.ambient_light);
-        if sun.enabled && !options.baked_lighting {
-            // The picture shows sunlit ground at its own colours
+        if outdoor_light(level) && !options.baked_lighting {
+            // The picture shows open, sunlit ground at its own colours
             // ([`picture_lighting`]): the light there is the ambient
-            // light and the sun together.
+            // light, the sun and the sky together.
             file.environment.ambient_light = vtt::hex(sunlit(level));
         }
         file.environment.lighting = Some(vtt::LightingSettings {
@@ -136,6 +136,10 @@ pub fn build<'a>(
                 angle: vtt::round(sun.elevation().to_degrees() as f64),
                 color: vtt::hex(sun.color),
                 intensity: vtt::round(sun.intensity as f64),
+            }),
+            sky: level.sky.is_on().then(|| vtt::SkySettings {
+                color: vtt::hex(level.sky.color),
+                intensity: vtt::round(level.sky.intensity as f64),
             }),
         });
     }
@@ -221,21 +225,45 @@ pub fn build<'a>(
     Export { file, sealed, gaps }
 }
 
-/// How bright sunlit ground is on `level`: its ambient light plus the
-/// sun, as lights add up (in sRGB-encoded terms), at most white.
+/// Whether `level` has light from outside: the sun or the sky.
+fn outdoor_light(level: &Level) -> bool {
+    level.sun.enabled || level.sky.is_on()
+}
+
+/// The ambient light, the sun (if on) and the sky on `level`, each as an
+/// sRGB-encoded colour with its intensity in it.
+fn light_parts(level: &Level) -> [[f32; 3]; 3] {
+    let rgb = |c: Color, i: f32| {
+        let [r, g, b, _] = c.to_f32();
+        [r * i, g * i, b * i]
+    };
+    let sun = if level.sun.enabled {
+        level.sun.intensity.max(0.0)
+    } else {
+        0.0
+    };
+    [
+        rgb(level.ambient_light, 1.0),
+        rgb(level.sun.color, sun),
+        rgb(level.sky.color, level.sky.intensity.max(0.0)),
+    ]
+}
+
+/// How bright open, sunlit ground is on `level`: its ambient light plus
+/// the sun and the sky, as lights add up (in sRGB-encoded terms), at most
+/// white.
 fn sunlit(level: &Level) -> Color {
-    let [ar, ag, ab, _] = level.ambient_light.to_f32();
-    let [sr, sg, sb, _] = level.sun.color.to_f32();
-    let i = level.sun.intensity.max(0.0);
-    let byte = |a: f32, s: f32| ((a + s * i).clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color::rgba(byte(ar, sr), byte(ag, sg), byte(ab, sb), 255)
+    let [a, s, k] = light_parts(level);
+    let byte = |c: usize| ((a[c] + s[c] + k[c]).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color::rgba(byte(0), byte(1), byte(2), 255)
 }
 
 /// How a tabletop file's picture of `doc`'s level `level` is lit: `None`
 /// for not at all, or the document to light it with. Baked, that's `doc`
-/// itself. Otherwise the sun's shadows are still baked in, as no tabletop
-/// app has a sun: the level without its lights, with the ambient light and
-/// the sun scaled so sunlit ground shows at its own colours (the file's
+/// itself. Otherwise the sun's shadows and the sky's shade are still baked
+/// in, as no tabletop app has them: the level without its lights, with the
+/// ambient light, the sun and the sky scaled so open, sunlit ground shows
+/// at its own colours (the file's
 /// ambient light is then how bright that is, see [`build`]) and its
 /// shadows darker by as much as they are on the map. Light it with
 /// [`crate::Renderer::relight_with`] and `covered` false: indoors stays as
@@ -254,29 +282,31 @@ pub fn picture_lighting<'a>(
     if options.baked_lighting {
         return Some(Cow::Borrowed(doc));
     }
-    if !l.sun.enabled {
+    if !outdoor_light(l) {
         return None;
     }
     let mut doc = doc.clone();
     let l = &mut doc.levels[level];
     l.lights.clear();
-    let [ar, ag, ab, _] = l.ambient_light.to_f32();
-    let [sr, sg, sb, _] = l.sun.color.to_f32();
-    let i = l.sun.intensity.max(0.0);
-    let (mut ambient, mut sun) = ([0u8; 3], [0u8; 3]);
-    for (c, (a, s)) in [(ar, sr), (ag, sg), (ab, sb)].into_iter().enumerate() {
-        let total = a + s * i;
-        let (a, s) = if total > 0.0 {
-            (a / total, s * i / total)
+    let [a, s, k] = light_parts(l);
+    let (mut ambient, mut sun, mut sky) = ([0u8; 3], [0u8; 3], [0u8; 3]);
+    let byte = |v: f32| (v * 255.0).round() as u8;
+    for c in 0..3 {
+        let total = a[c] + s[c] + k[c];
+        if total > 0.0 {
+            ambient[c] = byte(a[c] / total);
+            sun[c] = byte(s[c] / total);
+            sky[c] = byte(k[c] / total);
         } else {
-            (1.0, 0.0)
-        };
-        ambient[c] = (a * 255.0).round() as u8;
-        sun[c] = (s * 255.0).round() as u8;
+            ambient[c] = 255;
+        }
     }
-    l.ambient_light = Color::rgba(ambient[0], ambient[1], ambient[2], 255);
-    l.sun.color = Color::rgba(sun[0], sun[1], sun[2], 255);
+    let color = |c: [u8; 3]| Color::rgba(c[0], c[1], c[2], 255);
+    l.ambient_light = color(ambient);
+    l.sun.color = color(sun);
     l.sun.intensity = 1.0;
+    l.sky.color = color(sky);
+    l.sky.intensity = if l.sky.is_on() { 1.0 } else { 0.0 };
     Some(Cow::Owned(doc))
 }
 
@@ -1381,6 +1411,7 @@ mod tests {
                 light_height: 1.5,
                 wall_height: 2.5,
                 sun: None,
+                sky: None,
             })
         );
         assert_eq!(

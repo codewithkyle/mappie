@@ -39,9 +39,13 @@ struct LightGrid {
     /// Texels across per texel travelled towards the sun (the cosine of
     /// its angle), for stepping by distances in 3D.
     sun_step: f32,
-    /// How much sun reaches where the sky is covered: none, or all of it
-    /// for a tabletop picture.
+    /// How much sun (and sky) reaches where the sky is covered: none, or
+    /// all of it for a tabletop picture.
     sun_covered: f32,
+    /// Whether light from the open sky shines (light_sky.wgsl).
+    sky_on: u32,
+    /// sRGB-encoded, intensity included, like a light's.
+    sky_color: vec3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> grid: LightGrid;

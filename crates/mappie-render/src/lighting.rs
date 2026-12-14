@@ -89,7 +89,10 @@ struct GridUniform {
     sun_color: [f32; 3],
     sun_step: f32,
     sun_covered: f32,
-    _pad: [u32; 3],
+    sky_on: u32,
+    _pad: [u32; 2],
+    sky_color: [f32; 3],
+    _pad2: u32,
 }
 
 /// Occluder distance fields: full height, then lower ones at least ¾, ½
@@ -276,7 +279,7 @@ impl Pass {
 }
 
 /// Every lighting shader, with the sources they're assembled from.
-pub(crate) fn shader_sources() -> [(&'static str, String); 7] {
+pub(crate) fn shader_sources() -> [(&'static str, String); 8] {
     let common = include_str!("shaders/light_common.wgsl");
     let trace = include_str!("shaders/light_trace.wgsl");
     let one_way = include_str!("shaders/light_one_way.wgsl");
@@ -284,6 +287,13 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 7] {
         (
             "light_sdf",
             format!("{common}\n{}", include_str!("shaders/light_sdf.wgsl")),
+        ),
+        (
+            "light_sky",
+            format!(
+                "{common}\n{trace}\n{}",
+                include_str!("shaders/light_sky.wgsl")
+            ),
         ),
         (
             "light_direct",
@@ -323,6 +333,8 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 7] {
 
 pub struct LightBaker {
     sdf: Pass,
+    sky_heights: Pass,
+    sky: Pass,
     direct: Pass,
     emit: Pass,
     mip: Pass,
@@ -332,12 +344,26 @@ pub struct LightBaker {
     sampler: wgpu::Sampler,
     /// Light textures resampled to `COOKIE_SIZE`, by asset path.
     cookies: HashMap<String, RgbaImage>,
+    /// How open the sky is, from the last bake that had sky light: it only
+    /// changes with what blocks light, not with lights or the sun.
+    sky_cache: Option<(SkyKey, wgpu::Texture)>,
+}
+
+/// What how open the sky is depends on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SkyKey {
+    /// The `geometry` passed to [`LightBaker::bake`].
+    geometry: u64,
+    size: UVec2,
+    texel: f32,
+    wall_height: f32,
+    covered: bool,
 }
 
 impl LightBaker {
     pub fn new(device: &wgpu::Device) -> Self {
         use Res::*;
-        let [sdf, direct, emit, mip, cascade, resolve, combine] = shader_sources();
+        let [sdf, sky, direct, emit, mip, cascade, resolve, combine] = shader_sources();
         let rw = Storage { read_only: false };
         let ro = Storage { read_only: true };
         Self {
@@ -347,6 +373,20 @@ impl LightBaker {
                 &sdf.1,
                 &[Uniform, Texture, ro, rw, rw],
                 &["init", "flood", "finish"],
+            ),
+            sky_heights: Pass::new(
+                device,
+                sky.0,
+                &sky.1,
+                &[Uniform, ro, Texture, StorageTexture],
+                &["heights"],
+            ),
+            sky: Pass::new(
+                device,
+                sky.0,
+                &sky.1,
+                &[Uniform, ro, Texture, StorageTexture, Texture],
+                &["main"],
             ),
             direct: Pass::new(
                 device,
@@ -362,6 +402,7 @@ impl LightBaker {
                     StorageTexture,
                     ro,
                     Texture,
+                    Texture,
                 ],
                 &["main"],
             ),
@@ -372,7 +413,13 @@ impl LightBaker {
                 &[Uniform, ro, Texture, Texture, StorageTexture],
                 &["main"],
             ),
-            mip: Pass::new(device, mip.0, &mip.1, &[Texture, StorageTexture], &["main"]),
+            mip: Pass::new(
+                device,
+                mip.0,
+                &mip.1,
+                &[Texture, StorageTexture],
+                &["main", "max_main"],
+            ),
             cascade: Pass::new(
                 device,
                 cascade.0,
@@ -412,6 +459,7 @@ impl LightBaker {
                 ..Default::default()
             }),
             cookies: HashMap::new(),
+            sky_cache: None,
         }
     }
 
@@ -483,7 +531,9 @@ impl LightBaker {
     /// and `mask` its occluders (red > 0.5) and where the sky is covered
     /// (green > 0.5), both rendered over `grid`. Covered, there's no sun,
     /// or all of it unless `covered`. Returns the light texture to multiply
-    /// the map by.
+    /// the map by. `geometry` changes whenever what blocks light might
+    /// have (anything but lights and lighting settings), so what doesn't
+    /// depend on lights is only worked out again then.
     #[allow(clippy::too_many_arguments)]
     pub fn bake(
         &mut self,
@@ -498,6 +548,7 @@ impl LightBaker {
         albedo: &wgpu::TextureView,
         mask: &wgpu::TextureView,
         covered: bool,
+        geometry: u64,
     ) -> wgpu::TextureView {
         let (cookies, layers) = self.cookies(device, queue, assets, level);
         let mut lights: Vec<GpuLight> = level
@@ -526,6 +577,8 @@ impl LightBaker {
         let [ar, ag, ab, _] = level.ambient_light.to_f32();
         let sun = &level.sun;
         let [sr, sg, sb, _] = sun.color.to_f32();
+        let sky = &level.sky;
+        let [kr, kg, kb, _] = sky.color.to_f32();
         let base = GridUniform {
             size: grid.size.into(),
             texel: grid.texel,
@@ -547,7 +600,10 @@ impl LightBaker {
             sun_color: [sr, sg, sb].map(|c| c * sun.intensity),
             sun_step: sun.elevation().cos(),
             sun_covered: if covered { 0.0 } else { 1.0 },
-            _pad: [0; 3],
+            sky_on: u32::from(sky.is_on()),
+            _pad: [0; 2],
+            sky_color: [kr, kg, kb].map(|c| c * sky.intensity),
+            _pad2: 0,
         };
         let uniform = |pass_arg: u32| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -655,6 +711,84 @@ impl LightBaker {
             pass.dispatch_workgroups(gx, gy, gz);
         }
 
+        // How open the sky is: heights with max-mips, then every other
+        // texel looks around. Without sky light it's never read.
+        let sky_key = SkyKey {
+            geometry,
+            size,
+            texel: grid.texel,
+            wall_height: base.wall_height,
+            covered,
+        };
+        let cached = match &self.sky_cache {
+            Some((key, texture)) if base.sky_on != 0 && *key == sky_key => Some(texture.clone()),
+            _ => None,
+        };
+        let sky_size = if base.sky_on != 0 {
+            size / 2
+        } else {
+            UVec2::ONE
+        };
+        let sky_open = cached.unwrap_or_else(|| texture("open sky", sky_size, 1, true));
+        if base.sky_on != 0
+            && self
+                .sky_cache
+                .as_ref()
+                .is_none_or(|(key, _)| *key != sky_key)
+        {
+            let height_mips = size.min_element().ilog2() + 1;
+            let heights = texture("heights", size, height_mips, true);
+            pass.set_pipeline(&self.sky_heights.pipelines[0]);
+            pass.set_bind_group(
+                0,
+                &self.sky_heights.bind(
+                    device,
+                    &[
+                        u.as_entire_binding(),
+                        sdf.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(mask),
+                        wgpu::BindingResource::TextureView(&mip_view(&heights, 0)),
+                    ],
+                ),
+                &[],
+            );
+            pass.dispatch_workgroups(gx, gy, gz);
+            pass.set_pipeline(&self.mip.pipelines[1]);
+            for level in 1..height_mips {
+                pass.set_bind_group(
+                    0,
+                    &self.mip.bind(
+                        device,
+                        &[
+                            wgpu::BindingResource::TextureView(&mip_view(&heights, level - 1)),
+                            wgpu::BindingResource::TextureView(&mip_view(&heights, level)),
+                        ],
+                    ),
+                    &[],
+                );
+                let (x, y, z) = groups((size >> level).max(UVec2::ONE));
+                pass.dispatch_workgroups(x, y, z);
+            }
+            pass.set_pipeline(&self.sky.pipelines[0]);
+            pass.set_bind_group(
+                0,
+                &self.sky.bind(
+                    device,
+                    &[
+                        u.as_entire_binding(),
+                        sdf.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(mask),
+                        wgpu::BindingResource::TextureView(&view(&sky_open)),
+                        wgpu::BindingResource::TextureView(&view(&heights)),
+                    ],
+                ),
+                &[],
+            );
+            let (x, y, z) = groups(sky_size);
+            pass.dispatch_workgroups(x, y, z);
+            self.sky_cache = Some((sky_key, sky_open.clone()));
+        }
+
         // Direct light.
         let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lights"),
@@ -684,6 +818,7 @@ impl LightBaker {
                     wgpu::BindingResource::TextureView(&view(&surface)),
                     one_way_buf.as_entire_binding(),
                     wgpu::BindingResource::TextureView(mask),
+                    wgpu::BindingResource::TextureView(&view(&sky_open)),
                 ],
             ),
             &[],

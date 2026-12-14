@@ -318,6 +318,7 @@ impl Importer {
             // Dungeondraft's water stays in `unmodeled` until it's decoded.
             water: None,
             sun: Default::default(),
+            sky: Default::default(),
             patterns: l
                 .patterns
                 .iter()

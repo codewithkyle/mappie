@@ -29,7 +29,7 @@ use std::path::Path;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
-pub use sun::Sun;
+pub use sun::{Sky, Sun};
 
 pub use color::Color;
 pub use import::import_dungeondraft;
@@ -202,6 +202,9 @@ pub struct Level {
     /// Sunlight on this level.
     #[serde(skip_serializing_if = "Sun::is_default")]
     pub sun: Sun,
+    /// Light from the open sky on this level.
+    #[serde(skip_serializing_if = "Sky::is_default")]
+    pub sky: Sky,
     /// Dungeondraft level data we don't model yet (roofs, text, water...),
     /// carried along so a later version can still use it.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
@@ -986,7 +989,7 @@ mod tests {
     /// Heights are full, and lights hang at the map's height, unless told
     /// otherwise; only what's been changed is written.
     #[test]
-    fn the_sun_and_wall_height_are_saved_and_older_maps_have_neither() {
+    fn the_sun_sky_and_wall_height_are_saved_and_older_maps_have_none() {
         let lighting: Lighting = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         assert_eq!(lighting.wall_height, DEFAULT_WALL_HEIGHT);
         let mut level = Level::default();
@@ -1000,6 +1003,12 @@ mod tests {
         let older: Level = serde_json::from_str(r#"{"id": 1}"#).unwrap();
         assert_eq!(older.sun, Sun::default());
         assert!(!older.sun.enabled);
+        assert!(!older.sky.is_on());
+        level.sky.intensity = 0.25;
+        let json = serde_json::to_value(&level).unwrap();
+        assert_eq!(json["sky"]["intensity"], 0.25);
+        let back: Level = serde_json::from_value(json).unwrap();
+        assert_eq!(back.sky, level.sky);
     }
 
     #[test]

@@ -768,7 +768,9 @@ impl App {
         };
         let sun = &mut level.sun;
         let before = *sun;
-        theme::section(ui, "Sun and moon");
+        let sky = &mut level.sky;
+        let sky_before = *sky;
+        theme::section(ui, "Sun, moon and sky");
         ui.add_enabled_ui(lit, |ui| {
             ui.checkbox(&mut sun.enabled, "Sun or moon on this level")
                 .on_hover_text(
@@ -826,8 +828,26 @@ impl App {
                     ui.end_row();
                 });
             });
+            theme::form(ui, "sky", |ui| {
+                let label = ui.label("Sky light").on_hover_text(
+                    "Light from the open sky: open ground gets all of it, the foot \
+                     of a wall and narrow alleys less, and rooms and caves none. \
+                     0 for none.",
+                );
+                ui.add(egui::Slider::new(&mut sky.intensity, 0.0..=2.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                ui.label("Sky color");
+                let c = sky.color;
+                let mut rgb = [c.r, c.g, c.b];
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    sky.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                }
+                ui.end_row();
+            });
         });
-        if *sun != before {
+        if *sun != before || *sky != sky_before {
             sun.direction = sun.direction.rem_euclid(360.0);
             open.settings_changed = true;
             // Object shadows follow the sun.

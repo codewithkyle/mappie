@@ -1848,8 +1848,8 @@ fn a_new_map_starts_untitled_and_clean() {
     mappie_doc::sun::TimeOfDay::Day.apply(&mut day);
     assert!(level.sun.enabled);
     assert_eq!(
-        (level.sun, level.ambient_light),
-        (day.sun, day.ambient_light)
+        (level.sun, level.sky, level.ambient_light),
+        (day.sun, day.sky, day.ambient_light)
     );
     assert!(!app.is_dirty());
     assert!(h.query_by_label("Unsaved changes").is_none());
@@ -3883,6 +3883,13 @@ fn the_sun_is_set_on_the_map_page() {
         4.0
     );
     shot(&mut h, "sun-east-low-tall-walls");
+
+    // Sky light is set apart from the sun.
+    h.get_by_role_and_label(Role::Slider, "Sky light")
+        .set_value_accesskit(0.4);
+    h.run_steps(3);
+    assert_eq!(current_level(&h).sky.intensity, 0.4);
+    shot(&mut h, "sky-light");
 
     // With the map's lighting off there's no sun to set.
     h.get_by_label("Lighting on").click();

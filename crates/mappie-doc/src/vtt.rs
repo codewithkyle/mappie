@@ -161,6 +161,9 @@ pub struct LightingSettings {
     /// The sun lighting the map, if any. It's already in the picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sun: Option<SunSettings>,
+    /// Light from the open sky, if any. It's already in the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky: Option<SkySettings>,
 }
 
 fn default_wall_height() -> f64 {
@@ -186,6 +189,19 @@ pub struct SunSettings {
     /// `aarrggbb`.
     pub color: String,
     /// What `color` is multiplied by, as a light's intensity is.
+    pub intensity: f64,
+}
+
+/// Light from the open sky, which is already in the picture: each spot
+/// gets as much as it sees open sky, so open ground gets all of it, the
+/// foot of a wall less, and the inside of rooms and caves none. Like
+/// [`SunSettings`], it's part of how bright [`Environment::ambient_light`]
+/// says open ground is when lighting isn't baked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkySettings {
+    /// `aarrggbb`.
+    pub color: String,
+    /// What `color` is multiplied by where the sky is wide open.
     pub intensity: f64,
 }
 

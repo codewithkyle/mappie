@@ -29,6 +29,8 @@ struct Light {
 /// The occluder mask; its green is where the sky is covered
 /// (`mesh::COVERED`), which the sun doesn't reach.
 @group(0) @binding(8) var occluder_mask: texture_2d<f32>;
+/// How open the sky is, per 2x2 texels (light_sky.wgsl).
+@group(0) @binding(9) var sky_open: texture_2d<f32>;
 
 /// How deep into an occluder a texel can be and still count as lit from
 /// above: walls and pillars are lit on top, so rays start where they leave
@@ -244,6 +246,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let vis_surface = select(vis, sun_visibility(p, 1.5), inside);
         shown += grid.sun_color * vis;
         surface += grid.sun_color * vis_surface;
+    }
+    if grid.sky_on != 0u {
+        // Tops of walls see all the sky; their faces are left out of the
+        // bounce, as inside a room they'd light it with sky.
+        var open = 1.0;
+        if !inside {
+            let uv = p / vec2<f32>(grid.size);
+            open = textureSampleLevel(sky_open, cookie_sampler, uv, 0.0).r;
+            surface += grid.sky_color * open;
+        }
+        shown += grid.sky_color * open;
     }
     let ambient = light_to_linear(grid.ambient);
     shown = light_to_linear(grid.ambient + shown) - ambient;

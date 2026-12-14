@@ -234,6 +234,9 @@ pub struct Renderer {
     textures: TextureCache,
     terrain_layers: LayerCache,
     baker: LightBaker,
+    /// Counts geometry rebuilds, so the lighting knows when what blocks
+    /// light may have changed.
+    geometry_generation: u64,
     light: Option<LightMap>,
     scene: Option<Scene>,
     offscreen: Option<Offscreen>,
@@ -511,6 +514,7 @@ impl Renderer {
             textures,
             terrain_layers: LayerCache::default(),
             baker: LightBaker::new(device),
+            geometry_generation: 0,
             light: None,
             scene: None,
             offscreen: None,
@@ -738,6 +742,7 @@ impl Renderer {
             scene.occluders = occluders;
             scene.covered = None;
         }
+        self.geometry_generation += 1;
         (sprites.len(), failed)
     }
 
@@ -995,7 +1000,7 @@ impl Renderer {
         let (Some(scene), Some(level)) = (&mut self.scene, doc.levels.get(level_index)) else {
             return;
         };
-        if level.sun.enabled && scene.covered.is_none() {
+        if mappie_doc::sun::needs_covered(level) && scene.covered.is_none() {
             let covered = mappie_doc::sun::covered(level, &doc.grid);
             let mesh = mesh::build_covered(&covered, doc.grid.cell_size);
             scene.covered = Some(GpuMesh::new(device, mesh));
@@ -1063,7 +1068,11 @@ impl Renderer {
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
             pass.set_pipeline(&self.mask_pipeline);
             self.draw_mesh(&mut pass, &scene.occluders);
-            if let Some(mesh) = scene.covered.as_ref().filter(|_| level.sun.enabled) {
+            if let Some(mesh) = scene
+                .covered
+                .as_ref()
+                .filter(|_| mappie_doc::sun::needs_covered(level))
+            {
                 pass.set_pipeline(&self.covered_pipeline);
                 self.draw_mesh(&mut pass, mesh);
             }
@@ -1080,6 +1089,7 @@ impl Renderer {
             &albedo,
             &mask,
             covered,
+            self.geometry_generation,
         );
         queue.submit([encoder.finish()]);
         self.light = Some(LightMap {

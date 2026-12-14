@@ -361,6 +361,12 @@ struct LightingArgs {
     /// Ambient light on every level, as `#rrggbb`.
     #[arg(long)]
     ambient: Option<String>,
+    /// Sky light's strength on every level (0 = none).
+    #[arg(long)]
+    sky: Option<f32>,
+    /// Without the level's own lights.
+    #[arg(long)]
+    no_lights: bool,
     /// Light every level as a new map at this time would be, before the
     /// other options: day, golden-hour, moonlight or no-moon.
     #[arg(long)]
@@ -413,6 +419,10 @@ impl LightingArgs {
                 level.sun.angle = sun[1];
             }
             level.sun.intensity = self.sun_intensity.unwrap_or(level.sun.intensity);
+            level.sky.intensity = self.sky.unwrap_or(level.sky.intensity);
+            if self.no_lights {
+                level.lights.clear();
+            }
         }
         Ok(())
     }

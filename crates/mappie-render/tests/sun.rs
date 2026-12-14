@@ -174,3 +174,48 @@ fn the_sun_casts_shadows_as_long_as_walls_are_tall_and_not_into_rooms() {
     assert!(picture[0] > bright && picture[1] > bright, "{picture:?}");
     assert!(picture[2] < dark, "{picture:?}");
 }
+
+#[test]
+fn sky_light_fills_open_ground_less_by_walls_and_not_in_rooms() {
+    let mut gpu = match Headless::new() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("no GPU ({e}); skipping");
+            return;
+        }
+    };
+    let assets = AssetLibrary::new();
+    let mut doc = map();
+    let level = &mut doc.levels[0];
+    level.sun.enabled = false;
+    level.sky.intensity = 1.0;
+    level.sky.color = Color::WHITE;
+    // Open ground, well away from the room and the low fence; inside the
+    // room; then east of it, from right by its wall's outer face (8.5)
+    // outwards.
+    let spots = [
+        cells(21.0, 5.0),
+        cells(6.0, 5.0),
+        cells(8.6, 5.0),
+        cells(9.5, 5.0),
+        cells(12.0, 5.0),
+    ];
+    gpu.load_level(&doc, 0, &assets);
+    let sky = brightness(&mut gpu, &doc, &spots);
+    eprintln!("sky {sky:?}");
+    let [open, room, by_wall, near, further] = sky[..] else {
+        unreachable!()
+    };
+    assert!(open > 230.0, "open ground sees nearly all the sky: {sky:?}");
+    assert!(room < 20.0, "the room is roofed: {sky:?}");
+    assert!(
+        (60.0..200.0).contains(&by_wall),
+        "the wall hides about half the sky: {sky:?}"
+    );
+    assert!(by_wall < near && near < further, "{sky:?}");
+
+    // For a tabletop picture the room is as bright as open ground.
+    gpu.relight_with(&doc, 0, &assets, false);
+    let picture = brightness(&mut gpu, &doc, &[cells(6.0, 5.0)]);
+    assert!(picture[0] > 235.0, "{picture:?}");
+}
