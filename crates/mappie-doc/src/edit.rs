@@ -233,6 +233,20 @@ impl Level {
         }
     }
 
+    /// The highest id any of its elements has.
+    pub(crate) fn highest_id(&self) -> ElementId {
+        let highest = |kind| match kind {
+            Kind::Tiles => self.tiles.iter().map(|e| e.id).max(),
+            Kind::Pattern => self.patterns.iter().map(|e| e.id).max(),
+            Kind::Path => self.paths.iter().map(|e| e.id).max(),
+            Kind::Object => self.objects.iter().map(|e| e.id).max(),
+            Kind::Wall => self.walls.iter().map(|e| e.id).max(),
+            Kind::Portal => self.portals.iter().map(|e| e.id).max(),
+            Kind::Light => self.lights.iter().map(|e| e.id).max(),
+        };
+        Kind::ALL.into_iter().filter_map(highest).max().unwrap_or(0)
+    }
+
     pub fn len_of(&self, kind: Kind) -> usize {
         match kind {
             Kind::Tiles => self.tiles.len(),
@@ -261,6 +275,40 @@ impl Level {
         self.element_at(r.kind, self.index_of(r)?)
     }
 
+    /// The elements `wanted` picks out, each with its index in its
+    /// collection, in [`ElementRef`] order. One pass over the level,
+    /// however many are wanted: looking each up by id is a pass apiece,
+    /// which is too slow to do every frame for a big selection.
+    pub fn elements_where(&self, wanted: impl Fn(ElementRef) -> bool) -> Vec<(usize, Element)> {
+        let mut out = Vec::new();
+        macro_rules! pick {
+            ($vec:expr, $kind:expr, $variant:path) => {
+                for (i, e) in $vec.iter().enumerate() {
+                    let r = ElementRef {
+                        kind: $kind,
+                        id: e.id,
+                    };
+                    if wanted(r) {
+                        out.push((i, $variant(e.clone())));
+                    }
+                }
+            };
+        }
+        for kind in Kind::ALL {
+            match kind {
+                Kind::Tiles => pick!(self.tiles, kind, Element::Tiles),
+                Kind::Pattern => pick!(self.patterns, kind, Element::Pattern),
+                Kind::Path => pick!(self.paths, kind, Element::Path),
+                Kind::Object => pick!(self.objects, kind, Element::Object),
+                Kind::Wall => pick!(self.walls, kind, Element::Wall),
+                Kind::Portal => pick!(self.portals, kind, Element::Portal),
+                Kind::Light => pick!(self.lights, kind, Element::Light),
+            }
+        }
+        out.sort_by_key(|(_, e)| e.reference());
+        out
+    }
+
     /// Every element of `kind`, in collection order.
     pub fn refs(&self, kind: Kind) -> Vec<ElementRef> {
         (0..self.len_of(kind))
@@ -274,15 +322,20 @@ impl Level {
         self.put(index, e, true);
     }
 
+    // An index past the end means whoever asked lost track of the level
+    // (a preview from before something else changed it, say). That's a bug
+    // to find in testing, but not worth the user's unsaved map: the change
+    // is left out, or lands at the end, and the app carries on.
     fn put(&mut self, index: usize, e: Element, replace: bool) {
         macro_rules! put {
-            ($vec:expr, $v:expr) => {
-                if replace {
-                    $vec[index] = $v
-                } else {
-                    $vec.insert(index, $v)
+            ($vec:expr, $v:expr) => {{
+                debug_assert!(index < $vec.len() + usize::from(!replace));
+                if !replace {
+                    $vec.insert(index.min($vec.len()), $v)
+                } else if let Some(slot) = $vec.get_mut(index) {
+                    *slot = $v
                 }
-            };
+            }};
         }
         match e {
             Element::Tiles(v) => put!(self.tiles, v),
@@ -296,14 +349,22 @@ impl Level {
     }
 
     fn take(&mut self, kind: Kind, index: usize) {
+        macro_rules! take {
+            ($vec:expr) => {{
+                debug_assert!(index < $vec.len());
+                if index < $vec.len() {
+                    $vec.remove(index);
+                }
+            }};
+        }
         match kind {
-            Kind::Tiles => drop(self.tiles.remove(index)),
-            Kind::Pattern => drop(self.patterns.remove(index)),
-            Kind::Path => drop(self.paths.remove(index)),
-            Kind::Object => drop(self.objects.remove(index)),
-            Kind::Wall => drop(self.walls.remove(index)),
-            Kind::Portal => drop(self.portals.remove(index)),
-            Kind::Light => drop(self.lights.remove(index)),
+            Kind::Tiles => take!(self.tiles),
+            Kind::Pattern => take!(self.patterns),
+            Kind::Path => take!(self.paths),
+            Kind::Object => take!(self.objects),
+            Kind::Wall => take!(self.walls),
+            Kind::Portal => take!(self.portals),
+            Kind::Light => take!(self.lights),
         }
     }
 }
@@ -421,7 +482,10 @@ impl Edit {
         if let Some(r) = &self.resize {
             return r.redo(doc);
         }
-        let level = &mut doc.levels[self.level];
+        let Some(level) = doc.levels.get_mut(self.level) else {
+            debug_assert!(false, "an edit to a level that isn't there");
+            return;
+        };
         for c in &self.changes {
             Change::apply(level, c.index, &c.before, &c.after);
         }
@@ -442,7 +506,10 @@ impl Edit {
         if let Some(r) = &self.resize {
             return r.undo(doc);
         }
-        let level = &mut doc.levels[self.level];
+        let Some(level) = doc.levels.get_mut(self.level) else {
+            debug_assert!(false, "an edit to a level that isn't there");
+            return;
+        };
         for c in self.changes.iter().rev() {
             Change::apply(level, c.index, &c.after, &c.before);
         }
@@ -460,6 +527,31 @@ impl Edit {
     /// Adds the element changes of `later`, which followed this one.
     pub fn extend(&mut self, later: Edit) {
         self.changes.extend(later.changes);
+    }
+
+    /// Whether `later`, which followed this one, can be folded into it as
+    /// one step without losing any of either: both change elements only,
+    /// or both replace the same whole thing (where only the latest
+    /// replacement matters). Anything else is kept as a step of its own.
+    fn folds(&self, later: &Edit) -> bool {
+        fn pair<T>(a: &Option<T>, b: &Option<T>, whole: impl Fn(&T) -> bool) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => whole(a) && whole(b),
+                _ => false,
+            }
+        }
+        self.resize.is_none()
+            && later.resize.is_none()
+            && pair(&self.terrain, &later.terrain, |c| {
+                matches!(c, TerrainChange::Replaced { .. })
+            })
+            && pair(&self.cave, &later.cave, |c| {
+                matches!(c, CaveChange::Replaced { .. })
+            })
+            && pair(&self.water, &later.water, |c| {
+                matches!(c, WaterChange::Replaced { .. })
+            })
     }
 
     /// Elements that exist after the edit (`after = true`) or before it.
@@ -584,6 +676,9 @@ pub struct History {
     undo: Vec<(u64, Edit)>,
     redo: Vec<(u64, Edit)>,
     next_serial: u64,
+    /// The state everything can be undone back to: 0 until the oldest
+    /// edits start being dropped, then the last one dropped.
+    floor: u64,
 }
 
 /// Oldest edits are dropped past this many.
@@ -598,7 +693,7 @@ impl History {
         self.next_serial += 1;
         self.undo.push((self.next_serial, edit));
         if self.undo.len() > HISTORY_LIMIT {
-            self.undo.remove(0);
+            self.floor = self.undo.remove(0).0;
         }
         self.redo.clear();
     }
@@ -613,6 +708,7 @@ impl History {
             && last.label == edit.label
             && last.level == edit.level
             && last.touched(true) == edit.touched(true)
+            && last.folds(&edit)
         {
             last.changes.extend(edit.changes);
             if let (
@@ -643,6 +739,31 @@ impl History {
         self.push(edit);
     }
 
+    /// Makes `edit`, already applied, part of the last step rather than a
+    /// step of its own: what a tool does next to something it has just
+    /// recorded, like dragging the copies an Alt-drag made.
+    pub fn amend(&mut self, edit: Edit) {
+        if edit.is_empty() {
+            return;
+        }
+        match self.undo.last_mut() {
+            Some((serial, last)) if last.level == edit.level && last.folds(&edit) => {
+                last.extend(edit);
+                self.next_serial += 1;
+                *serial = self.next_serial;
+            }
+            _ => self.push(edit),
+        }
+    }
+
+    /// Takes the last step back for good, as if it had never been made:
+    /// it can't be redone. For a tool abandoning what it has just recorded.
+    pub fn retract(&mut self, doc: &mut Document) {
+        if let Some((_, edit)) = self.undo.pop() {
+            edit.undo(doc);
+        }
+    }
+
     pub fn undo(&mut self, doc: &mut Document) -> Option<&Edit> {
         let entry = self.undo.pop()?;
         entry.1.undo(doc);
@@ -668,14 +789,14 @@ impl History {
     /// Identifies the current state: equal values mean the same document
     /// contents, as far as recorded edits go.
     pub fn state(&self) -> u64 {
-        self.undo.last().map_or(0, |e| e.0)
+        self.undo.last().map_or(self.floor, |e| e.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Blocks, Grid, Transform};
+    use crate::{Blocks, Cave, Grid, Transform};
 
     fn object(id: ElementId, x: f32) -> Object {
         Object {
@@ -791,6 +912,100 @@ mod tests {
         assert_ne!(h.state(), state);
         h.redo(&mut d);
         assert_eq!(h.state(), state);
+    }
+
+    #[test]
+    fn the_state_after_undoing_everything_isnt_the_start_once_edits_are_dropped() {
+        let mut d = doc();
+        let mut h = History::default();
+        let start = h.state();
+        for x in 0..=HISTORY_LIMIT {
+            let mut b = EditBuilder::new(&mut d, 0, "Move");
+            b.modify(Element::Object(object(1, 1000.0 + x as f32)));
+            h.push(b.finish());
+        }
+        while h.undo(&mut d).is_some() {}
+        // The oldest move was dropped, so it can't be taken back.
+        assert_eq!(d.levels[0].objects[0].transform.position.x, 1000.0);
+        assert_ne!(h.state(), start);
+    }
+
+    #[test]
+    fn steps_that_cant_be_folded_together_stay_apart() {
+        let mut d = doc();
+        d.levels[0].cave = Some(Cave::default());
+        let mut h = History::default();
+        let replaced = |d: &Document| CaveChange::Replaced {
+            before: None,
+            after: d.levels[0].cave.clone(),
+        };
+        h.push_merging(Edit::cave("Cave", 0, replaced(&d)), true);
+        h.push_merging(Edit::cave("Cave", 0, replaced(&d)), true);
+        let once = h.state();
+        // A change of another sort under the same name isn't swallowed.
+        let b = EditBuilder::new(&mut d, 0, "Cave");
+        let mut plain = b.finish();
+        plain.changes.push(Change {
+            index: 0,
+            before: None,
+            after: None,
+        });
+        h.push_merging(plain, true);
+        assert_ne!(h.state(), once);
+        assert_eq!(h.undo.len(), 2);
+    }
+
+    #[test]
+    fn a_change_that_lost_track_of_the_level_doesnt_bring_it_down() {
+        let mut level = doc().levels.remove(0);
+        let before = level.objects.clone();
+        // Release builds carry on; debug builds stop here so it's found.
+        if cfg!(debug_assertions) {
+            return;
+        }
+        level.replace(99, Element::Object(object(7, 0.0)));
+        level.take(Kind::Object, 99);
+        assert_eq!(level.objects, before);
+    }
+
+    #[test]
+    fn a_step_can_be_added_to_or_taken_back_for_good() {
+        let mut d = doc();
+        let mut h = History::default();
+        let mut b = EditBuilder::new(&mut d, 0, "Duplicate");
+        let copy = b.add(Element::Object(object(0, 5.0)));
+        h.push(b.finish());
+        let mut b = EditBuilder::new(&mut d, 0, "Move");
+        b.modify(Element::Object(object(copy.id, 9.0)));
+        h.amend(b.finish());
+        let level = |d: &Document| d.levels[0].clone();
+        assert_eq!(level(&d).element(copy).unwrap().position().x, 9.0);
+        // One step takes back both the copy and its move.
+        assert_eq!(h.undo_label(), Some("Duplicate"));
+        h.undo(&mut d);
+        assert_eq!(level(&d).element(copy), None);
+        assert_eq!(h.undo_label(), None);
+        h.redo(&mut d);
+        assert_eq!(level(&d).element(copy).unwrap().position().x, 9.0);
+
+        h.retract(&mut d);
+        assert_eq!(level(&d).element(copy), None);
+        assert_eq!(h.redo_label(), None);
+    }
+
+    #[test]
+    fn elements_are_picked_out_in_one_pass() {
+        let d = doc();
+        let level = &d.levels[0];
+        let all = level.elements_where(|_| true);
+        assert_eq!(
+            all.len(),
+            Kind::ALL.iter().map(|&k| level.len_of(k)).sum::<usize>()
+        );
+        for (i, e) in &all {
+            assert_eq!(level.index_of(e.reference()), Some(*i));
+        }
+        assert!(level.elements_where(|_| false).is_empty());
     }
 
     #[test]

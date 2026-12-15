@@ -5,25 +5,16 @@
 //! drawn shape (the room tool's drawing) and cuts it out with Alt.
 //! Right-dragging, or Alt, does the opposite of the brush.
 
-use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, Sense};
-use glam::Vec2;
-use mappie_doc::area::{MaskChange, Stroke, StrokeMode};
-use mappie_doc::terrain::Brush;
+use eframe::egui::{self, Color32, Sense};
+use mappie_doc::area::{Mask, StrokeMode};
 use mappie_doc::water::{Style, WaterChange};
-use mappie_doc::{Color, Water};
+use mappie_doc::{Color, Grid, Level, Water};
 
-use crate::line;
-use crate::polygon::Polygon;
+use crate::brush::{self, AreaBrush, Change, Job, Painted};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::viewport::View;
 
-const CUT: Color32 = Color32::from_rgb(255, 96, 80);
-/// Radius limits, in cells.
-const MIN_RADIUS: f32 = 0.25;
-const MAX_RADIUS: f32 = 20.0;
-/// What one press of [ or ] changes the radius by.
-const RADIUS_STEP: f32 = 1.25;
 /// The ground the style swatches show water over.
 const SWATCH_GROUND: [f32; 3] = [0.77, 0.68, 0.48];
 
@@ -59,40 +50,53 @@ const MODES: [(Mode, &str, &str, &str); 4] = [
     ),
 ];
 
-/// A brush stroke in progress.
-struct Painting {
-    stroke: Stroke,
-    erasing: bool,
-    /// Where the brush last was.
-    last: Vec2,
-    /// The water as it was, if the stroke had to make it (or make it fit
-    /// the map) first; undo then puts all of it back.
-    before: Option<Option<Water>>,
+impl Painted for Water {
+    /// Water is all one mask.
+    type Part = ();
+    const AREA: () = ();
+
+    fn on(level: &mut Level) -> &mut Option<Self> {
+        &mut level.water
+    }
+
+    fn mask(&self, (): ()) -> &Mask {
+        &self.area
+    }
+
+    fn mask_mut(&mut self, (): ()) -> &mut Mask {
+        &mut self.area
+    }
+
+    fn fits(&self, grid: &Grid) -> bool {
+        self.area.fits(grid)
+    }
+
+    fn fit(&mut self, grid: &Grid) {
+        Water::fit(self, grid);
+    }
+
+    fn commit(t: &mut Target, label: &str, change: Change<Self>) -> Changed {
+        let change = match change {
+            Change::Replaced { before, after } => WaterChange::Replaced { before, after },
+            Change::Painted { change, .. } => WaterChange::Painted(change),
+        };
+        t.commit_water(label, change)
+    }
 }
 
 pub struct WaterTool {
     pub mode: Mode,
-    /// In cells.
-    pub radius: f32,
-    pub softness: f32,
-    /// Snap shape corners to half cells.
-    pub snap: bool,
     /// The look new water gets.
     pub style: Style,
-    painting: Option<Painting>,
-    shape: Polygon,
+    brush: AreaBrush<Water>,
 }
 
 impl Default for WaterTool {
     fn default() -> Self {
         Self {
             mode: Mode::Paint,
-            radius: 1.5,
-            softness: 0.3,
-            snap: true,
             style: Style::POND,
-            painting: None,
-            shape: Polygon::default(),
+            brush: AreaBrush::default(),
         }
     }
 }
@@ -100,13 +104,12 @@ impl Default for WaterTool {
 impl WaterTool {
     /// A stroke is being painted.
     pub fn is_busy(&self) -> bool {
-        self.painting.is_some()
+        self.brush.is_busy()
     }
 
     /// Forgets what's in progress, because the map it was on has gone.
     pub fn cancel(&mut self) {
-        self.painting = None;
-        self.shape.cancel();
+        self.brush.cancel();
     }
 
     /// The ready-made looks. Choosing one changes the level's water, if it
@@ -147,34 +150,11 @@ impl WaterTool {
         water: Option<&Water>,
     ) -> Option<(Option<Water>, &'static str, bool)> {
         theme::section(ui, "Brush");
-        ui.horizontal_wrapped(|ui| {
-            for (mode, glyph, name, about) in MODES {
-                let on = self.mode == mode;
-                let button = egui::Button::selectable(on, format!("{glyph} {name}"));
-                if ui.add(button).on_hover_text(about).clicked() {
-                    self.mode = mode;
-                    self.shape.cancel();
-                }
-            }
-        });
-        if self.mode == Mode::Shape {
-            ui.checkbox(&mut self.snap, "Snap to grid")
-                .on_hover_text("Snap corners to half grid cells. Hold Ctrl to invert.");
-        } else {
-            theme::form(ui, "water brush", |ui| {
-                ui.label("Radius");
-                ui.add(
-                    egui::Slider::new(&mut self.radius, MIN_RADIUS..=MAX_RADIUS)
-                        .logarithmic(true)
-                        .max_decimals(2),
-                );
-                ui.end_row();
-                ui.label("Softness")
-                    .on_hover_text("How much of the brush fades out towards its edge");
-                ui.add(egui::Slider::new(&mut self.softness, 0.0..=1.0).max_decimals(2));
-                ui.end_row();
-            });
+        if brush::mode_buttons(ui, &MODES, &mut self.mode) {
+            self.brush.cancel_shape();
         }
+        self.brush
+            .options_ui(ui, "water brush", self.mode == Mode::Shape);
 
         theme::section(ui, "Water");
         let Some(water) = water.filter(|w| !w.is_empty()) else {
@@ -292,238 +272,27 @@ impl WaterTool {
         panning: bool,
         t: &mut Target,
     ) -> Changed {
-        let mut changed = Changed::default();
-        if !panning && !ui.ctx().egui_wants_keyboard_input() {
-            changed.merge(self.keyboard(ui, t));
-        }
-        if self.mode == Mode::Shape {
-            let cut = ui.input(|i| i.modifiers.alt);
-            let step = line::step(ui, self.snap, t.doc.grid.cell_size);
-            let finished = self.shape.update(ui, response, view, panning, step);
-            self.shape.paint(
-                ui,
-                response,
-                view,
-                panning,
-                step,
-                if cut { CUT } else { ACCENT },
-            );
-            if let Some(shape) = finished {
-                changed.merge(self.fill(t, &shape, !cut));
-            }
-            return changed;
-        }
-
-        let (alt, pressed, secondary, down) = ui.input(|i| {
-            (
-                i.modifiers.alt,
-                i.pointer.primary_pressed(),
-                i.pointer.secondary_pressed(),
-                i.pointer.primary_down() || i.pointer.secondary_down(),
-            )
-        });
-        let pointer = ui
-            .input(|i| i.pointer.latest_pos())
-            .map(|p| view.to_world(p));
-        let hovered = response.hovered() && !panning;
-        let opposite = alt || secondary;
-        if (pressed || secondary)
-            && hovered
-            && self.painting.is_none()
-            && let Some(p) = pointer
-        {
-            self.begin(t, p, opposite);
-        }
-        let cell = t.doc.grid.cell_size;
-        let brush = Brush {
-            radius: self.radius * cell,
-            strength: 1.0,
-            softness: self.softness,
-        };
-        let level = t.level;
-        if let Some(painting) = &mut self.painting
-            && let Some(water) = &mut t.doc.levels[level].water
-            && let Some(p) = pointer
-        {
-            if painting
-                .stroke
-                .paint(&mut water.area, painting.last, p, &brush)
-                .is_some()
-            {
-                changed.geometry = true;
-            }
-            painting.last = p;
-        }
-        if !down {
-            changed.merge(self.finish(t));
-        }
-
-        if hovered {
-            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-        }
-        if let Some(p) = pointer.filter(|_| hovered || self.is_busy()) {
-            let erasing = self
-                .painting
-                .as_ref()
-                .map_or(self.erasing_now(opposite), |p| p.erasing);
-            paint_brush(ui, view, p, &brush, erasing);
-        }
-        changed
-    }
-
-    /// Whether the brush takes away, given whether its opposite is held.
-    fn erasing_now(&self, opposite: bool) -> bool {
-        (self.mode == Mode::Erase) != opposite
-    }
-
-    fn keyboard(&mut self, ui: &egui::Ui, t: &mut Target) -> Changed {
-        let key = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-        if key(Key::OpenBracket) {
-            self.radius = (self.radius / RADIUS_STEP).max(MIN_RADIUS);
-        }
-        if key(Key::CloseBracket) {
-            self.radius = (self.radius * RADIUS_STEP).min(MAX_RADIUS);
-        }
-        if self.is_busy() && key(Key::Escape) {
-            return self.abandon(t);
-        }
-        Changed::default()
-    }
-
-    /// Starts a stroke at `p`, making the water first if there isn't any.
-    fn begin(&mut self, t: &mut Target, p: Vec2, opposite: bool) {
-        let mode = match self.mode {
-            Mode::Smooth if !opposite => StrokeMode::Smooth,
-            _ if self.erasing_now(opposite) => StrokeMode::Erase,
-            _ => StrokeMode::Paint,
-        };
-        let before = self.prepare(t);
-        let cell = t.doc.grid.cell_size;
-        let Some(water) = &t.doc.levels[t.level].water else {
-            return;
-        };
-        self.painting = Some(Painting {
-            stroke: Stroke::begin(&water.area, cell, mode),
-            erasing: mode == StrokeMode::Erase,
-            last: p,
-            before,
-        });
-    }
-
-    /// Makes sure the level has water that fits the map. Returns the water
-    /// as it was if it had to change it.
-    fn prepare(&self, t: &mut Target) -> Option<Option<Water>> {
-        let grid = t.doc.grid.clone();
-        let level = &mut t.doc.levels[t.level];
-        match &mut level.water {
-            Some(w) if w.area.fits(&grid) => None,
-            Some(w) => {
-                let old = w.clone();
-                w.fit(&grid);
-                Some(Some(old))
-            }
-            None => {
-                level.water = Some(self.style.apply(Water::new(&grid)));
-                Some(None)
-            }
-        }
-    }
-
-    /// Ends the stroke as one undo step.
-    fn finish(&mut self, t: &mut Target) -> Changed {
-        let Some(painting) = self.painting.take() else {
-            return Changed::default();
-        };
-        let label = if self.mode == Mode::Smooth {
-            "Smooth water"
-        } else if painting.erasing {
-            "Erase water"
-        } else {
-            "Paint water"
-        };
-        let level = t.level;
-        let Some(water) = &t.doc.levels[level].water else {
-            return Changed::default();
-        };
-        let painted = painting.stroke.finish(&water.area);
-        let change = match painting.before {
-            Some(before) if painted.is_some() => WaterChange::Replaced {
-                before,
-                after: Some(water.clone()),
+        let (mode, style) = (self.mode, self.style);
+        let job = Job {
+            shape: mode == Mode::Shape,
+            start: &|opposite| {
+                let stroke = match mode {
+                    Mode::Smooth if !opposite => StrokeMode::Smooth,
+                    _ if (mode == Mode::Erase) != opposite => StrokeMode::Erase,
+                    _ => StrokeMode::Paint,
+                };
+                ((), stroke)
             },
-            Some(before) => {
-                // Nothing was painted, so take back making the water.
-                t.doc.levels[level].water = before;
-                return Changed::default();
-            }
-            None => match painted {
-                Some(change) => WaterChange::Painted(change),
-                None => return Changed::default(),
+            make: &|grid| style.apply(Water::new(grid)),
+            stroke: &|(), stroke| match stroke {
+                StrokeMode::Smooth => "Smooth water",
+                StrokeMode::Erase => "Erase water",
+                StrokeMode::Paint => "Paint water",
             },
+            fill: ["Fill water", "Cut water"],
+            ring: None,
         };
-        t.commit_water(label, change)
-    }
-
-    /// Takes back the stroke being painted.
-    fn abandon(&mut self, t: &mut Target) -> Changed {
-        let Some(painting) = self.painting.take() else {
-            return Changed::default();
-        };
-        let level = &mut t.doc.levels[t.level];
-        match painting.before {
-            Some(before) => level.water = before,
-            None => {
-                if let Some(water) = &mut level.water {
-                    painting.stroke.cancel(&mut water.area);
-                }
-            }
-        }
-        Changed {
-            geometry: true,
-            ..Changed::default()
-        }
-    }
-
-    /// Fills `shape` with water, or cuts it out if `inside` is false.
-    fn fill(&mut self, t: &mut Target, shape: &[Vec2], inside: bool) -> Changed {
-        let before = self.prepare(t);
-        let cell = t.doc.grid.cell_size;
-        let level = t.level;
-        let Some(water) = &mut t.doc.levels[level].water else {
-            return Changed::default();
-        };
-        let old = water.area.clone();
-        let region = water.area.fill(&[shape.to_vec()], inside, cell);
-        let label = if inside { "Fill water" } else { "Cut water" };
-        let change = match (before, region) {
-            (Some(before), Some(_)) => WaterChange::Replaced {
-                before,
-                after: Some(water.clone()),
-            },
-            (Some(before), None) => {
-                t.doc.levels[level].water = before;
-                return Changed::default();
-            }
-            (None, Some(region)) => match MaskChange::between(&old, &water.area, region) {
-                Some(change) => WaterChange::Painted(change),
-                None => return Changed::default(),
-            },
-            (None, None) => return Changed::default(),
-        };
-        t.commit_water(label, change)
-    }
-}
-
-/// A ring at the brush's edge, and one where it starts to fade.
-fn paint_brush(ui: &egui::Ui, view: &View, p: Vec2, brush: &Brush, erasing: bool) {
-    let color = if erasing { CUT } else { ACCENT };
-    let painter = ui.painter_at(view.rect);
-    let at = view.to_screen(p);
-    let radius = brush.radius / view.world_per_point();
-    painter.circle_stroke(at, radius, egui::Stroke::new(1.5, color));
-    if brush.softness > 0.0 {
-        let inner = radius * (1.0 - brush.softness);
-        painter.circle_stroke(at, inner, egui::Stroke::new(1.0, color.gamma_multiply(0.5)));
+        self.brush.ui(ui, response, view, panning, t, &job)
     }
 }
 

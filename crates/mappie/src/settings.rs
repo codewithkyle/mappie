@@ -83,14 +83,9 @@ impl Settings {
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Writes via a temp file + rename so a crash never leaves half a file.
+    /// Writes them so that a crash never leaves half a file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)
+        mappie_doc::write_atomically(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Puts `path` at the top of the recent list.

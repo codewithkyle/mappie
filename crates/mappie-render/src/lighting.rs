@@ -376,6 +376,9 @@ pub struct LightBaker {
     sampler: wgpu::Sampler,
     /// Light textures resampled to `COOKIE_SIZE`, by asset path.
     cookies: HashMap<String, RgbaImage>,
+    /// The array last made of them and the paths in it, layer by layer:
+    /// most relights use the same shapes as the one before.
+    cookie_array: Option<(Vec<String>, wgpu::TextureView)>,
     /// How open the sky is, from the last bake that had sky light: it only
     /// changes with what blocks light, not with lights or the sun.
     sky_cache: Option<(SkyKey, wgpu::Texture)>,
@@ -492,8 +495,16 @@ impl LightBaker {
                 ..Default::default()
             }),
             cookies: HashMap::new(),
+            cookie_array: None,
             sky_cache: None,
         }
+    }
+
+    /// Lets go of the light textures read so far because the asset packs
+    /// changed: one that couldn't be found before may be there now.
+    pub fn forget_textures(&mut self) {
+        self.cookies.clear();
+        self.cookie_array = None;
     }
 
     /// Light textures for `level`'s lights as array layers, and each light's layer.
@@ -524,8 +535,13 @@ impl LightBaker {
         let layers = level
             .lights
             .iter()
-            .map(|l| paths.binary_search(&l.texture.as_str()).unwrap() as u32)
+            .map(|l| paths.binary_search(&l.texture.as_str()).unwrap_or(0) as u32)
             .collect();
+        if let Some((made_of, view)) = &self.cookie_array
+            && made_of.iter().map(String::as_str).eq(paths.iter().copied())
+        {
+            return (view.clone(), layers);
+        }
         let mut data = Vec::new();
         for path in &paths {
             data.extend_from_slice(self.cookies[*path].as_raw());
@@ -557,6 +573,8 @@ impl LightBaker {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        let made_of = paths.iter().map(|&p| p.to_owned()).collect();
+        self.cookie_array = Some((made_of, view.clone()));
         (view, layers)
     }
 

@@ -5,6 +5,7 @@ use std::ops::Range;
 use glam::{UVec2, Vec2};
 #[cfg(test)]
 use mappie_doc::WallAttachment;
+use mappie_doc::geom::{in_ring, signed_area};
 use mappie_doc::{
     BlockedSide, Cave, Color, DropShadow, Glow, Height, Level, Object, PathElement, Pattern,
     Portal, Tiles, Transform, Wall,
@@ -42,7 +43,7 @@ pub struct Batch {
     pub indices: Range<u32>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SceneMesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -390,7 +391,16 @@ pub fn build_covered(covered: &mappie_doc::area::Mask, cell_size: f32) -> SceneM
     let mut mesh = SceneMesh::default();
     let loops = covered.outlines(cell_size);
     for (outer, holes) in nest(&loops) {
-        filled(&mut mesh, WHITE, outer, &holes, Vec2::ONE, COVERED);
+        filled(
+            &mut mesh,
+            WHITE,
+            outer,
+            &holes,
+            Vec2::ONE,
+            Vec2::ZERO,
+            0.0,
+            COVERED,
+        );
     }
     mesh
 }
@@ -474,6 +484,8 @@ pub fn build_cave(
             outer,
             &holes,
             size(floor),
+            Vec2::ZERO,
+            0.0,
             cave.ground_color,
         );
     }
@@ -605,23 +617,6 @@ pub(crate) fn cave_edges(
 }
 
 /// Twice the area `ring` encloses, positive one way round, negative the other.
-fn signed_area(ring: &[Vec2]) -> f32 {
-    (0..ring.len())
-        .map(|i| ring[i].perp_dot(ring[(i + 1) % ring.len()]))
-        .sum()
-}
-
-fn ring_contains(ring: &[Vec2], p: Vec2) -> bool {
-    let mut inside = false;
-    for i in 0..ring.len() {
-        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
 /// Sorts outlines into outer edges, each with the holes inside it. Outer
 /// edges all go round the same way as the biggest one; holes the other.
 fn nest(loops: &[Vec<Vec2>]) -> Vec<(&[Vec2], Vec<&[Vec2]>)> {
@@ -645,7 +640,7 @@ fn nest(loops: &[Vec<Vec2>]) -> Vec<(&[Vec2], Vec<&[Vec2]>)> {
         }
         // The smallest outer edge around it.
         let around = (0..outers.len())
-            .filter(|&i| ring_contains(outers[i].0, l[0]))
+            .filter(|&i| in_ring(outers[i].0, l[0]))
             .min_by(|&x, &y| outer_areas[x].total_cmp(&outer_areas[y]));
         if let Some(i) = around {
             outers[i].1.push(l);
@@ -654,15 +649,23 @@ fn nest(loops: &[Vec<Vec2>]) -> Vec<(&[Vec2], Vec<&[Vec2]>)> {
     outers
 }
 
-/// A polygon with holes filled with `texture`, one texel per world unit.
+/// A polygon with holes filled with `texture`, one texel per world unit,
+/// laid from `origin` and turned by `rotation`: areas that share both line
+/// up, and moving them moves what's drawn in an area with it.
+#[allow(clippy::too_many_arguments)]
 fn filled(
     mesh: &mut SceneMesh,
     texture: &str,
     outer: &[Vec2],
     holes: &[&[Vec2]],
     tex_size: Vec2,
+    origin: Vec2,
+    rotation: f32,
     tint: Color,
 ) {
+    if outer.len() < 3 {
+        return;
+    }
     let points: Vec<Vec2> = outer
         .iter()
         .chain(holes.iter().copied().flatten())
@@ -684,7 +687,7 @@ fn filled(
     let color = premultiplied(tint);
     mesh.vertices.extend(points.iter().map(|&pos| Vertex {
         pos: pos.into(),
-        uv: (pos / tex_size).into(),
+        uv: (rotate(pos - origin, -rotation) / tex_size).into(),
         color,
         ..Default::default()
     }));
@@ -1079,65 +1082,29 @@ fn segment_intersection(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> 
 /// A tiled area. Simple tilesets repeat at one texel per unit from the
 /// area's origin, so areas that share an origin line up.
 fn tiles(mesh: &mut SceneMesh, t: &Tiles, tex_size: Vec2) {
-    if Tiles::is_smart(&t.tileset) || t.outline.len() < 3 {
+    if Tiles::is_smart(&t.tileset) {
         return;
     }
-    let points: Vec<Vec2> = t
-        .outline
-        .iter()
-        .chain(t.holes.iter().flatten())
-        .copied()
-        .collect();
-    let mut holes = Vec::new();
-    let mut start = t.outline.len() as u32;
-    for h in &t.holes {
-        holes.push(start);
-        start += h.len() as u32;
-    }
-    let mut tris: Vec<u32> = Vec::new();
-    earcut::Earcut::new().earcut(points.iter().map(|v| [v.x, v.y]), &holes, &mut tris);
-    if tris.is_empty() {
-        return;
-    }
-    mesh.begin(TextureKind::Color, &t.tileset, Wrap::Repeat);
-    let base = mesh.vertices.len() as u32;
-    let color = premultiplied(t.color);
-    mesh.vertices.extend(points.iter().map(|&pos| Vertex {
-        pos: pos.into(),
-        uv: (rotate(pos - t.origin, -t.rotation) / tex_size).into(),
-        color,
-        ..Default::default()
-    }));
-    mesh.indices.extend(tris.iter().map(|&i| base + i));
-    mesh.end();
+    let holes: Vec<&[Vec2]> = t.holes.iter().map(Vec::as_slice).collect();
+    filled(
+        mesh, &t.tileset, &t.outline, &holes, tex_size, t.origin, t.rotation, t.color,
+    );
 }
 
+/// A pattern's tiles are laid from its position and turned with it, so
+/// they move with the pattern.
 fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
-    let world = pattern_outline(p);
-    if world.len() < 3 {
-        return;
-    }
-    let mut tris: Vec<u32> = Vec::new();
-    earcut::Earcut::new().earcut(world.iter().map(|v| [v.x, v.y]), &[], &mut tris);
-    if tris.is_empty() {
-        return;
-    }
-    mesh.begin(TextureKind::Color, &p.texture, Wrap::Repeat);
-    let base = mesh.vertices.len() as u32;
-    let color = premultiplied(p.color);
-    for &v in &world {
-        // One texel per unit, laid from the pattern's position and turned
-        // with it, so the tiles move with the pattern.
-        let uv = rotate(v - p.transform.position, -p.transform.rotation) / tex_size;
-        mesh.vertices.push(Vertex {
-            pos: v.into(),
-            uv: uv.into(),
-            color,
-            ..Default::default()
-        });
-    }
-    mesh.indices.extend(tris.iter().map(|&i| base + i));
-    mesh.end();
+    let t = &p.transform;
+    filled(
+        mesh,
+        &p.texture,
+        &p.outline(),
+        &[],
+        tex_size,
+        t.position,
+        t.rotation,
+        p.color,
+    );
 }
 
 /// A path's centerline in world space, smoothed if it's curved.
@@ -1158,11 +1125,6 @@ pub fn blocked_on_right(mut points: Vec<Vec2>, side: BlockedSide) -> Vec<Vec2> {
         points.reverse();
     }
     points
-}
-
-/// A pattern's polygon in world space.
-pub fn pattern_outline(p: &Pattern) -> Vec<Vec2> {
-    p.outline()
 }
 
 fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2, color: Color) {

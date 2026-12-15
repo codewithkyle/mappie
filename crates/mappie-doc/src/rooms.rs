@@ -214,13 +214,8 @@ pub fn cut(b: &mut EditBuilder, shape: &[Vec2], walls: bool) -> Vec<ElementRef> 
 /// `new`, made from `old`'s shape, blocking the same side of it as `old`
 /// does: inside or outside, whichever way round its points now go.
 fn keep_side(old: &Wall, mut new: Wall) -> Wall {
-    let turn = |points: &[Vec2]| {
-        let n = points.len();
-        (0..n)
-            .map(|i| points[i].perp_dot(points[(i + 1) % n]))
-            .sum::<f32>()
-    };
-    if old.blocked_side.one_way() && turn(&old.points) * turn(&new.points) < 0.0 {
+    let turn = |w: &Wall| crate::geom::signed_area(&w.points);
+    if old.blocked_side.one_way() && turn(old) * turn(&new) < 0.0 {
         new.blocked_side = new.blocked_side.flipped();
     }
     new

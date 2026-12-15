@@ -71,6 +71,46 @@ impl Headless {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
+    /// How long a relight takes on the GPU, averaged over `count` of them
+    /// queued together and waited for once. One at a time, the wait itself
+    /// comes in steps of several milliseconds, which hides small changes.
+    pub fn time_relights(
+        &mut self,
+        doc: &Document,
+        level: usize,
+        assets: &AssetLibrary,
+        count: u32,
+    ) -> std::time::Duration {
+        let count = count.max(1);
+        let start = std::time::Instant::now();
+        for _ in 0..count {
+            self.renderer
+                .relight(&self.device, &self.queue, doc, level, assets);
+        }
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        start.elapsed() / count
+    }
+
+    /// How long rebuilding the level's geometry (meshes and occluders, as
+    /// after any edit) takes on the CPU, averaged over `count` rebuilds.
+    pub fn time_rebuilds(
+        &mut self,
+        doc: &Document,
+        level: usize,
+        assets: &AssetLibrary,
+        count: u32,
+    ) -> std::time::Duration {
+        let count = count.max(1);
+        let start = std::time::Instant::now();
+        for _ in 0..count {
+            self.renderer
+                .update_level(&self.device, &self.queue, doc, level, assets);
+        }
+        let elapsed = start.elapsed() / count;
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        elapsed
+    }
+
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
     }

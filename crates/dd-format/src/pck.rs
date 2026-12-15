@@ -24,6 +24,10 @@ const RES_PREFIX: &str = "res://";
 /// Sanity cap so a corrupt header can't make us allocate gigabytes.
 const MAX_PATH_LEN: u32 = 4096;
 
+/// No asset is anywhere near this big; an entry that claims to be is
+/// corrupt, and isn't worth allocating for.
+const MAX_ENTRY_SIZE: u64 = 1 << 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineVersion {
     pub major: u32,
@@ -56,57 +60,82 @@ pub struct Pck {
     by_path: HashMap<String, usize>,
 }
 
+/// The start of a pack: its versions and how many entries its index lists,
+/// leaving `r` at the first of them.
+fn read_header(r: &mut impl Read) -> Result<(u32, EngineVersion, u32), Error> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(Error::BadMagic { expected: "GDPC" });
+    }
+    let pack_version = read_u32(r)?;
+    if pack_version != 1 {
+        return Err(Error::UnsupportedPackVersion(pack_version));
+    }
+    let engine = EngineVersion {
+        major: read_u32(r)?,
+        minor: read_u32(r)?,
+        patch: read_u32(r)?,
+    };
+    let mut reserved = [0u8; 16 * 4];
+    r.read_exact(&mut reserved)?;
+    let count = read_u32(r)?;
+    Ok((pack_version, engine, count))
+}
+
+/// The next entry of a pack's index, which must lie within a file
+/// `file_len` long.
+fn read_index_entry(r: &mut impl Read, file_len: u64) -> Result<Entry, Error> {
+    let path_len = read_u32(r)?;
+    if path_len > MAX_PATH_LEN {
+        return Err(Error::Corrupt(format!("path length {path_len} too large")));
+    }
+    let mut raw = vec![0u8; path_len as usize];
+    r.read_exact(&mut raw)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    raw.truncate(end);
+    let path =
+        String::from_utf8(raw).map_err(|_| Error::Corrupt("entry path is not UTF-8".into()))?;
+    let offset = read_u64(r)?;
+    let size = read_u64(r)?;
+    let mut md5 = [0u8; 16];
+    r.read_exact(&mut md5)?;
+    if offset.checked_add(size).is_none_or(|end| end > file_len) {
+        return Err(Error::Corrupt(format!(
+            "entry {path} extends past end of file"
+        )));
+    }
+    Ok(Entry {
+        path,
+        offset,
+        size,
+        md5,
+    })
+}
+
+/// Reads all of `entry` from `file`.
+fn read_whole(file: &File, entry: &Entry) -> Result<Vec<u8>, Error> {
+    if entry.size > MAX_ENTRY_SIZE {
+        return Err(Error::Corrupt(format!(
+            "entry {} is {} bytes, too big to be an asset",
+            entry.path, entry.size
+        )));
+    }
+    let mut buf = vec![0u8; entry.size as usize];
+    read_exact_at(file, &mut buf, entry.offset)?;
+    Ok(buf)
+}
+
 impl Pck {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let file_path = path.as_ref().to_path_buf();
         let file = File::open(&file_path)?;
         let file_len = file.metadata()?.len();
         let mut r = BufReader::new(&file);
-
-        let mut magic = [0u8; 4];
-        r.read_exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(Error::BadMagic { expected: "GDPC" });
-        }
-        let pack_version = read_u32(&mut r)?;
-        if pack_version != 1 {
-            return Err(Error::UnsupportedPackVersion(pack_version));
-        }
-        let engine = EngineVersion {
-            major: read_u32(&mut r)?,
-            minor: read_u32(&mut r)?,
-            patch: read_u32(&mut r)?,
-        };
-        let mut reserved = [0u8; 16 * 4];
-        r.read_exact(&mut reserved)?;
-
-        let count = read_u32(&mut r)?;
+        let (pack_version, engine, count) = read_header(&mut r)?;
         let mut entries = Vec::with_capacity(count.min(1 << 16) as usize);
         for _ in 0..count {
-            let path_len = read_u32(&mut r)?;
-            if path_len > MAX_PATH_LEN {
-                return Err(Error::Corrupt(format!("path length {path_len} too large")));
-            }
-            let mut raw = vec![0u8; path_len as usize];
-            r.read_exact(&mut raw)?;
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            let path = String::from_utf8(raw[..end].to_vec())
-                .map_err(|_| Error::Corrupt("entry path is not UTF-8".into()))?;
-            let offset = read_u64(&mut r)?;
-            let size = read_u64(&mut r)?;
-            let mut md5 = [0u8; 16];
-            r.read_exact(&mut md5)?;
-            if offset.checked_add(size).is_none_or(|end| end > file_len) {
-                return Err(Error::Corrupt(format!(
-                    "entry {path} extends past end of file"
-                )));
-            }
-            entries.push(Entry {
-                path,
-                offset,
-                size,
-                md5,
-            });
+            entries.push(read_index_entry(&mut r, file_len)?);
         }
         drop(r);
 
@@ -123,6 +152,27 @@ impl Pck {
             entries,
             by_path,
         })
+    }
+
+    /// The contents of the first entry whose path `wanted` picks, reading
+    /// the index only as far as that entry. For finding one small file
+    /// (such as an asset pack's `pack.json`, which packs list near the
+    /// start) without reading an index of hundreds of thousands of entries.
+    pub fn read_first(
+        path: impl AsRef<Path>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let file = File::open(path.as_ref())?;
+        let file_len = file.metadata()?.len();
+        let mut r = BufReader::new(&file);
+        let (_, _, count) = read_header(&mut r)?;
+        for _ in 0..count {
+            let entry = read_index_entry(&mut r, file_len)?;
+            if wanted(&entry.path) {
+                return read_whole(&file, &entry).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     pub fn file_path(&self) -> &Path {
@@ -147,9 +197,7 @@ impl Pck {
     }
 
     pub fn read_entry(&self, entry: &Entry) -> Result<Vec<u8>, Error> {
-        let mut buf = vec![0u8; entry.size as usize];
-        read_exact_at(&self.file, &mut buf, entry.offset)?;
-        Ok(buf)
+        read_whole(&self.file, entry)
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>, Error> {

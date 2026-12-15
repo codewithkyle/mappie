@@ -24,6 +24,7 @@ use glam::{UVec2, Vec2};
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::edit::{ElementRef, Kind};
+use mappie_doc::geom::{distance_to_segment, signed_area};
 use mappie_doc::vtt::{self, Line, Point, Uvtt};
 use mappie_doc::{
     BlockedSide, Blocks, Color, Document, DropShadow, Grid, Height, Level, Lighting, Object,
@@ -687,12 +688,6 @@ fn mask_outlines(mask: &AlphaMask) -> Vec<Vec<Vec2>> {
 
 /// The area `ring` encloses: positive when it goes clockwise on screen
 /// (y down).
-fn signed_area(ring: &[Vec2]) -> f32 {
-    0.5 * (0..ring.len())
-        .map(|i| ring[i].perp_dot(ring[(i + 1) % ring.len()]))
-        .sum::<f32>()
-}
-
 /// An open polyline with points dropped wherever that moves it less than
 /// `tolerance` (Douglas-Peucker). The ends stay.
 pub(crate) fn simplify_line(line: &[Vec2], tolerance: f32) -> Vec<Vec2> {
@@ -718,12 +713,6 @@ pub(crate) fn simplify_line(line: &[Vec2], tolerance: f32) -> Vec<Vec2> {
         }
     }
     (0..n).filter(|&i| keep[i]).map(|i| line[i]).collect()
-}
-
-fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let t = (p - a).dot(ab) / ab.length_squared().max(1e-6);
-    p.distance(a + ab * t.clamp(0.0, 1.0))
 }
 
 #[cfg(test)]

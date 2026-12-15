@@ -75,6 +75,16 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 /// A heading that starts a group of settings.
+/// A colour picker for an opaque colour, keeping its alpha.
+pub fn color_button(ui: &mut Ui, c: &mut mappie_doc::Color) -> egui::Response {
+    let mut rgb = [c.r, c.g, c.b];
+    let response = ui.color_edit_button_srgb(&mut rgb);
+    if response.changed() {
+        *c = mappie_doc::Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+    }
+    response
+}
+
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(title).size(12.5).strong());

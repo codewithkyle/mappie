@@ -106,10 +106,7 @@ pub fn ui(
                 );
                 ui.end_row();
                 ui.label("Color");
-                let c = l.color;
-                let mut rgb = [c.r, c.g, c.b];
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    l.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                if theme::color_button(ui, &mut l.color).changed() {
                     // The picker changes the color every frame while open.
                     n.edit = Some(("Edit color", true));
                 }
@@ -140,10 +137,7 @@ pub fn ui(
             }
             Element::Tiles(t) => {
                 ui.label("Tint");
-                let c = t.color;
-                let mut rgb = [c.r, c.g, c.b];
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    t.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
+                if theme::color_button(ui, &mut t.color).changed() {
                     n.edit = Some(("Edit tint", true));
                 }
                 ui.end_row();
@@ -709,21 +703,31 @@ fn glow_of(e: &mut Element) -> Option<&mut Option<Glow>> {
     }
 }
 
+/// The brightest strong colour in `texture`, which means reading all of it.
+pub fn art_color(assets: &AssetLibrary, texture: &str) -> Option<Color> {
+    let img = assets.load_image(texture).ok()?;
+    let small = mappie_assets::shrink(img, GLOW_SAMPLE_SIZE);
+    Some(mappie_render::glow::color_of(&small))
+}
+
 /// The colour a glow on `e` starts with: its art's brightest strong
 /// colour, tinted as it's drawn. An object recoloured shows its custom
 /// colour where its art is red, so a red glow starts with that instead.
-pub fn glow_start(assets: &AssetLibrary, e: &Element) -> Color {
+///
+/// `art` gives a texture's own colour ([`art_color`]). It's asked once for
+/// each element of a group, so it should remember its answers: the
+/// selection is often many copies of one thing.
+pub fn glow_start(art: &dyn Fn(&str) -> Option<Color>, e: &Element) -> Color {
     let (texture, tint) = match e {
         Element::Object(o) => (&o.texture, Color::WHITE),
         Element::Path(p) => (&p.texture, Color::WHITE),
         Element::Pattern(p) => (&p.texture, p.color),
         _ => return Color::WHITE,
     };
-    let Ok(img) = assets.load_image(texture) else {
+    let Some(art) = art(texture) else {
         // Built-in art is plain white.
         return Color::rgba(tint.r, tint.g, tint.b, 255);
     };
-    let art = mappie_render::glow::color_of(&mappie_assets::shrink(img, GLOW_SAMPLE_SIZE));
     if let Element::Object(o) = e
         && let Some(c) = o.custom_color
         && art.r > art.g.max(art.b)

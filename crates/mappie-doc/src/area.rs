@@ -11,6 +11,7 @@ use glam::{IVec2, UVec2, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::Grid;
+use crate::geom::{distance_to_segment, in_rings};
 use crate::resize::Margins;
 use crate::terrain::{Brush, Region};
 
@@ -59,6 +60,22 @@ impl Mask {
             && self.width == grid.width * spc
             && self.height == grid.height * spc
             && self.data.len() == (self.width * self.height) as usize
+    }
+
+    /// Makes a mask read from a file safe to use: one whose samples aren't
+    /// as many as its size says, or that's bigger than any map, becomes
+    /// the empty mask, which everything treats as not there yet. Returns
+    /// whether it had to.
+    pub(crate) fn repair(&mut self) -> bool {
+        let side = Grid::MAX_SIDE * SAMPLES_PER_CELL;
+        let sound = self.width <= side
+            && self.height <= side
+            && self.data.len() == self.width as usize * self.height as usize
+            && (self.samples_per_cell > 0 || self.data.is_empty());
+        if !sound {
+            *self = Self::default();
+        }
+        !sound
     }
 
     /// Nothing is painted.
@@ -324,26 +341,6 @@ fn ring_segments(ring: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
     (0..ring.len()).map(move |i| (ring[i], ring[(i + 1) % ring.len()]))
 }
 
-/// Whether `p` is inside `rings`, counting crossings (holes are rings too).
-fn in_rings(rings: &[Vec<Vec2>], p: Vec2) -> bool {
-    let mut inside = false;
-    for (a, b) in rings.iter().flat_map(|r| ring_segments(r)) {
-        if (a.y > p.y) != (b.y > p.y) {
-            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
-            if p.x < x {
-                inside = !inside;
-            }
-        }
-    }
-    inside
-}
-
-fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let t = (p - a).dot(ab) / ab.length_squared().max(1e-6);
-    p.distance(a + ab * t.clamp(0.0, 1.0))
-}
-
 /// A closed ring with points dropped wherever that moves it less than
 /// `tolerance` (Douglas-Peucker).
 pub fn simplify_ring(ring: &[Vec2], tolerance: f32) -> Vec<Vec2> {
@@ -557,6 +554,10 @@ mod rle {
         out
     }
 
+    /// More samples than the biggest map has: a run length that says more
+    /// is damage, not something to make room for.
+    const MAX_SAMPLES: usize = 1 << 26;
+
     pub fn decode(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();
         let mut it = bytes.iter();
@@ -573,6 +574,9 @@ mod rle {
                 if shift > 56 {
                     return Err("run length too long");
                 }
+            }
+            if run > MAX_SAMPLES - out.len() {
+                return Err("more samples than any map has");
             }
             out.resize(out.len() + run, value);
         }
@@ -722,8 +726,16 @@ mod tests {
         }
     }
 
-    fn signed_area(ring: &[Vec2]) -> f32 {
-        ring_segments(ring).map(|(a, b)| a.perp_dot(b)).sum::<f32>() / 2.0
+    use crate::geom::signed_area;
+
+    #[test]
+    fn a_run_longer_than_any_map_is_refused() {
+        // One value, then a run length of 2^56.
+        let mut bytes = vec![255u8];
+        bytes.extend([0x80; 8]);
+        bytes.push(0x01);
+        assert!(rle::decode(&bytes).is_err());
+        assert_eq!(rle::decode(&rle::encode(&[7; 300])).unwrap(), [7; 300]);
     }
 
     fn cells(x: f32, y: f32) -> Vec2 {

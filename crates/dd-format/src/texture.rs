@@ -37,7 +37,21 @@ pub fn exists(pck: &Pck, path: &str) -> bool {
 }
 
 /// Decodes `.stex`, `.image`, or a plain image file, detected by content.
+///
+/// Packs are other people's files, and everything that reads a texture
+/// comes through here, so this is where a bad one is stopped: an image
+/// without pixels is an error, and so is one the decoder panics on, rather
+/// than either taking down whatever thread asked for it.
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage, Error> {
+    let img = std::panic::catch_unwind(|| decode_any(bytes))
+        .map_err(|_| Error::Corrupt("the image couldn't be decoded".into()))??;
+    if img.width() == 0 || img.height() == 0 {
+        return Err(Error::Corrupt("the image has no pixels".into()));
+    }
+    Ok(img)
+}
+
+fn decode_any(bytes: &[u8]) -> Result<RgbaImage, Error> {
     if stex::is_stex(bytes) {
         return Ok(stex::decode(bytes)?.1);
     }
@@ -72,7 +86,13 @@ pub(crate) fn with_webp_alpha_flag(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             return fixed.into();
         }
         let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-        at += 8 + size + (size & 1);
+        let Some(next) = at
+            .checked_add(8 + (size & 1))
+            .and_then(|a| a.checked_add(size))
+        else {
+            break;
+        };
+        at = next;
     }
     bytes.into()
 }
@@ -81,7 +101,8 @@ fn unwrap_gdim(rest: &[u8]) -> Result<&[u8], Error> {
     let truncated = || Error::Corrupt(".image truncated".into());
     let len_bytes = rest.get(..4).ok_or_else(truncated)?;
     let ext_len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-    rest.get(4 + ext_len..).ok_or_else(truncated)
+    rest.get(ext_len.checked_add(4).ok_or_else(truncated)?..)
+        .ok_or_else(truncated)
 }
 
 /// Lists the logical texture paths in a pack: raw images plus the source
@@ -90,8 +111,11 @@ pub fn texture_paths(pck: &Pck) -> impl Iterator<Item = &str> {
     pck.entries().iter().filter_map(|e| {
         let p = e.path.as_str();
         let logical = p.strip_suffix(".import").unwrap_or(p);
-        let ext = logical.rsplit_once('.')?.1.to_ascii_lowercase();
-        matches!(ext.as_str(), "png" | "webp" | "jpg" | "jpeg").then_some(logical)
+        let ext = logical.rsplit_once('.')?.1;
+        ["png", "webp", "jpg", "jpeg"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+            .then_some(logical)
     })
 }
 

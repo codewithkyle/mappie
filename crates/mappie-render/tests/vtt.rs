@@ -29,7 +29,8 @@ fn compare(map: &str, export: &str, unsaved_lines: usize) {
         return;
     }
     let dd = Uvtt::read(&std::fs::read_to_string(&export).unwrap()).unwrap();
-    let (doc, _) = mappie_doc::import_dungeondraft(&dd_format::DdMap::open(&map).unwrap(), "map");
+    let (doc, _) =
+        mappie_doc::import_dungeondraft(&dd_format::DdMap::open(&map).unwrap(), "map").unwrap();
     let options = Options {
         pixels_per_grid: dd.resolution.pixels_per_grid,
         baked_lighting: dd.environment.baked_lighting,

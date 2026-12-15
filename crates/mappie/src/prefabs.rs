@@ -232,14 +232,9 @@ pub fn file_for(root: &Path, folder: &str, name: &str) -> PathBuf {
     path.join(format!("{}.{PREFAB_EXTENSION}", file_name(name)))
 }
 
-/// Writes `prefab` to `path` via a temporary file, making folders as needed.
+/// Writes `prefab` to `path`, whole or not at all, making folders as needed.
 pub fn write(path: &Path, prefab: &Prefab) -> std::io::Result<()> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    let tmp = path.with_extension("mappie_prefab.tmp");
-    std::fs::write(&tmp, prefab.to_json())?;
-    std::fs::rename(&tmp, path)
+    mappie_doc::write_atomically(path, &prefab.to_json())
 }
 
 /// Gives the prefab at `path` a new name, which renames its file. Returns
@@ -1049,11 +1044,13 @@ impl crate::app::App {
         let Some(job) = self.prefab_job.take_if(|j| j.is_finished()) else {
             return;
         };
-        // One read before the folder changed is no use.
-        if let Ok(library) = job.join()
-            && Some(&library.root) == self.settings.prefabs().as_ref()
-        {
-            self.prefab_library = Some(library);
+        match job.join() {
+            // One read before the folder changed is no use.
+            Ok(library) if Some(&library.root) == self.settings.prefabs().as_ref() => {
+                self.prefab_library = Some(library);
+            }
+            Ok(_) => {}
+            Err(_) => self.error = Some("Reading the prefabs failed unexpectedly.".to_owned()),
         }
         if std::mem::take(&mut self.prefab_rescan) {
             self.scan_prefabs();
@@ -1139,6 +1136,7 @@ impl crate::app::App {
             PasteMode::InPlace => false,
         };
         if follow {
+            self.cancel_drawing();
             self.pasting = Some(Pasting {
                 clip,
                 placer: Placer::default(),
@@ -1251,7 +1249,7 @@ impl crate::app::App {
                 alpha: None,
             })
         };
-        thumbnail(
+        let made = thumbnail(
             &rs,
             &mut self.thumb_renderer,
             &self.assets,
@@ -1259,7 +1257,13 @@ impl crate::app::App {
             &sprites,
             ambient,
             shadows,
-        )
+        );
+        // It holds its own copy of every texture it drew with; prefabs are
+        // saved now and then, so they're loaded again next time.
+        if let Some(r) = &mut self.thumb_renderer {
+            r.unload();
+        }
+        made
     }
 
     /// Does what was asked of the library.

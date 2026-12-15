@@ -29,7 +29,8 @@ pub fn step(ui: &egui::Ui, snap: bool, cell: f32) -> Option<f32> {
     (snap != ui.input(|i| i.modifiers.command)).then_some(cell * 0.5)
 }
 
-fn snapped(p: Vec2, step: Option<f32>) -> Vec2 {
+/// `p` moved to the nearest multiple of `step`, if there is one.
+pub fn snapped(p: Vec2, step: Option<f32>) -> Vec2 {
     step.map_or(p, |s| (p / s).round() * s)
 }
 

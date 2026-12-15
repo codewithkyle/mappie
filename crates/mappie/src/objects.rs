@@ -35,6 +35,7 @@ pub struct ObjectAsset {
 }
 
 /// Every asset of one sort in the loaded packs, with their tags.
+#[derive(Default)]
 pub struct Catalog {
     pub assets: Vec<ObjectAsset>,
     pack_names: Vec<String>,
@@ -59,7 +60,7 @@ impl Catalog {
             .collect();
         let mut tags: Vec<(String, Vec<u32>)> = lib
             .tags()
-            .into_iter()
+            .iter()
             .map(|(tag, paths)| {
                 let mut held: Vec<u32> = paths
                     .iter()
@@ -67,7 +68,7 @@ impl Catalog {
                     .collect();
                 held.sort_unstable();
                 held.dedup();
-                (tag, held)
+                (tag.clone(), held)
             })
             .filter(|(_, held)| !held.is_empty())
             .collect();

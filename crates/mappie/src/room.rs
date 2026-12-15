@@ -278,8 +278,11 @@ pub fn picker(
     let matches: Vec<&Asset> = assets
         .iter()
         .filter(|a| {
-            let hay = format!("{} {}", a.name, a.pack).to_lowercase();
-            words.iter().all(|w| hay.contains(w))
+            // Nothing typed is the usual case, and this runs every frame.
+            words.is_empty() || {
+                let hay = format!("{} {}", a.name, a.pack).to_lowercase();
+                words.iter().all(|w| hay.contains(w))
+            }
         })
         .collect();
     let scroll = egui::ScrollArea::vertical()

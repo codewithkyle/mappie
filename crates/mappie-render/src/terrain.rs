@@ -7,8 +7,7 @@
 //! is told its real size to repeat it at.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use glam::{UVec2, Vec2};
 use image::RgbaImage;
@@ -16,7 +15,7 @@ use mappie_assets::AssetLibrary;
 use mappie_doc::Glow;
 use mappie_doc::terrain::MAX_SLOTS;
 
-use crate::textures::{PreparedTexture, TextureKind, prepare};
+use crate::textures::{PreparedTexture, TextureKind, in_parallel, prepare};
 
 /// Layers are never bigger than this a side.
 const MAX_LAYER: u32 = 2048;
@@ -301,28 +300,6 @@ fn upload(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     })
-}
-
-/// `f` of each item, on every core, in order.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::with_capacity(items.len()));
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(items.len()) {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else { break };
-                    let result = f(item);
-                    results.lock().unwrap().push((i, result));
-                }
-            });
-        }
-    });
-    let mut results = results.into_inner().unwrap();
-    results.sort_unstable_by_key(|(i, _)| *i);
-    results.into_iter().map(|(_, r)| r).collect()
 }
 
 #[cfg(test)]

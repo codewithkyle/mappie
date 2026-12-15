@@ -2,6 +2,7 @@
 
 use glam::{IVec2, UVec2, Vec2};
 
+use crate::geom::distance_to_segment;
 use crate::resize::Margins;
 use crate::{AssetPath, Grid, Level, Terrain};
 
@@ -12,6 +13,9 @@ const FULL: u8 = 255;
 /// The most textures terrain can blend. Each one costs a byte per sample
 /// and a layer on the GPU, so there has to be some limit.
 pub const MAX_SLOTS: usize = 64;
+/// The finest terrain weights can be: they're drawn from a texture, and
+/// finer than this a big map's wouldn't fit in one.
+const MAX_SAMPLES_PER_CELL: u32 = 8;
 
 /// A rectangle of weight samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,15 @@ impl Terrain {
 
     fn channels(&self) -> usize {
         self.slots.len().max(1)
+    }
+
+    /// Whether its weights are as many as `grid` and its slots call for.
+    /// Everything that reads them takes that on trust.
+    pub fn fits(&self, grid: &Grid) -> bool {
+        let spc = self.samples_per_cell as usize;
+        let samples = grid.width as usize * spc * grid.height as usize * spc;
+        (1..=MAX_SAMPLES_PER_CELL).contains(&self.samples_per_cell)
+            && self.weights.len() == samples * self.channels()
     }
 
     /// Where each row of `region` is in the weights.
@@ -275,12 +288,6 @@ impl Brush {
         let t = ((self.radius - distance) / fade).clamp(0.0, 1.0);
         self.strength * t * t * (3.0 - 2.0 * t)
     }
-}
-
-fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let t = (p - a).dot(ab) / ab.length_squared().max(1e-6);
-    p.distance(a + ab * t.clamp(0.0, 1.0))
 }
 
 /// A brush stroke in progress. Each sample keeps the most the brush has

@@ -233,18 +233,54 @@ struct TerrainGpu {
     splat: wgpu::Texture,
 }
 
-struct Scene {
+/// What's drawn of one level, from the ground up. It's kept apart from the
+/// rest of the scene, and made by one function ([`Renderer::build_art`],
+/// with [`Renderer::load_terrain`]) and drawn by another
+/// ([`Renderer::draw_art`]), so that a second level, such as the one below
+/// shown faintly, is drawn the same way rather than by a copy of this.
+struct LevelArt {
+    terrain: Option<TerrainGpu>,
+    /// The cave's part of `under`, kept to use again.
+    cave: Option<CaveArt>,
     /// The cave, floors and layers up to "Below Water", drawn under water.
     under: GpuMesh,
-    water: Option<WaterGpu>,
+    /// The water, and what it was made from: finding how far everything
+    /// is from the shore takes long enough to notice on a big map, and
+    /// most rebuilds (an object being dragged, say) leave the water alone.
+    water: Option<(mappie_doc::Water, WaterGpu)>,
     /// Everything over the water.
     mesh: GpuMesh,
+}
+
+/// A cave's meshes, kept with the cave they were made from for the same
+/// reason as the water: tracing its outline is slow, and rarely needed.
+struct CaveArt {
+    cave: mappie_doc::Cave,
+    floor: SceneMesh,
+    occluders: SceneMesh,
+}
+
+impl LevelArt {
+    /// Only the ground, until the rest is built.
+    fn ground(device: &wgpu::Device, terrain: Option<TerrainGpu>) -> Self {
+        Self {
+            terrain,
+            cave: None,
+            under: GpuMesh::new(device, SceneMesh::default()),
+            water: None,
+            mesh: GpuMesh::new(device, SceneMesh::default()),
+        }
+    }
+}
+
+struct Scene {
+    /// The level being edited.
+    art: LevelArt,
     /// What blocks light, for the lighting's occluder mask.
     occluders: GpuMesh,
     /// Where the sky is covered, also for the occluder mask; made when the
     /// sun first needs it after the level changes.
     covered: Option<GpuMesh>,
-    terrain: Option<TerrainGpu>,
     map_size: Vec2,
     cell_size: f32,
     grid_color: [f32; 4],
@@ -585,11 +621,22 @@ impl Renderer {
         self.background = rgb.map_or(BACKGROUND, |[r, g, b]| wgpu::Color { r, g, b, a: 1.0 });
     }
 
-    /// Lets go of every loaded texture because the asset packs changed.
-    /// Load a level again afterwards.
+    /// Lets go of every loaded texture, because the asset packs changed or
+    /// another map is about to be shown: textures are kept for as long as
+    /// they might be drawn again, which is until then. Load a level again
+    /// afterwards.
     pub fn forget_textures(&mut self) {
         self.textures.clear();
         self.terrain_layers.clear();
+        self.baker.forget_textures();
+    }
+
+    /// Lets go of the level and everything loaded for it, for a renderer
+    /// that's done until it's given another.
+    pub fn unload(&mut self) {
+        self.scene = None;
+        self.light = None;
+        self.forget_textures();
     }
 
     /// Loads the textures a level needs and builds its geometry.
@@ -614,12 +661,9 @@ impl Renderer {
         let grid = &doc.grid;
         let [r, g, b, a] = grid.color.to_f32();
         self.scene = Some(Scene {
-            under: GpuMesh::new(device, SceneMesh::default()),
-            water: None,
-            mesh: GpuMesh::new(device, SceneMesh::default()),
+            art: LevelArt::ground(device, terrain),
             occluders: GpuMesh::new(device, SceneMesh::default()),
             covered: None,
-            terrain,
             map_size: grid.world_size(),
             cell_size: grid.cell_size,
             grid_color: [r, g, b, a],
@@ -672,7 +716,7 @@ impl Renderer {
         };
         let (terrain, failed) = self.load_terrain(device, queue, doc, level, assets);
         if let Some(scene) = &mut self.scene {
-            scene.terrain = terrain;
+            scene.art.terrain = terrain;
         }
         failed
     }
@@ -686,7 +730,7 @@ impl Renderer {
         region: Region,
     ) {
         let terrain = doc.levels.get(level_index).and_then(|l| l.terrain.as_ref());
-        let gpu = self.scene.as_ref().and_then(|s| s.terrain.as_ref());
+        let gpu = self.scene.as_ref().and_then(|s| s.art.terrain.as_ref());
         let (Some(terrain), Some(gpu)) = (terrain, gpu) else {
             return;
         };
@@ -750,6 +794,38 @@ impl Renderer {
         level: &Level,
         assets: &AssetLibrary,
     ) -> (usize, Vec<(String, String)>) {
+        // Out of `self` while it's worked on, since building needs the
+        // texture cache too.
+        let Some(mut scene) = self.scene.take() else {
+            return (0, Vec::new());
+        };
+        let (sprites, failed) = self.build_art(device, queue, doc, level, assets, &mut scene.art);
+        let size = |p: &str| self.textures.size(TextureKind::Color, p);
+        let mut occluders = mesh::build_occluders(level, size);
+        if let Some(cave) = &scene.art.cave {
+            occluders.append(cave.occluders.clone());
+        }
+        scene.occluders = GpuMesh::new(device, occluders);
+        scene.covered = None;
+        self.scene = Some(scene);
+        self.geometry_generation += 1;
+        (sprites, failed)
+    }
+
+    /// Loads the textures `level`'s elements are drawn with and brings
+    /// `art` up to date with them: everything but its terrain, which is
+    /// [`Renderer::load_terrain`]'s. What's slow to make and hasn't
+    /// changed since `art` was last built is kept. Returns the number of
+    /// sprite textures and the ones that failed.
+    fn build_art(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level: &Level,
+        assets: &AssetLibrary,
+        art: &mut LevelArt,
+    ) -> (usize, Vec<(String, String)>) {
         let sprites = sprite_textures(level);
         let failed = self.textures.load_all(
             device,
@@ -773,32 +849,33 @@ impl Renderer {
         let rule = |p: &str| assets.recolor_rule(p);
         let cell = doc.grid.cell_size;
         let cave = level.cave.as_ref().filter(|c| c.area.fits(&doc.grid));
-        let mut under = cave.map_or_else(SceneMesh::default, |c| mesh::build_cave(c, cell, size));
+        if art.cave.as_ref().map(|a| &a.cave) != cave {
+            art.cave = cave.map(|c| CaveArt {
+                cave: c.clone(),
+                floor: mesh::build_cave(c, cell, size),
+                occluders: mesh::build_cave_occluders(c, cell, size),
+            });
+        }
+        let mut under = art
+            .cave
+            .as_ref()
+            .map(|c| c.floor.clone())
+            .unwrap_or_default();
         let (floors, over) = mesh::build_level_parts(level, shadow, size, rule);
         under.append(floors);
-        let under = GpuMesh::new(device, under);
-        let mesh = GpuMesh::new(device, over);
+        art.under = GpuMesh::new(device, under);
+        art.mesh = GpuMesh::new(device, over);
         let water = level
             .water
             .as_ref()
-            .filter(|w| w.area.fits(&doc.grid) && !w.is_empty())
-            .map(|w| {
+            .filter(|w| w.area.fits(&doc.grid) && !w.is_empty());
+        if art.water.as_ref().map(|(w, _)| w) != water {
+            art.water = water.map(|w| {
                 let sampler = self.textures.sampler(Wrap::Clamp);
-                WaterGpu::new(device, queue, &self.water_layout, sampler, w)
+                let gpu = WaterGpu::new(device, queue, &self.water_layout, sampler, w);
+                (w.clone(), gpu)
             });
-        let mut occluders = mesh::build_occluders(level, size);
-        if let Some(c) = cave {
-            occluders.append(mesh::build_cave_occluders(c, cell, size));
         }
-        let occluders = GpuMesh::new(device, occluders);
-        if let Some(scene) = &mut self.scene {
-            scene.under = under;
-            scene.water = water;
-            scene.mesh = mesh;
-            scene.occluders = occluders;
-            scene.covered = None;
-        }
-        self.geometry_generation += 1;
         (sprites.len(), failed)
     }
 
@@ -1038,26 +1115,30 @@ impl Renderer {
         show_grid: bool,
     ) {
         pass.set_bind_group(0, globals, &[]);
-        if let Some(terrain) = &scene.terrain {
+        self.draw_art(pass, &scene.art);
+        if show_grid {
+            pass.set_pipeline(&self.grid_pipeline);
+            pass.draw(0..6, 0..1);
+        }
+    }
+
+    /// Draws one level from the ground up. The globals are already bound.
+    fn draw_art(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt) {
+        if let Some(terrain) = &art.terrain {
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_bind_group(1, &terrain.bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
 
         pass.set_pipeline(&self.sprite_pipeline);
-        self.draw_mesh(pass, &scene.under);
-        if let Some(water) = &scene.water {
+        self.draw_mesh(pass, &art.under);
+        if let Some((_, water)) = &art.water {
             pass.set_pipeline(&self.water_pipeline);
             pass.set_bind_group(1, &water.bind_group, &[]);
             pass.draw(0..6, 0..1);
             pass.set_pipeline(&self.sprite_pipeline);
         }
-        self.draw_mesh(pass, &scene.mesh);
-
-        if show_grid {
-            pass.set_pipeline(&self.grid_pipeline);
-            pass.draw(0..6, 0..1);
-        }
+        self.draw_mesh(pass, &art.mesh);
     }
 
     /// Draws `mesh` with the current pipeline.

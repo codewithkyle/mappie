@@ -144,7 +144,7 @@ impl PatternTool {
 /// shape has no area. Its tiles are laid from the world's origin, like a
 /// room's floor, so the two line up.
 pub fn pattern(texture: &str, layer: i32, shape: Vec<Vec2>) -> Option<Pattern> {
-    if area(&shape).abs() < 1.0 {
+    if mappie_doc::geom::signed_area(&shape).abs() < 1.0 {
         return None;
     }
     Some(Pattern {
@@ -161,14 +161,6 @@ pub fn pattern(texture: &str, layer: i32, shape: Vec<Vec2>) -> Option<Pattern> {
 }
 
 /// Signed area of a polygon (shoelace).
-fn area(points: &[Vec2]) -> f32 {
-    let n = points.len();
-    (0..n)
-        .map(|i| points[i].perp_dot(points[(i + 1) % n]))
-        .sum::<f32>()
-        / 2.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

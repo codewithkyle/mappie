@@ -1,5 +1,6 @@
 mod app;
 mod browser;
+mod brush;
 mod caves;
 mod doors;
 mod export;

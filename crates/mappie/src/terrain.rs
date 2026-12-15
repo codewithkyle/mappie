@@ -49,11 +49,8 @@ const UNTEXTURED: egui::Color32 = egui::Color32::from_gray(128);
 
 /// What's carried while a layer is dragged to a new place: its index.
 struct LayerDrag(usize);
-/// Radius limits, in cells.
-const MIN_RADIUS: f32 = 0.25;
+/// The biggest the brush gets, in cells.
 const MAX_RADIUS: f32 = 40.0;
-/// What one press of [ or ] changes the radius by.
-const RADIUS_STEP: f32 = 1.25;
 
 pub struct TerrainTool {
     pub browser: AssetBrowser,
@@ -344,7 +341,7 @@ impl TerrainTool {
         theme::form(ui, "brush", |ui| {
             ui.label("Radius");
             ui.add(
-                egui::Slider::new(&mut self.radius, MIN_RADIUS..=MAX_RADIUS)
+                egui::Slider::new(&mut self.radius, crate::brush::MIN_RADIUS..=MAX_RADIUS)
                     .logarithmic(true)
                     .max_decimals(2),
             );
@@ -426,19 +423,14 @@ impl TerrainTool {
             });
         }
         if let Some(p) = pointer.filter(|_| (hovered && !alt) || self.is_busy()) {
-            self.paint_brush(ui, view, p, &brush);
+            crate::brush::ring(ui, view, p, &brush, ACCENT);
         }
         changed
     }
 
     fn keyboard(&mut self, ui: &egui::Ui, t: &mut Target) -> Changed {
+        crate::brush::radius_keys(ui, &mut self.radius, MAX_RADIUS);
         let key = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-        if key(Key::OpenBracket) {
-            self.radius = (self.radius / RADIUS_STEP).max(MIN_RADIUS);
-        }
-        if key(Key::CloseBracket) {
-            self.radius = (self.radius * RADIUS_STEP).min(MAX_RADIUS);
-        }
         let slots = t.level().terrain.as_ref().map_or(0, |x| x.slots.len());
         for (i, k) in LAYER_KEYS.into_iter().enumerate() {
             if i < slots && key(k) {
@@ -501,22 +493,6 @@ impl TerrainTool {
         if let Some(slot) = found {
             self.choose(slot);
             self.browser.reveal();
-        }
-    }
-
-    /// A ring at the brush's edge, and one where it starts to fade.
-    fn paint_brush(&self, ui: &egui::Ui, view: &View, p: Vec2, brush: &Brush) {
-        let painter = ui.painter_at(view.rect);
-        let at = view.to_screen(p);
-        let radius = brush.radius / view.world_per_point();
-        painter.circle_stroke(at, radius, egui::Stroke::new(1.5, ACCENT));
-        if brush.softness > 0.0 {
-            let inner = radius * (1.0 - brush.softness);
-            painter.circle_stroke(
-                at,
-                inner,
-                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.5)),
-            );
         }
     }
 }

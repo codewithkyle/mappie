@@ -32,7 +32,7 @@ fn imports_mini_map() {
         &format!("PoolByteArray( {} )", vec!["7"; 128].join(", ")),
     );
     let dd = DdMap::from_slice(json.as_bytes()).unwrap();
-    let (doc, warnings) = import_dungeondraft(&dd, "mini.dungeondraft_map");
+    let (doc, warnings) = import_dungeondraft(&dd, "mini.dungeondraft_map").unwrap();
 
     assert_eq!(doc.grid.world_size(), glam::Vec2::new(512.0, 256.0));
     assert_eq!(doc.grid.color, Color::rgba(0, 0, 0, 127));
@@ -84,7 +84,7 @@ fn portals_snap_to_their_wall_position() {
              "point_index": 2, "wall_distance": 2.0, "node_id": "13"}]}]
     }}}}"#;
     let dd = DdMap::from_slice(json.as_bytes()).unwrap();
-    let (doc, _) = import_dungeondraft(&dd, "portals.dungeondraft_map");
+    let (doc, _) = import_dungeondraft(&dd, "portals.dungeondraft_map").unwrap();
     let attach: Vec<_> = doc.levels[0]
         .portals
         .iter()
@@ -96,7 +96,7 @@ fn portals_snap_to_their_wall_position() {
 #[test]
 fn bad_terrain_size_is_dropped_with_warning() {
     let dd = DdMap::from_slice(MINI.as_bytes()).unwrap();
-    let (doc, warnings) = import_dungeondraft(&dd, "mini");
+    let (doc, warnings) = import_dungeondraft(&dd, "mini").unwrap();
     assert!(doc.levels[0].terrain.is_none());
     assert!(warnings.iter().any(|w| w.contains("terrain weights")));
 }
@@ -108,7 +108,8 @@ fn unused_empty_terrain_slots_are_left_out() {
         "PoolByteArray( 255 )",
         &format!("PoolByteArray( {} )", vec!["200, 50, 0, 5"; 32].join(", ")),
     );
-    let (doc, _) = import_dungeondraft(&DdMap::from_slice(json.as_bytes()).unwrap(), "mini");
+    let (doc, _) =
+        import_dungeondraft(&DdMap::from_slice(json.as_bytes()).unwrap(), "mini").unwrap();
     let terrain = doc.levels[0].terrain.as_ref().unwrap();
     assert_eq!(
         terrain.slots,
@@ -127,7 +128,8 @@ fn save_load_round_trip() {
         "PoolByteArray( 255 )",
         &format!("PoolByteArray( {} )", vec!["9"; 128].join(", ")),
     );
-    let (doc, _) = import_dungeondraft(&DdMap::from_slice(json.as_bytes()).unwrap(), "mini");
+    let (doc, _) =
+        import_dungeondraft(&DdMap::from_slice(json.as_bytes()).unwrap(), "mini").unwrap();
     let bytes = doc.to_json().unwrap();
     let back = Document::from_json(&bytes).unwrap();
     assert_eq!(back.to_json().unwrap(), bytes);
@@ -163,7 +165,7 @@ fn imports_sample_maps() {
             continue;
         }
         let dd = DdMap::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let (doc, _) = import_dungeondraft(&dd, "sample");
+        let (doc, _) = import_dungeondraft(&dd, "sample").unwrap();
         let back = Document::from_json(&doc.to_json().unwrap()).unwrap();
         assert_eq!(back.levels.len(), dd.world.levels.len());
         assert_eq!(

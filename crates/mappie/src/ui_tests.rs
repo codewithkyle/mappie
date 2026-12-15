@@ -4186,3 +4186,83 @@ fn asset_cells_show_up_close_and_resize() {
     h.run_steps(3);
     shot(&mut h, "peek-bigger-cells");
 }
+
+/// Presses on `from` with `modifiers` held and drags to `to`, without
+/// letting go.
+fn drag_and_hold(h: &mut Harness<App>, from: Pos2, to: Pos2, modifiers: Modifiers) {
+    h.event(Event::ModifiersChanged(modifiers));
+    h.hover_at(from);
+    h.step();
+    press(h, from, true, modifiers);
+    h.step();
+    for i in 1..=8 {
+        h.hover_at(from + (to - from) * (i as f32 / 8.0));
+        h.step();
+    }
+}
+
+fn let_go(h: &mut Harness<App>, at: Pos2, modifiers: Modifiers) {
+    press(h, at, false, modifiers);
+    h.step();
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+}
+
+#[test]
+fn alt_dragging_a_copy_is_one_step() {
+    let Some(mut h) = harness() else {
+        return;
+    };
+    let start = objects_of(&h);
+    let (original, at) = clickable_object(&h);
+    let to = at + egui::vec2(160.0, 90.0);
+
+    drag_and_hold(&mut h, at, to, Modifiers::ALT);
+    let_go(&mut h, to, Modifiers::ALT);
+    assert_eq!(objects_of(&h).len(), start.len() + 1);
+    let [copy] = selection(&h)[..] else {
+        panic!("the copy should be all that's selected");
+    };
+    assert_ne!(copy, original);
+    assert_ne!(position(&h, copy), position(&h, original));
+    // One undo takes back the copy and its move together.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(objects_of(&h), start);
+
+    // Esc partway through leaves no copy behind, and the original selected.
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [original]);
+    let dirty = h.state().is_dirty();
+    drag_and_hold(&mut h, at, to, Modifiers::ALT);
+    assert_eq!(objects_of(&h).len(), start.len() + 1);
+    key(&mut h, Modifiers::ALT, Key::Escape);
+    let_go(&mut h, to, Modifiers::ALT);
+    assert_eq!(objects_of(&h), start);
+    assert_eq!(selection(&h), [original]);
+    assert_eq!(h.state().is_dirty(), dirty);
+}
+
+#[test]
+fn another_map_opened_mid_drag_is_left_alone() {
+    let Some(mut h) = harness() else {
+        return;
+    };
+    let (_, at) = clickable_object(&h);
+    let to = at + egui::vec2(160.0, 90.0);
+    drag_and_hold(&mut h, at, to, Modifiers::NONE);
+    assert!(h.state().is_busy());
+
+    // Saving and opening wait for the drag: the map holds a preview.
+    assert!(!h.state_mut().save());
+    // If another map arrives anyway, the drag doesn't carry on into it.
+    let mut fresh = mappie_doc::Document::new(6, 4);
+    fresh.levels[0].objects = objects_of(&h)[..1].to_vec();
+    let kept = fresh.levels[0].objects.clone();
+    h.state_mut().show_document(fresh, None, Vec::new());
+    assert!(!h.state().is_busy());
+    h.hover_at(to + egui::vec2(40.0, 40.0));
+    h.run_steps(3);
+    let_go(&mut h, to, Modifiers::NONE);
+    assert_eq!(objects_of(&h), kept);
+    assert!(!h.state().is_dirty());
+}

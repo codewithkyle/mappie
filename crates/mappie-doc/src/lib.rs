@@ -12,6 +12,7 @@ pub mod cave;
 pub mod clip;
 mod color;
 pub mod edit;
+pub mod geom;
 mod import;
 pub mod look;
 pub mod points;
@@ -59,6 +60,15 @@ pub enum Error {
     NotMappie,
     #[error("mappie file version {0} is newer than this build supports ({FORMAT_VERSION})")]
     TooNew(u32),
+    #[error(
+        "the map is {0} by {1} cells; maps are 1 to {max} cells a side",
+        max = Grid::MAX_SIDE
+    )]
+    BadSize(u32, u32),
+    #[error(
+        "the map holds something that can't be saved and read back ({0}); undo the last change and save again"
+    )]
+    Unsavable(serde_json::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +178,10 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// The most cells a map can be across or down. Painted areas keep 8
+    /// samples a cell and are drawn from textures, which stop at 8192.
+    pub const MAX_SIDE: u32 = 1000;
+
     pub fn world_size(&self) -> Vec2 {
         Vec2::new(self.width as f32, self.height as f32) * self.cell_size
     }
@@ -831,7 +845,35 @@ const STARTING_LAYERS: [(i32, &str); 8] = [
     (900, "Above Roofs"),
 ];
 
+impl Wall {
+    /// How many segments it has: one between each point and the next, and
+    /// one back to the first if it's closed. Portals attach by segment.
+    pub fn segments(&self) -> usize {
+        let n = self.points.len();
+        if self.closed && n > 2 {
+            n
+        } else {
+            n.saturating_sub(1)
+        }
+    }
+}
+
 impl Level {
+    /// An empty level called `name`, with the layers Dungeondraft gives its
+    /// maps and white ambient light.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            layers: STARTING_LAYERS
+                .map(|(z, name)| Layer {
+                    z,
+                    name: name.to_owned(),
+                })
+                .into(),
+            ..Self::default()
+        }
+    }
+
     /// Every asset the level draws with. Assets can appear more than once.
     pub fn assets(&self) -> impl Iterator<Item = &str> {
         let terrain = self.terrain.iter().flat_map(|t| t.slots.iter().flatten());
@@ -855,10 +897,6 @@ impl Level {
 impl Document {
     /// An empty map of `width` by `height` cells with one level.
     pub fn new(width: u32, height: u32) -> Self {
-        let layers = STARTING_LAYERS.map(|(z, name)| Layer {
-            z,
-            name: name.to_owned(),
-        });
         Self {
             format: FORMAT_NAME.into(),
             version: FORMAT_VERSION,
@@ -874,13 +912,63 @@ impl Document {
             next_id: 1,
             object_shadows: DropShadow::default(),
             lighting: Lighting::default(),
-            levels: vec![Level {
-                name: "Ground".to_owned(),
-                layers: layers.into(),
-                ..Level::default()
-            }],
+            levels: vec![Level::named(FIRST_LEVEL)],
             imported_from: None,
         }
+    }
+
+    /// Makes a document that came from outside (a file, an import) safe to
+    /// work on: everything else takes it on trust that there's a level to
+    /// show, that the map has a size, and that painted data is as big as
+    /// the map says. A map too broken to size is an error; the rest is
+    /// put right, and what the user would want to know about is returned.
+    pub fn repair(&mut self) -> Result<Vec<String>, Error> {
+        let mut notes = Vec::new();
+        let grid = &mut self.grid;
+        let sides = 1..=Grid::MAX_SIDE;
+        if !sides.contains(&grid.width) || !sides.contains(&grid.height) {
+            return Err(Error::BadSize(grid.width, grid.height));
+        }
+        if !(grid.cell_size.is_finite() && grid.cell_size > 0.0) {
+            grid.cell_size = CELL_SIZE;
+        }
+        if self.levels.is_empty() {
+            self.levels.push(Level::named(FIRST_LEVEL));
+            notes.push("The map had no levels, so it was given an empty one.".to_owned());
+        }
+        let grid = &self.grid;
+        for level in &mut self.levels {
+            let name = &level.name;
+            if let Some(t) = &mut level.terrain
+                && !t.fits(grid)
+            {
+                let fresh = Terrain::new(grid, std::mem::take(&mut t.slots));
+                t.weights = fresh.weights;
+                t.slots = fresh.slots;
+                t.samples_per_cell = fresh.samples_per_cell;
+                notes.push(format!(
+                    "The ground painted on {name} didn't match the map's size, so it starts again as its first texture."
+                ));
+            }
+            let mut lost = false;
+            if let Some(cave) = &mut level.cave {
+                for mask in [&mut cave.area, &mut cave.entrances] {
+                    lost |= mask.repair();
+                }
+            }
+            if let Some(water) = &mut level.water {
+                lost |= water.area.repair();
+            }
+            if lost {
+                notes.push(format!(
+                    "A painted area on {name} was damaged and starts again empty."
+                ));
+            }
+        }
+        // New elements must never share an id with one that's there.
+        let highest = self.levels.iter().map(Level::highest_id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(highest.saturating_add(1));
+        Ok(notes)
     }
 
     /// Adds the packs the map has come to use to `packs`, so that if one
@@ -906,6 +994,18 @@ impl Document {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
+        Ok(Self::load(bytes)?.0)
+    }
+
+    /// Reads a `.mappie` file's contents, checked and put right as
+    /// [`Document::repair`] does, with what it had to say.
+    pub fn load(bytes: &[u8]) -> Result<(Self, Vec<String>), Error> {
+        let mut doc = Self::parse(bytes)?;
+        let notes = doc.repair()?;
+        Ok((doc, notes))
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, Error> {
         #[derive(Deserialize)]
         struct Probe {
             format: Option<String>,
@@ -934,14 +1034,51 @@ impl Document {
         Self::from_json(&std::fs::read(path)?)
     }
 
-    /// Writes via a temp file + rename so a crash never leaves a half-written map.
+    /// [`Document::open`], with what [`Document::repair`] had to say.
+    pub fn open_with_notes(path: impl AsRef<Path>) -> Result<(Self, Vec<String>), Error> {
+        Self::load(&std::fs::read(path)?)
+    }
+
+    /// Saves the map, never leaving a damaged file: what's written is
+    /// first read back (a number that isn't finite saves as something that
+    /// can't be opened again), and it replaces the old file only once it's
+    /// whole and on disk ([`write_atomically`]).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        let path = path.as_ref();
-        let tmp = path.with_extension("mappie.tmp");
-        std::fs::write(&tmp, self.to_json()?)?;
-        std::fs::rename(&tmp, path)?;
+        let bytes = self.to_json()?;
+        if let Err(Error::Json(e)) = Self::parse(&bytes) {
+            return Err(Error::Unsavable(e));
+        }
+        write_atomically(path.as_ref(), &bytes)?;
         Ok(())
     }
+}
+
+/// What a map's first level is called.
+const FIRST_LEVEL: &str = "Ground";
+
+/// Writes `bytes` to `path` so that a crash, a full disk or a power cut
+/// leaves either the old file or the new one, never part of one: they go
+/// to a temporary file beside it (named for this process, so two Mappies
+/// don't share one), are flushed to disk, and then take the file's place.
+/// Makes the folder if it isn't there.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 mod base64_bytes {
@@ -962,6 +1099,7 @@ mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::area::Mask;
 
     fn object(texture: &str) -> Object {
         Object {
@@ -976,6 +1114,101 @@ mod tests {
             custom_color: None,
             height: Default::default(),
         }
+    }
+
+    fn loaded(
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<(Document, Vec<String>), Error> {
+        let mut doc = Document::new(4, 3);
+        let level = &mut doc.levels[0];
+        level.terrain = Some(Terrain::new(
+            &doc.grid,
+            vec![Some("res://grass.png".into())],
+        ));
+        level.cave = Some(Cave {
+            area: Mask::new(&doc.grid),
+            entrances: Mask::new(&doc.grid),
+            ..Cave::default()
+        });
+        level.objects.push(object("res://chair.png"));
+        let mut json: serde_json::Value = serde_json::from_slice(&doc.to_json().unwrap()).unwrap();
+        change(&mut json);
+        Document::load(json.to_string().as_bytes())
+    }
+
+    #[test]
+    fn a_sound_map_loads_with_nothing_to_say() {
+        let (doc, notes) = loaded(|_| {}).unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+        let level = &doc.levels[0];
+        assert!(level.terrain.as_ref().unwrap().fits(&doc.grid));
+        assert!(level.cave.as_ref().unwrap().area.fits(&doc.grid));
+    }
+
+    #[test]
+    fn a_map_with_no_size_isnt_opened() {
+        for (key, value) in [("width", 0), ("height", 0), ("width", 100_000)] {
+            let got = loaded(|j| j["grid"][key] = value.into());
+            assert!(matches!(got, Err(Error::BadSize(..))), "{key} {value}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_map_is_put_right_as_it_loads() {
+        // No levels at all: everything shows one.
+        let (doc, notes) = loaded(|j| j["levels"] = serde_json::json!([])).unwrap();
+        assert_eq!(doc.levels.len(), 1);
+        assert_eq!(notes.len(), 1);
+
+        // A map made wider by hand: painted data no longer matches it.
+        let (doc, notes) = loaded(|j| j["grid"]["width"] = 5.into()).unwrap();
+        let level = &doc.levels[0];
+        let terrain = level.terrain.as_ref().unwrap();
+        assert!(terrain.fits(&doc.grid));
+        assert_eq!(terrain.slots, [Some("res://grass.png".to_owned())]);
+        // Masks that don't fit are still whole, and are refitted when used.
+        assert!(!level.cave.as_ref().unwrap().area.fits(&doc.grid));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+
+        // A mask that says it's bigger than its samples.
+        let (doc, notes) =
+            loaded(|j| j["levels"][0]["cave"]["area"]["width"] = 4000.into()).unwrap();
+        assert_eq!(doc.levels[0].cave.as_ref().unwrap().area, Mask::default());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+
+        // Terrain with no resolution, and a cell size that isn't one.
+        let (doc, _) = loaded(|j| {
+            j["levels"][0]["terrain"]["samples_per_cell"] = 0.into();
+            j["grid"]["cell_size"] = 0.into();
+        })
+        .unwrap();
+        assert!(doc.levels[0].terrain.as_ref().unwrap().fits(&doc.grid));
+        assert_eq!(doc.grid.cell_size, CELL_SIZE);
+
+        // Ids already handed out are never handed out again.
+        let (doc, _) = loaded(|j| {
+            j["levels"][0]["objects"][0]["id"] = 900.into();
+            j["next_id"] = 1.into();
+        })
+        .unwrap();
+        assert_eq!(doc.next_id, 901);
+    }
+
+    #[test]
+    fn a_map_that_couldnt_be_read_back_isnt_saved() {
+        let dir = std::env::temp_dir().join(format!("mappie-save-{}", std::process::id()));
+        let path = dir.join("map.mappie");
+        let mut doc = Document::new(4, 3);
+        doc.save(&path).unwrap();
+        let good = std::fs::read(&path).unwrap();
+
+        doc.levels[0].objects.push(object("res://chair.png"));
+        doc.levels[0].objects[0].transform.position.x = f32::NAN;
+        assert!(matches!(doc.save(&path), Err(Error::Unsavable(_))));
+        // The file from before is untouched, and nothing is left beside it.
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

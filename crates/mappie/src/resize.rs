@@ -105,7 +105,7 @@ fn picture(ui: &mut egui::Ui, grid: &Grid, m: Margins) {
 }
 
 /// `1 object, 3 walls`.
-fn counted(removes: &std::collections::BTreeMap<Kind, usize>) -> String {
+pub(crate) fn counted(removes: &std::collections::BTreeMap<Kind, usize>) -> String {
     let parts: Vec<String> = removes
         .iter()
         .map(|(kind, &n)| {

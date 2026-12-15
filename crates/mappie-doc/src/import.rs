@@ -9,10 +9,19 @@ use glam::Vec2;
 use crate::*;
 
 /// Converts a parsed Dungeondraft map. Returns the document plus warnings
-/// about anything that couldn't be carried over faithfully.
-pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<String>) {
+/// about anything that couldn't be carried over faithfully. A map with no
+/// size, or one bigger than Mappie's maps go, is an error.
+pub fn import_dungeondraft(
+    map: &dd::DdMap,
+    file_name: &str,
+) -> Result<(Document, Vec<String>), crate::Error> {
     let mut cx = Importer::default();
     let world = &map.world;
+    // Everything below multiplies these together.
+    let sides = 1..=Grid::MAX_SIDE;
+    if !sides.contains(&world.width) || !sides.contains(&world.height) {
+        return Err(crate::Error::BadSize(world.width, world.height));
+    }
 
     let grid = Grid {
         cell_size: CELL_SIZE,
@@ -68,7 +77,7 @@ pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<S
         cx.warn(format!("mod data not imported: {}", mods.join(", ")));
     }
 
-    let doc = Document {
+    let mut doc = Document {
         format: FORMAT_NAME.into(),
         version: FORMAT_VERSION,
         grid,
@@ -96,7 +105,8 @@ pub fn import_dungeondraft(map: &dd::DdMap, file_name: &str) -> (Document, Vec<S
             dungeondraft_build: map.header.creation_build.clone(),
         }),
     };
-    (doc, cx.warnings)
+    cx.warnings.extend(doc.repair()?);
+    Ok((doc, cx.warnings))
 }
 
 /// World keys that are Dungeondraft bookkeeping, not map content.
@@ -462,11 +472,7 @@ impl Importer {
 /// position decides; `wall_distance` only breaks ties (e.g. at corners).
 fn attach_to_wall(wall: &Wall, pos: Vec2, wall_distance: Option<f32>) -> Option<WallAttachment> {
     let n = wall.points.len();
-    let segments = if wall.closed && n > 2 {
-        n
-    } else {
-        n.saturating_sub(1)
-    };
+    let segments = wall.segments();
     let hint = wall_distance.map(|d| d.floor() as isize);
     (0..segments)
         .map(|i| {

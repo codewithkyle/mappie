@@ -73,14 +73,23 @@ impl Elements {
     /// Every element, kind by kind in [`Kind`] order.
     pub fn all(&self) -> Vec<Element> {
         let mut out = Vec::with_capacity(self.len());
-        out.extend(self.tiles.iter().cloned().map(Element::Tiles));
-        out.extend(self.patterns.iter().cloned().map(Element::Pattern));
-        out.extend(self.paths.iter().cloned().map(Element::Path));
-        out.extend(self.objects.iter().cloned().map(Element::Object));
-        out.extend(self.walls.iter().cloned().map(Element::Wall));
-        out.extend(self.portals.iter().cloned().map(Element::Portal));
-        out.extend(self.lights.iter().cloned().map(Element::Light));
+        for kind in Kind::ALL {
+            self.extend_with(kind, &mut out);
+        }
         out
+    }
+
+    /// Adds its elements of `kind` to `out`.
+    fn extend_with(&self, kind: Kind, out: &mut Vec<Element>) {
+        match kind {
+            Kind::Tiles => out.extend(self.tiles.iter().cloned().map(Element::Tiles)),
+            Kind::Pattern => out.extend(self.patterns.iter().cloned().map(Element::Pattern)),
+            Kind::Path => out.extend(self.paths.iter().cloned().map(Element::Path)),
+            Kind::Object => out.extend(self.objects.iter().cloned().map(Element::Object)),
+            Kind::Wall => out.extend(self.walls.iter().cloned().map(Element::Wall)),
+            Kind::Portal => out.extend(self.portals.iter().cloned().map(Element::Portal)),
+            Kind::Light => out.extend(self.lights.iter().cloned().map(Element::Light)),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -301,11 +310,16 @@ impl Clip {
             t.wall = t.wall.and_then(|w| walls.get(&w).copied());
             b.add(Element::Tiles(t));
         }
-        let rest = self.elements.patterns.iter().cloned().map(Element::Pattern);
-        let rest = rest
-            .chain(self.elements.paths.iter().cloned().map(Element::Path))
-            .chain(self.elements.objects.iter().cloned().map(Element::Object))
-            .chain(self.elements.lights.iter().cloned().map(Element::Light));
+        // Everything else refers to nothing, and goes in as it is.
+        let mut rest = Vec::new();
+        for kind in Kind::ALL {
+            match kind {
+                Kind::Wall | Kind::Portal | Kind::Tiles => {}
+                Kind::Pattern | Kind::Path | Kind::Object | Kind::Light => {
+                    self.elements.extend_with(kind, &mut rest);
+                }
+            }
+        }
         for e in rest {
             b.add(land(&e, place, ratio));
         }
@@ -384,7 +398,7 @@ fn extent(e: &Element) -> Vec<Vec2> {
         Element::Pattern(p) => p.outline(),
         Element::Wall(w) => w.points.clone(),
         Element::Path(p) => p.transform.apply_all(&p.points),
-        _ => vec![e.position()],
+        Element::Object(_) | Element::Portal(_) | Element::Light(_) => vec![e.position()],
     }
 }
 

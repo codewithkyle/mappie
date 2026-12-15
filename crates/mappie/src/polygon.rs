@@ -7,6 +7,7 @@
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
 use glam::Vec2;
 
+use crate::line::snapped;
 use crate::select::{HANDLE_GRAB, HANDLE_RADIUS};
 use crate::viewport::View;
 
@@ -16,10 +17,6 @@ pub struct Polygon {
     corners: Vec<Vec2>,
     /// Where a rectangle drag started.
     drag: Option<Vec2>,
-}
-
-fn snapped(p: Vec2, step: Option<f32>) -> Vec2 {
-    step.map_or(p, |s| (p / s).round() * s)
 }
 
 impl Polygon {

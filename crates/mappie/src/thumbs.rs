@@ -16,8 +16,11 @@ const PREVIEW: u32 = 512;
 const PEEK: u32 = 768;
 /// Strips are this many times as wide as they are tall.
 pub const STRIP_ASPECT: u32 = 4;
-/// Thumbnails kept once they scroll out of view, at most.
-const KEEP: usize = 3000;
+/// How much the pictures kept once they're out of view may take up on the
+/// graphics card, in bytes: about 4000 thumbnails, or a hundred of the big
+/// pictures hovering shows. Counting pictures instead let hovering along a
+/// long list hold gigabytes.
+const KEEP_BYTES: usize = 256 << 20;
 
 /// What a picture of an asset is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -230,23 +233,37 @@ impl Thumbnails {
         }
     }
 
-    /// Forgets the longest-unseen thumbnails once there are too many.
+    /// Forgets the longest-unseen pictures once they take up too much.
     fn evict(&mut self) {
-        let ready = |s: &Slot| matches!(s, Slot::Ready { .. });
-        let count = self.slots.values().filter(|s| ready(s)).count();
-        if count <= KEEP {
+        let bytes = |s: &Slot| match s {
+            Slot::Ready { texture, .. } => texture.size().iter().product::<usize>() * 4,
+            Slot::Failed => 0,
+        };
+        let total: usize = self.slots.values().map(bytes).sum();
+        if total <= KEEP_BYTES {
             return;
         }
-        let mut ages: Vec<u64> = self
+        let mut by_age: Vec<(u64, usize)> = self
             .slots
             .values()
             .filter_map(|s| match s {
-                Slot::Ready { used, .. } => Some(*used),
+                Slot::Ready { used, .. } => Some((*used, bytes(s))),
                 Slot::Failed => None,
             })
             .collect();
-        ages.sort_unstable();
-        let cutoff = ages[count - KEEP * 4 / 5].min(self.frame);
+        by_age.sort_unstable();
+        // Down to four fifths, so this isn't every frame's work.
+        let mut over = total - KEEP_BYTES / 5 * 4;
+        let mut cutoff = 0;
+        for (used, size) in by_age {
+            if over == 0 {
+                break;
+            }
+            cutoff = used + 1;
+            over = over.saturating_sub(size);
+        }
+        // What's on show this frame stays, whatever it takes.
+        let cutoff = cutoff.min(self.frame);
         self.slots
             .retain(|_, s| !matches!(s, Slot::Ready { used, .. } if *used < cutoff));
     }
@@ -288,7 +305,10 @@ fn work(shared: &Shared, assets: &AssetLibrary, send: &mpsc::Sender<Loaded>, ctx
                 queue = shared.wake.wait(queue).unwrap();
             }
         };
-        let result = load(assets, &key);
+        // One picture that can't be made mustn't take the worker with it,
+        // nor leave its key marked as being made for ever.
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(assets, &key)));
+        let result = made.unwrap_or_else(|_| Err("the picture couldn't be made".to_owned()));
         if send.send((key.clone(), result)).is_err() {
             return;
         }

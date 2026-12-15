@@ -5,9 +5,9 @@
 
 use glam::Vec2;
 use mappie_doc::edit::{Element, ElementRef, Kind};
-use mappie_doc::{Level, Transform};
+use mappie_doc::{Level, Transform, geom};
 use mappie_render::AlphaMask;
-use mappie_render::mesh::{path_centerline, pattern_outline};
+use mappie_render::mesh::path_centerline;
 
 /// What picking needs to know about a loaded texture.
 #[derive(Clone, Copy)]
@@ -134,7 +134,7 @@ impl Shape<'_> {
                     .cloned()
                     .collect(),
             ),
-            Element::Pattern(p) => Shape::Polygon(vec![pattern_outline(p)]),
+            Element::Pattern(p) => Shape::Polygon(vec![p.outline()]),
             Element::Path(p) => Shape::Line {
                 points: path_centerline(p),
                 closed: p.closed,
@@ -175,9 +175,7 @@ impl Shape<'_> {
                 alpha.is_none_or(|a| a.sample(uv) >= ALPHA_THRESHOLD)
             }
             // Even-odd: inside the outline and no hole.
-            Shape::Polygon(rings) => {
-                rings.iter().filter(|r| point_in_polygon(p, r)).count() % 2 == 1
-            }
+            Shape::Polygon(rings) => geom::in_rings(rings, p),
             Shape::Line {
                 points,
                 closed,
@@ -186,7 +184,8 @@ impl Shape<'_> {
                 let n = points.len();
                 let segments = n.saturating_sub(1) + usize::from(*closed && n > 2);
                 (0..segments).any(|i| {
-                    segment_distance(p, points[i], points[(i + 1) % n]) <= half_width + slop
+                    geom::distance_to_segment(p, points[i], points[(i + 1) % n])
+                        <= half_width + slop
                 })
             }
             Shape::Light { center, .. } => p.distance(*center) <= slop,
@@ -315,24 +314,6 @@ pub fn selection_box(shapes: &[Shape]) -> Option<Quad> {
         _ => {}
     }
     Quad::aabb(shapes.iter().flat_map(Shape::extent))
-}
-
-fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    for i in 0..n {
-        let (a, b) = (poly[i], poly[(i + n - 1) % n]);
-        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
-fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
 }
 
 #[cfg(test)]

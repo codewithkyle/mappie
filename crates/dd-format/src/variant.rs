@@ -49,7 +49,7 @@ impl Default for Color {
 /// Parses Godot's `Color.to_html()` form: `aarrggbb` (or `rrggbb`), optional `#`.
 pub fn parse_color(s: &str) -> Result<Color, Error> {
     let hex = s.trim().trim_start_matches('#');
-    let bad = || Error::Corrupt(format!("bad color {s:?}"));
+    let bad = || Error::Corrupt(format!("bad color {:?}", clip(s)));
     let byte = |i: usize| {
         hex.get(i..i + 2)
             .and_then(|h| u8::from_str_radix(h, 16).ok())
@@ -79,16 +79,33 @@ fn args<'a>(s: &'a str, name: &str) -> Result<impl Iterator<Item = &'a str>, Err
         .strip_prefix(name)
         .and_then(|rest| rest.trim_start().strip_prefix('('))
         .and_then(|rest| rest.strip_suffix(')'))
-        .ok_or_else(|| Error::Corrupt(format!("expected {name}(...), got {:.60?}", s)))?;
+        .ok_or_else(|| Error::Corrupt(format!("expected {name}(...), got {:?}", clip(s))))?;
     let empty = inner.trim().is_empty();
     Ok(inner.split(',').map(str::trim).filter(move |_| !empty))
+}
+
+/// The start of `s`, for error messages: arrays can run to megabytes.
+fn clip(s: &str) -> String {
+    s.chars().take(60).collect()
+}
+
+/// Numbers Rust would parse but no map means: "nan", "inf", "infinity".
+/// A position or size that isn't finite poisons everything worked out
+/// from it.
+fn not_finite(a: &str) -> bool {
+    let a = a.trim_start_matches(['+', '-']);
+    ["nan", "inf", "infinity"]
+        .iter()
+        .any(|n| a.eq_ignore_ascii_case(n))
 }
 
 fn numbers<T: std::str::FromStr>(s: &str, name: &str) -> Result<Vec<T>, Error> {
     args(s, name)?
         .map(|a| {
             a.parse()
-                .map_err(|_| Error::Corrupt(format!("bad number {a:?} in {name}")))
+                .ok()
+                .filter(|_| !not_finite(a))
+                .ok_or_else(|| Error::Corrupt(format!("bad number {:?} in {name}", clip(a))))
         })
         .collect()
 }
@@ -96,7 +113,10 @@ fn numbers<T: std::str::FromStr>(s: &str, name: &str) -> Result<Vec<T>, Error> {
 pub fn parse_vector2(s: &str) -> Result<Vec2, Error> {
     match numbers::<f32>(s, "Vector2")?[..] {
         [x, y] => Ok(Vec2 { x, y }),
-        _ => Err(Error::Corrupt(format!("Vector2 needs 2 components: {s:?}"))),
+        _ => Err(Error::Corrupt(format!(
+            "Vector2 needs 2 components: {:?}",
+            clip(s)
+        ))),
     }
 }
 

@@ -515,10 +515,10 @@ impl App {
         let tool = self.tool;
         let Some(open) = &mut self.doc else { return };
         let level = &open.doc.levels[self.level];
-        let selected: Vec<Element> = open
-            .selection
-            .iter()
-            .filter_map(|&r| level.element(r))
+        let selected: Vec<Element> = level
+            .elements_where(|r| open.selection.contains(&r))
+            .into_iter()
+            .map(|(_, e)| e)
             .collect();
         if selected.is_empty() && tool != Tool::Select {
             return;
@@ -559,7 +559,14 @@ impl App {
         });
         let mut to_points = false;
         let assets = &self.assets;
-        let glow_start = |e: &Element| inspector::glow_start(assets, e);
+        let art_colors = std::cell::RefCell::new(BTreeMap::<String, Option<Color>>::new());
+        let art_color = |texture: &str| {
+            *art_colors
+                .borrow_mut()
+                .entry(texture.to_owned())
+                .or_insert_with(|| inspector::art_color(assets, texture))
+        };
+        let glow_start = |e: &Element| inspector::glow_start(&art_color, e);
         let edited = match selected.as_slice() {
             [] => {
                 ui.weak("Nothing yet. Click something on the map.");
@@ -596,11 +603,7 @@ impl App {
                 for e in many {
                     *counts.entry(e.kind()).or_insert(0) += 1;
                 }
-                let parts: Vec<String> = counts
-                    .iter()
-                    .map(|(k, n)| format!("{n} {}{}", k.name(), if *n == 1 { "" } else { "s" }))
-                    .collect();
-                ui.label(parts.join(", "));
+                ui.label(crate::resize::counted(&counts));
                 inspector::group_ui(ui, many, open.doc.lighting.wall_height, &glow_start)
             }
         };
@@ -718,11 +721,7 @@ impl App {
             theme::form(ui, "lighting", |ui| {
                 ui.label("Ambient")
                     .on_hover_text("The light everywhere, before any lamps");
-                let c = level.ambient_light;
-                let mut rgb = [c.r, c.g, c.b];
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    level.ambient_light = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
-                }
+                theme::color_button(ui, &mut level.ambient_light);
                 ui.end_row();
 
                 ui.label("Brightness");
@@ -822,11 +821,7 @@ impl App {
                     ui.end_row();
 
                     ui.label("Color");
-                    let c = sun.color;
-                    let mut rgb = [c.r, c.g, c.b];
-                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                        sun.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
-                    }
+                    theme::color_button(ui, &mut sun.color);
                     ui.end_row();
 
                     let label = ui
@@ -881,11 +876,7 @@ impl App {
                 ui.end_row();
 
                 ui.label("Sky color");
-                let c = sky.color;
-                let mut rgb = [c.r, c.g, c.b];
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    sky.color = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
-                }
+                theme::color_button(ui, &mut sky.color);
                 ui.end_row();
             });
         });
@@ -962,12 +953,12 @@ impl App {
 
                 ui.label("Shadow tint")
                     .on_hover_text("A colour the dark parts take on; white for none");
-                color_button(ui, &mut look.shadow_tint);
+                theme::color_button(ui, &mut look.shadow_tint);
                 ui.end_row();
 
                 ui.label("Light tint")
                     .on_hover_text("A colour the bright parts take on; white for none");
-                color_button(ui, &mut look.light_tint);
+                theme::color_button(ui, &mut look.light_tint);
                 ui.end_row();
 
                 let label = ui.label("Bloom").on_hover_text(
@@ -1086,8 +1077,13 @@ impl App {
         });
         if *shadow != before {
             open.settings_changed = true;
-            let level = self.level;
-            self.load_level(level);
+            // Shadows are part of the level's meshes; the ground and what
+            // tools are doing are as they were.
+            self.refresh(Changed {
+                geometry: true,
+                lighting: true,
+                ..Changed::default()
+            });
         }
     }
 
@@ -1502,14 +1498,4 @@ fn gathering(ui: &mut egui::Ui) {
         ui.spinner();
         ui.weak("Gathering assets from the packs…");
     });
-}
-
-/// A colour picker for an opaque colour, keeping its alpha.
-fn color_button(ui: &mut egui::Ui, c: &mut Color) -> egui::Response {
-    let mut rgb = [c.r, c.g, c.b];
-    let response = ui.color_edit_button_srgb(&mut rgb);
-    if response.changed() {
-        *c = Color::rgba(rgb[0], rgb[1], rgb[2], c.a);
-    }
-    response
 }

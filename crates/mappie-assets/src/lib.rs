@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use dd_format::{Pck, texture};
 use image::RgbaImage;
@@ -45,6 +46,7 @@ pub struct RecolorOverrides {
 /// least `min_redness`, its saturation is at least `min_saturation`, and its
 /// hue is within `red_tolerance` (in turns) of pure red.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct RecolorRule {
     pub min_redness: f32,
     pub min_saturation: f32,
@@ -82,6 +84,9 @@ pub struct AssetLibrary {
     packs: Vec<Pack>,
     /// Logical texture path -> index into `packs`.
     textures: HashMap<String, usize>,
+    /// [`AssetLibrary::tags`], once asked for: the tag files run to tens
+    /// of megabytes, and every browser wants them.
+    tags: OnceLock<Vec<(String, Vec<String>)>>,
 }
 
 impl AssetLibrary {
@@ -108,6 +113,7 @@ impl AssetLibrary {
             self.textures.entry(tex.to_owned()).or_insert(idx);
         }
         self.packs.push(Pack { pck, meta });
+        self.tags = OnceLock::new();
         Ok(&self.packs[idx])
     }
 
@@ -183,7 +189,12 @@ impl AssetLibrary {
 
     /// The tags packs give their assets, merged across packs by tag name,
     /// with their assets in pack order. Tags list assets of every kind.
-    pub fn tags(&self) -> Vec<(String, Vec<String>)> {
+    /// Read from the packs the first time it's asked for.
+    pub fn tags(&self) -> &[(String, Vec<String>)] {
+        self.tags.get_or_init(|| self.read_tags())
+    }
+
+    fn read_tags(&self) -> Vec<(String, Vec<String>)> {
         let mut tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (idx, pack) in self.packs.iter().enumerate() {
             let Some(entry) = pack
@@ -222,21 +233,37 @@ impl AssetLibrary {
     }
 }
 
-/// What the pack at `path` says about itself, without adding it to anything.
+/// What the pack at `path` says about itself, without adding it to
+/// anything. Packs list their `pack.json` near the start, so this reads
+/// only the first few entries of an index that can hold hundreds of
+/// thousands.
 pub fn pack_meta(path: impl AsRef<Path>) -> Result<Option<PackMeta>, Error> {
-    Ok(read_meta(&Pck::open(path)?))
+    let bytes = Pck::read_first(path, is_pack_json)?;
+    Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()))
 }
+
+/// How deep [`find_packs`] looks: packs are kept a folder or two down,
+/// and a library pointed at a whole drive shouldn't be walked to the end.
+const MAX_PACK_DEPTH: usize = 8;
 
 /// Every `.dungeondraft_pack` in `dir` and the folders inside it, sorted.
 /// Only trouble reading `dir` itself is an error.
 pub fn find_packs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, Error> {
     let mut packs = Vec::new();
-    let mut folders = vec![std::fs::read_dir(dir)?];
-    while let Some(folder) = folders.pop() {
-        for entry in folder.flatten() {
+    let top = std::fs::read_dir(&dir)?;
+    // Folders are opened one at a time, as they're reached: a library with
+    // a thousand subfolders would otherwise hold a thousand open at once.
+    let mut folders = vec![(dir.as_ref().to_path_buf(), 0, Some(top))];
+    while let Some((folder, depth, opened)) = folders.pop() {
+        let Some(entries) = opened.or_else(|| std::fs::read_dir(&folder).ok()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                folders.extend(std::fs::read_dir(&path));
+                if depth < MAX_PACK_DEPTH {
+                    folders.push((path, depth + 1, None));
+                }
             } else if path.extension().is_some_and(|e| e == "dungeondraft_pack") {
                 packs.push(path);
             }
@@ -369,13 +396,14 @@ fn strip_trailing_commas(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Asset packs keep their metadata at `res://packs/<id>/pack.json`.
+fn is_pack_json(path: &str) -> bool {
+    path.strip_prefix("res://packs/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(_, file)| file == "pack.json")
+}
+
 fn read_meta(pck: &Pck) -> Option<PackMeta> {
-    let entry = pck.entries().iter().find(|e| {
-        e.path
-            .strip_prefix("res://packs/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, file)| file == "pack.json")
-    })?;
+    let entry = pck.entries().iter().find(|e| is_pack_json(&e.path))?;
     let bytes = pck.read_entry(entry).ok()?;
     serde_json::from_slice(&bytes).ok()
 }

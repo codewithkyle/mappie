@@ -518,6 +518,13 @@ impl App {
             settings_changed: false,
         });
         self.pasting = None;
+        {
+            // The last map's textures would otherwise stay loaded for as
+            // long as Mappie's open, every map adding its own.
+            let mut renderer = self.render_state.renderer.write();
+            let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+            r.forget_textures();
+        }
         self.load_level(0);
         self.viewport.fit_pending = true;
         self.error = None;
@@ -546,16 +553,25 @@ impl App {
         }
     }
 
-    pub(crate) fn load_level(&mut self, index: usize) {
+    /// Abandons whatever a drawing tool is partway through: a shape with
+    /// some of its corners placed, a drag that's begun. Left alone, it
+    /// would finish itself the next time its tool is used.
+    pub(crate) fn cancel_drawing(&mut self) {
         self.room.cancel();
         self.walls.cancel();
         self.paths.cancel();
         self.patterns.cancel();
         self.lights.cancel();
-        self.terrain.forget();
         self.caves.cancel();
         self.water.cancel();
+    }
+
+    pub(crate) fn load_level(&mut self, index: usize) {
+        self.cancel_drawing();
+        self.terrain.forget();
         self.objects.forget();
+        // Its drag holds places in the level that was showing.
+        self.select.forget();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
             open.selection.clear();
@@ -706,6 +722,11 @@ impl App {
 
     /// Saves in place if the map is already a .mappie file. Returns whether it saved.
     pub(crate) fn save(&mut self) -> bool {
+        // Partway through a drag the map holds a preview that Esc would
+        // take back; the file shouldn't keep it.
+        if self.is_busy() {
+            return false;
+        }
         let Some(open) = &self.doc else { return false };
         match open
             .path
@@ -719,6 +740,9 @@ impl App {
 
     /// Returns whether it saved.
     pub(crate) fn save_as(&mut self) -> bool {
+        if self.is_busy() {
+            return false;
+        }
         let Some(open) = &self.doc else { return false };
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Mappie map", &["mappie"])
@@ -727,7 +751,7 @@ impl App {
         else {
             return false;
         };
-        self.save_to(path)
+        self.save_to(as_mappie_file(path))
     }
 
     pub(crate) fn save_to(&mut self, path: PathBuf) -> bool {
@@ -961,6 +985,11 @@ impl App {
 
     /// Does `action`, first asking about unsaved changes if there are any.
     pub(crate) fn request(&mut self, ctx: &egui::Context, action: Pending) {
+        // Partway through a drag the map holds a preview, not a state to
+        // save or to leave.
+        if self.is_busy() {
+            return;
+        }
         if self.is_dirty() {
             self.confirm = Some(action);
         } else {
@@ -1028,10 +1057,16 @@ impl App {
 
     /// Takes in the catalogs once the background job has made them.
     fn collect_catalogs(&mut self) {
-        if let Some(job) = self.catalog_job.take_if(|j| j.is_finished())
-            && let Ok(catalogs) = job.join()
-        {
-            self.set_catalogs(catalogs);
+        let Some(job) = self.catalog_job.take_if(|j| j.is_finished()) else {
+            return;
+        };
+        match job.join() {
+            Ok(catalogs) => self.set_catalogs(catalogs),
+            // Empty lists rather than a wait that never ends.
+            Err(_) => {
+                self.set_catalogs(Catalogs::default());
+                self.error = Some("Listing the packs' assets failed unexpectedly.".to_owned());
+            }
         }
     }
 
@@ -1100,10 +1135,7 @@ impl App {
         if self.is_busy() {
             return;
         }
-        self.room.cancel();
-        self.lights.cancel();
-        self.caves.cancel();
-        self.water.cancel();
+        self.cancel_drawing();
         self.pasting = None;
         if tool == Tool::Prefab && self.tool != Tool::Prefab {
             self.scan_prefabs();
@@ -1479,6 +1511,18 @@ pub(crate) fn describe_pack(assets: &AssetLibrary, id: &str) -> Option<PackRef> 
     })
 }
 
+/// `path` with `.mappie` on the end if it isn't there: a name typed into
+/// the save dialog without it would be a map that Open doesn't list and
+/// that Save asks where to put every time.
+fn as_mappie_file(path: PathBuf) -> PathBuf {
+    if path.extension().is_some_and(|e| e == "mappie") {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(".mappie");
+    name.into()
+}
+
 /// What a map is called until it's saved.
 const UNTITLED: &str = "Untitled";
 
@@ -1492,9 +1536,9 @@ fn open_document(path: &Path) -> Result<(Document, Vec<String>)> {
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        Ok(mappie_doc::import_dungeondraft(&dd, &name))
+        mappie_doc::import_dungeondraft(&dd, &name)
+            .with_context(|| format!("reading {}", path.display()))
     } else {
-        let doc = Document::open(path).with_context(|| format!("reading {}", path.display()))?;
-        Ok((doc, Vec::new()))
+        Document::open_with_notes(path).with_context(|| format!("reading {}", path.display()))
     }
 }

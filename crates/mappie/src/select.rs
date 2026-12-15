@@ -90,14 +90,7 @@ impl Target<'_> {
     /// and the portals set in those and other selected walls.
     fn selected(&self) -> Vec<(usize, Element)> {
         let level = self.level();
-        let mut out: Vec<(usize, Element)> = self
-            .selection
-            .iter()
-            .filter_map(|&r| {
-                let i = level.index_of(r)?;
-                Some((i, level.element_at(r.kind, i)?))
-            })
-            .collect();
+        let mut out = level.elements_where(|r| self.selection.contains(&r));
         let mut walls: BTreeSet<ElementId> = self
             .selection
             .iter()
@@ -366,23 +359,30 @@ impl Target<'_> {
     /// or that already go along with something selected (doors in a
     /// selected wall or room).
     pub fn prune(&mut self, filter: Filter) {
+        if self.selection.is_empty() {
+            return;
+        }
         let level = &self.doc.levels[self.level];
-        let walls: BTreeSet<ElementId> = self
-            .selection
+        let found = level.elements_where(|r| self.selection.contains(&r));
+        let walls: BTreeSet<ElementId> = found
             .iter()
-            .filter_map(|&r| match level.element(r)? {
+            .filter_map(|(_, e)| match e {
                 Element::Wall(w) => Some(w.id),
                 Element::Tiles(t) => t.wall,
                 _ => None,
             })
             .collect();
-        self.selection.retain(|&r| {
-            filter.allows(r.kind)
-                && level.element(r).is_some_and(|e| match e {
-                    Element::Portal(p) => !p.wall.is_some_and(|at| walls.contains(&at.wall)),
-                    _ => true,
-                })
-        });
+        *self.selection = found
+            .iter()
+            .filter(|(_, e)| {
+                filter.allows(e.kind())
+                    && match e {
+                        Element::Portal(p) => !p.wall.is_some_and(|at| walls.contains(&at.wall)),
+                        _ => true,
+                    }
+            })
+            .map(|(_, e)| e.reference())
+            .collect();
     }
 }
 
@@ -440,6 +440,21 @@ struct Gesture {
     current: Vec2,
     /// The selection as it was when the gesture began.
     start: Vec<(usize, Element)>,
+    /// What the preview on show was made from, so a frame that would make
+    /// the same one again (the pointer held still, or moving within a
+    /// snap step) rebuilds nothing.
+    shown: Option<Shown>,
+    /// For an Alt-drag, which drags copies: what was selected before they
+    /// were made. The copies are the history's last step, and the drag
+    /// becomes part of it, so one undo takes back both.
+    copied_from: Option<Selection>,
+}
+
+#[derive(PartialEq)]
+enum Shown {
+    /// The pointer's place, and whether it was snapping.
+    At(Vec2, bool),
+    By(Similarity),
 }
 
 pub struct SelectTool {
@@ -477,6 +492,15 @@ impl SelectTool {
         self.points
     }
 
+    /// Drops whatever it's partway through without putting anything back,
+    /// for when the map it was working on is replaced by another.
+    pub fn forget(&mut self) {
+        self.gesture = None;
+        self.points = None;
+        self.point = None;
+        self.hovered = None;
+    }
+
     /// Starts or stops editing `r`'s points.
     pub fn edit_points(&mut self, r: Option<ElementRef>) {
         self.points = r.filter(|r| points::editable(r.kind));
@@ -507,6 +531,10 @@ impl SelectTool {
         let level = &mut t.doc.levels[t.level];
         for (i, e) in g.start {
             level.replace(i, e);
+        }
+        if let Some(originals) = g.copied_from {
+            t.history.retract(t.doc);
+            *t.selection = originals;
         }
         Changed::EDIT
     }
@@ -627,6 +655,7 @@ impl SelectTool {
             let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(origin) = origin {
                 let start = world(origin);
+                let mut copied_from = None;
                 let kind = match (vertex_at(t, origin), handle_at(origin).zip(box_now)) {
                     (Some(vertex), _) => {
                         self.point = Some(vertex);
@@ -648,8 +677,9 @@ impl SelectTool {
                         }
                     }
                     (None, None) => {
-                        let (kind, c) = grab(t, &hits_at(t, start), start, modifiers);
+                        let (kind, c, originals) = grab(t, &hits_at(t, start), start, modifiers);
                         changed.merge(c);
+                        copied_from = originals;
                         kind
                     }
                 };
@@ -669,6 +699,8 @@ impl SelectTool {
                     press: start,
                     current: start,
                     start: affected,
+                    shown: None,
+                    copied_from,
                 });
                 if let Some(p) = pointer {
                     changed.merge(self.update(t, world(p), modifiers, cell));
@@ -832,6 +864,11 @@ impl SelectTool {
         let s = match g.kind {
             GestureKind::Marquee { .. } => return Changed::default(),
             GestureKind::Slide { offset } => {
+                let now = Shown::At(p, snap);
+                if g.shown.as_ref() == Some(&now) {
+                    return Changed::default();
+                }
+                g.shown = Some(now);
                 let level = &mut t.doc.levels[t.level];
                 if let [(i, Element::Portal(door))] = g.start.as_slice() {
                     let search = Search {
@@ -867,6 +904,11 @@ impl SelectTool {
                     let step = cell * 0.5;
                     to = (to / step).round() * step;
                 }
+                let now = Shown::At(to, snap);
+                if g.shown.as_ref() == Some(&now) {
+                    return Changed::default();
+                }
+                g.shown = Some(now);
                 let level = &mut t.doc.levels[t.level];
                 for (i, e) in &g.start {
                     level.replace(*i, e.clone());
@@ -915,6 +957,10 @@ impl SelectTool {
                 }
             }
         };
+        if g.shown.as_ref() == Some(&Shown::By(s)) {
+            return Changed::default();
+        }
+        g.shown = Some(Shown::By(s));
         let level = &mut t.doc.levels[t.level];
         for (i, e) in &g.start {
             level.replace(*i, e.transformed(&s));
@@ -951,7 +997,19 @@ impl SelectTool {
             b.modified_from(e);
         }
         let edit = b.finish();
-        let mut changed = t.commit(edit);
+        let mut changed = match g.copied_from {
+            None => t.commit(edit),
+            // Copies dragged nowhere would sit unseen on their originals.
+            Some(originals) if edit.is_empty() => {
+                t.history.retract(t.doc);
+                *t.selection = originals;
+                return Changed::EDIT;
+            }
+            Some(_) => {
+                t.history.amend(edit);
+                Changed::EDIT
+            }
+        };
         changed.geometry = false;
         changed
     }
@@ -1243,8 +1301,9 @@ fn grab(
     hits: &[ElementRef],
     press: Vec2,
     modifiers: Modifiers,
-) -> (GestureKind, Changed) {
+) -> (GestureKind, Changed, Option<Selection>) {
     let mut changed = Changed::default();
+    let mut copied_from = None;
     let grabbed = hits
         .iter()
         .find(|r| t.selection.contains(r))
@@ -1259,6 +1318,7 @@ fn grab(
                 additive: modifiers.shift,
             },
             changed,
+            None,
         );
     };
     if !t.selection.contains(&grabbed) {
@@ -1278,12 +1338,17 @@ fn grab(
                 offset: door.transform.position - press,
             },
             changed,
+            None,
         );
     }
     // Alt-drag drags a copy, leaving the original behind.
     if modifiers.alt {
         let originals: Vec<ElementRef> = t.selection.iter().copied().collect();
+        let before = t.history.state();
         changed.merge(t.duplicate(Vec2::ZERO));
+        if t.history.state() != before {
+            copied_from = Some(originals.iter().copied().collect());
+        }
         // Copies get increasing ids in the originals' stacking order, so
         // match the grabbed one up by its rank.
         let mut by_stack = originals.clone();
@@ -1311,7 +1376,7 @@ fn grab(
             cell * 0.5,
         ),
     };
-    (GestureKind::Move { anchor, step }, changed)
+    (GestureKind::Move { anchor, step }, changed, copied_from)
 }
 
 /// Where `v` is, if it still exists.
@@ -1695,12 +1760,12 @@ mod tests {
     #[test]
     fn dragging_unselected_ground_box_selects() {
         let (_, selection) = with_selected(WALL, |t| {
-            let (kind, _) = grab(t, &[ROOM], Vec2::ONE, Modifiers::NONE);
+            let (kind, _, _) = grab(t, &[ROOM], Vec2::ONE, Modifiers::NONE);
             assert!(matches!(kind, GestureKind::Marquee { additive: false }));
             assert!(t.selection.is_empty());
 
             t.selection.insert(ROOM);
-            let (kind, _) = grab(t, &[ROOM], Vec2::ONE, Modifiers::NONE);
+            let (kind, _, _) = grab(t, &[ROOM], Vec2::ONE, Modifiers::NONE);
             assert!(matches!(kind, GestureKind::Move { .. }));
         });
         assert_eq!(selection, Selection::from([ROOM]));

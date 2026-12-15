@@ -103,13 +103,7 @@ impl Margins {
         let patterns = level
             .patterns
             .iter()
-            .filter(|p| {
-                let shape = Transform {
-                    rotation: p.shape_rotation,
-                    ..p.transform
-                };
-                !area.overlaps(&shape.apply_all(&p.points))
-            })
+            .filter(|p| !area.overlaps(&p.outline()))
             .map(|p| at(Kind::Pattern, p.id));
         let paths = level
             .paths
@@ -176,44 +170,57 @@ impl Area {
 
 fn remove(level: &mut Level, gone: &HashSet<ElementRef>) {
     let kept = |kind, id| !gone.contains(&ElementRef { kind, id });
-    level.tiles.retain(|e| kept(Kind::Tiles, e.id));
-    level.patterns.retain(|e| kept(Kind::Pattern, e.id));
-    level.paths.retain(|e| kept(Kind::Path, e.id));
-    level.objects.retain(|e| kept(Kind::Object, e.id));
-    level.walls.retain(|e| kept(Kind::Wall, e.id));
-    level.portals.retain(|e| kept(Kind::Portal, e.id));
-    level.lights.retain(|e| kept(Kind::Light, e.id));
+    // Kind by kind, here and in `shift`, so a new kind can't be left out.
+    for kind in Kind::ALL {
+        match kind {
+            Kind::Tiles => level.tiles.retain(|e| kept(kind, e.id)),
+            Kind::Pattern => level.patterns.retain(|e| kept(kind, e.id)),
+            Kind::Path => level.paths.retain(|e| kept(kind, e.id)),
+            Kind::Object => level.objects.retain(|e| kept(kind, e.id)),
+            Kind::Wall => level.walls.retain(|e| kept(kind, e.id)),
+            Kind::Portal => level.portals.retain(|e| kept(kind, e.id)),
+            Kind::Light => level.lights.retain(|e| kept(kind, e.id)),
+        }
+    }
     for t in &mut level.tiles {
         t.wall = t.wall.filter(|&w| kept(Kind::Wall, w));
     }
 }
 
 fn shift(level: &mut Level, by: Vec2) {
-    for t in &mut level.tiles {
-        for p in t.outline.iter_mut().chain(t.holes.iter_mut().flatten()) {
-            *p += by;
+    for kind in Kind::ALL {
+        match kind {
+            Kind::Tiles => {
+                for t in &mut level.tiles {
+                    for p in t.outline.iter_mut().chain(t.holes.iter_mut().flatten()) {
+                        *p += by;
+                    }
+                    t.origin += by;
+                }
+            }
+            Kind::Wall => {
+                for p in level.walls.iter_mut().flat_map(|w| &mut w.points) {
+                    *p += by;
+                }
+            }
+            Kind::Pattern => level
+                .patterns
+                .iter_mut()
+                .for_each(|p| p.transform.position += by),
+            Kind::Path => level
+                .paths
+                .iter_mut()
+                .for_each(|p| p.transform.position += by),
+            Kind::Object => level
+                .objects
+                .iter_mut()
+                .for_each(|o| o.transform.position += by),
+            Kind::Portal => level
+                .portals
+                .iter_mut()
+                .for_each(|p| p.transform.position += by),
+            Kind::Light => level.lights.iter_mut().for_each(|l| l.position += by),
         }
-        t.origin += by;
-    }
-    for w in &mut level.walls {
-        for p in &mut w.points {
-            *p += by;
-        }
-    }
-    for p in &mut level.patterns {
-        p.transform.position += by;
-    }
-    for p in &mut level.paths {
-        p.transform.position += by;
-    }
-    for o in &mut level.objects {
-        o.transform.position += by;
-    }
-    for p in &mut level.portals {
-        p.transform.position += by;
-    }
-    for l in &mut level.lights {
-        l.position += by;
     }
 }
 
@@ -229,7 +236,7 @@ impl Transform {
 }
 
 /// What's needed to take a resize back or do it again. Levels are kept whole
-/// because a resize touches everything on them.
+/// because a resize touches everything on them that has a place.
 #[derive(Debug, Clone)]
 pub struct Resize {
     margins: Margins,
@@ -239,7 +246,23 @@ pub struct Resize {
 
 impl Resize {
     pub(crate) fn undo(&self, doc: &mut Document) {
-        doc.levels = self.levels.clone();
+        for (level, was) in doc.levels.iter_mut().zip(&self.levels) {
+            // What has no place on the map isn't the resize's to put back:
+            // light and look settings aren't undo steps, so they stay as
+            // they are now rather than as they were when the map was resized.
+            let now = std::mem::take(level);
+            *level = Level {
+                id: now.id,
+                name: now.name,
+                ambient_light: now.ambient_light,
+                layers: now.layers,
+                sun: now.sun,
+                sky: now.sky,
+                look: now.look,
+                unmodeled: now.unmodeled,
+                ..was.clone()
+            };
+        }
         doc.grid.width = self.size.x;
         doc.grid.height = self.size.y;
     }

@@ -1,6 +1,6 @@
 //! Command-line tool for inspecting Dungeondraft packs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -87,6 +87,26 @@ enum Command {
         /// Which level, counting from 0.
         #[arg(long, default_value_t = 0)]
         level: usize,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+        #[command(flatten)]
+        lighting: LightingArgs,
+    },
+    /// Time a map's lighting bake, geometry rebuild and frame, to compare
+    /// before and after a change.
+    Bench {
+        map: PathBuf,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        /// How many times each is measured; the best and the median are shown.
+        #[arg(long, default_value_t = 5)]
+        runs: u32,
+        /// Don't load textures, so only the map's shapes are timed.
+        #[arg(long)]
+        no_textures: bool,
         #[arg(long, default_value = "dd/Dungeondraft.pck")]
         dd: PathBuf,
         #[arg(long, default_value = "samples")]
@@ -185,12 +205,21 @@ fn main() -> Result<()> {
             };
             export_vtt(&map, &out, &options, grid, level, &dd, &packs, &lighting)?
         }
+        Command::Bench {
+            map,
+            level,
+            runs,
+            no_textures,
+            dd,
+            packs,
+            lighting,
+        } => bench(&map, level, runs, no_textures, &dd, &packs, &lighting)?,
         Command::Import { map, out } => {
             let dd = DdMap::open(&map).with_context(|| format!("parsing {}", map.display()))?;
             let name = map
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            let (doc, warnings) = mappie_doc::import_dungeondraft(&dd, &name);
+            let (doc, warnings) = mappie_doc::import_dungeondraft(&dd, &name)?;
             for w in &warnings {
                 eprintln!("warning: {w}");
             }
@@ -321,10 +350,101 @@ fn check_map(path: &PathBuf, packs: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Times what editing a map costs: the lighting bake, rebuilding its
+/// geometry, and drawing a frame.
+fn bench(
+    map: &PathBuf,
+    level: usize,
+    runs: u32,
+    no_textures: bool,
+    dd: &Path,
+    packs: &Path,
+    lighting: &LightingArgs,
+) -> Result<()> {
+    let mut doc = load_doc(map)?;
+    lighting.apply(&mut doc).map_err(|e| anyhow::anyhow!(e))?;
+    if level >= doc.levels.len() {
+        anyhow::bail!("the map has {} level(s)", doc.levels.len());
+    }
+    let assets = if no_textures {
+        mappie_assets::AssetLibrary::new()
+    } else {
+        open_assets(dd, packs)?
+    };
+    let mut headless = mappie_render::headless::Headless::new().map_err(anyhow::Error::msg)?;
+    let report = headless.load_level(&doc, level, &assets);
+    println!(
+        "{} textures ({} failed) loaded in {:.2?}",
+        report.textures,
+        report.failed.len(),
+        report.elapsed
+    );
+    let runs = runs.max(1);
+    let show = |what: &str, mut times: Vec<std::time::Duration>| {
+        times.sort();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        println!(
+            "{what:<18} best {:6.2} ms   median {:6.2} ms",
+            ms(times[0]),
+            ms(times[times.len() / 2])
+        );
+    };
+    // The first of each warms up pipelines and caches.
+    headless.time_relights(&doc, level, &assets, 2);
+    show(
+        "lighting bake",
+        (0..runs)
+            .map(|_| headless.time_relights(&doc, level, &assets, 20))
+            .collect(),
+    );
+    show(
+        "geometry rebuild",
+        (0..runs)
+            .map(|_| headless.time_rebuilds(&doc, level, &assets, 20))
+            .collect(),
+    );
+    let camera = mappie_render::Camera {
+        center: doc.grid.world_size() * 0.5,
+        zoom: 1920.0 / doc.grid.world_size().x.max(1.0),
+    };
+    let view = mappie_render::ViewOptions {
+        show_grid: true,
+        show_lighting: true,
+        time: 0.0,
+    };
+    let size = glam::UVec2::new(1920, 1080);
+    headless.render(&camera, size, &view);
+    show(
+        "1080p frame",
+        (0..runs.max(10))
+            .map(|_| {
+                let start = Instant::now();
+                headless.render(&camera, size, &view);
+                start.elapsed()
+            })
+            .collect(),
+    );
+    Ok(())
+}
+
+/// Dungeondraft's own assets and every pack in `packs`, warning about
+/// packs that can't be read.
+fn open_assets(
+    dd: &std::path::Path,
+    packs: &std::path::Path,
+) -> Result<mappie_assets::AssetLibrary> {
+    let mut assets = mappie_assets::AssetLibrary::new();
+    assets.add_pack(dd)?;
+    for (path, e) in assets.add_pack_dir(packs)? {
+        eprintln!("warning: {}: {e}", path.display());
+    }
+    Ok(assets)
+}
+
 fn load_doc(path: &PathBuf) -> Result<mappie_doc::Document> {
     if path.extension().is_some_and(|e| e == "dungeondraft_map") {
         let dd = DdMap::open(path).with_context(|| format!("parsing {}", path.display()))?;
-        Ok(mappie_doc::import_dungeondraft(&dd, "").0)
+        Ok(mappie_doc::import_dungeondraft(&dd, "")?.0)
     } else {
         Ok(mappie_doc::Document::open(path)?)
     }
@@ -492,8 +612,8 @@ fn export_vtt(
     options: &mappie_render::vtt::Options,
     grid: bool,
     level: usize,
-    dd: &PathBuf,
-    packs: &PathBuf,
+    dd: &Path,
+    packs: &Path,
     lighting: &LightingArgs,
 ) -> Result<()> {
     use mappie_render::vtt;
@@ -502,11 +622,7 @@ fn export_vtt(
     let Some(lvl) = doc.levels.get(level) else {
         anyhow::bail!("the map has {} level(s)", doc.levels.len());
     };
-    let mut assets = mappie_assets::AssetLibrary::new();
-    assets.add_pack(dd)?;
-    for (path, e) in assets.add_pack_dir(packs)? {
-        eprintln!("warning: {}: {e}", path.display());
-    }
+    let assets = open_assets(dd, packs)?;
     let size = glam::UVec2::new(doc.grid.width, doc.grid.height) * options.pixels_per_grid;
     if size.max_element() > vtt::MAX_WEBP_SIDE {
         anyhow::bail!(
@@ -588,19 +704,15 @@ fn render(
     out: &PathBuf,
     width: u32,
     cells: Option<&[f32]>,
-    dd: &PathBuf,
-    packs: &PathBuf,
+    dd: &Path,
+    packs: &Path,
     grid: bool,
     lighting: &LightingArgs,
 ) -> Result<()> {
     use glam::Vec2;
     let mut doc = load_doc(map)?;
     lighting.apply(&mut doc).map_err(|e| anyhow::anyhow!(e))?;
-    let mut assets = mappie_assets::AssetLibrary::new();
-    assets.add_pack(dd)?;
-    for (path, e) in assets.add_pack_dir(packs)? {
-        eprintln!("warning: {}: {e}", path.display());
-    }
+    let assets = open_assets(dd, packs)?;
 
     let cell = doc.grid.cell_size;
     let (origin, size) = match cells {

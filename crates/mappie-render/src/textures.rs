@@ -88,7 +88,8 @@ pub struct PreparedTexture {
 pub struct TextureCache {
     pub layout: wgpu::BindGroupLayout,
     samplers: [wgpu::Sampler; 3],
-    textures: HashMap<(TextureKind, String), GpuTexture>,
+    /// By kind, then asset path, so a lookup borrows the path.
+    textures: HashMap<TextureKind, HashMap<String, GpuTexture>>,
     /// Magenta checker for assets that couldn't be found or decoded.
     pub missing: GpuTexture,
     /// Mid-gray, for unused slots.
@@ -199,12 +200,7 @@ impl TextureCache {
                 .flatten()
                 .map(|(_, t)| t);
         }
-        self.textures.get(&(kind, path.to_owned()))
-    }
-
-    /// The texture for `path`, or the missing-texture checker.
-    pub fn get_or_missing(&self, kind: TextureKind, path: &str) -> &GpuTexture {
-        self.get(kind, path).unwrap_or(&self.missing)
+        self.textures.get(&kind)?.get(path)
     }
 
     pub fn size(&self, kind: TextureKind, path: &str) -> Option<UVec2> {
@@ -214,16 +210,16 @@ impl TextureCache {
     /// Drops shadow textures baked with a different blur than `keep`.
     pub fn retain_shadows(&mut self, keep: TextureKind) {
         self.textures
-            .retain(|(kind, _), _| !matches!(kind, TextureKind::Shadow(_)) || *kind == keep);
+            .retain(|kind, _| !matches!(kind, TextureKind::Shadow(_)) || *kind == keep);
     }
 
-    /// Loads every path not already cached. Decoding runs on all cores.
-    /// Returns the paths that failed, with the reason.
     /// Lets go of every loaded texture, so the next load reads them afresh.
     pub fn clear(&mut self) {
         self.textures.clear();
     }
 
+    /// Loads every path not already cached. Decoding runs on all cores.
+    /// Returns the paths that failed, with the reason.
     pub fn load_all<'a>(
         &mut self,
         device: &wgpu::Device,
@@ -237,38 +233,54 @@ impl TextureCache {
             .filter(|p| self.get(kind, p).is_none())
             .collect();
         let max_dim = device.limits().max_texture_dimension_2d;
-
-        let next = AtomicUsize::new(0);
-        let results = Mutex::new(Vec::with_capacity(todo.len()));
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&path) = todo.get(i) else { break };
-                        let result = assets
-                            .load_image(path)
-                            .map(|img| prepare(img, max_dim, kind))
-                            .map_err(|e| e.to_string());
-                        results.lock().unwrap().push((path, result));
-                    }
-                });
-            }
+        let results = in_parallel(&todo, |&path| {
+            assets
+                .load_image(path)
+                .map(|img| prepare(img, max_dim, kind))
+                .map_err(|e| e.to_string())
         });
 
         let mut failures = Vec::new();
-        for (path, result) in results.into_inner().unwrap() {
+        for (path, result) in todo.into_iter().zip(results) {
             match result {
                 Ok(prepared) => {
                     let tex = upload(device, queue, &self.layout, &self.samplers, path, &prepared);
-                    self.textures.insert((kind, path.to_owned()), tex);
+                    self.textures
+                        .entry(kind)
+                        .or_default()
+                        .insert(path.to_owned(), tex);
                 }
                 Err(e) => failures.push((path.to_owned(), e)),
             }
         }
         failures
     }
+}
+
+/// `f` of each item, on every core, in order. Nothing to do starts no
+/// threads, so asking for what's already loaded costs next to nothing.
+pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(items.len()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let result = f(item);
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((i, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    results.sort_unstable_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, r)| r).collect()
 }
 
 fn create_sampler(device: &wgpu::Device, wrap: Wrap) -> wgpu::Sampler {

@@ -23,7 +23,11 @@ pub struct Vertex {
 
 /// Whether `kind` has points to edit.
 pub fn editable(kind: Kind) -> bool {
-    matches!(kind, Kind::Tiles | Kind::Pattern | Kind::Wall | Kind::Path)
+    // Spelt out kind by kind, here and below, so a new kind has to say.
+    match kind {
+        Kind::Tiles | Kind::Pattern | Kind::Wall | Kind::Path => true,
+        Kind::Object | Kind::Portal | Kind::Light => false,
+    }
 }
 
 /// An element's point rings in world space, and whether each closes back
@@ -37,7 +41,7 @@ pub fn rings(e: &Element) -> Vec<(Vec<Vec2>, bool)> {
         Element::Pattern(p) => vec![(p.outline(), true)],
         Element::Wall(w) => vec![(w.points.clone(), w.closed)],
         Element::Path(p) => vec![(p.transform.apply_all(&p.points), p.closed)],
-        _ => Vec::new(),
+        Element::Object(_) | Element::Portal(_) | Element::Light(_) => Vec::new(),
     }
 }
 
@@ -49,7 +53,7 @@ fn rings_mut(e: &mut Element) -> Vec<&mut Vec<Vec2>> {
         Element::Pattern(p) => vec![&mut p.points],
         Element::Wall(w) => vec![&mut w.points],
         Element::Path(p) => vec![&mut p.points],
-        _ => Vec::new(),
+        Element::Object(_) | Element::Portal(_) | Element::Light(_) => Vec::new(),
     }
 }
 
@@ -246,13 +250,7 @@ fn seat_portals(level: &Level, mut out: Vec<Element>) -> Vec<Element> {
 
 /// The ends of segment `i` of `w`.
 pub(crate) fn segment(w: &Wall, i: usize) -> Option<(Vec2, Vec2)> {
-    let n = w.points.len();
-    let segments = if w.closed && n > 2 {
-        n
-    } else {
-        n.saturating_sub(1)
-    };
-    (i < segments).then(|| (w.points[i], w.points[(i + 1) % n]))
+    (i < w.segments()).then(|| (w.points[i], w.points[(i + 1) % w.points.len()]))
 }
 
 /// Moves `p` with its wall going from `old` to `new`. If the wall kept
