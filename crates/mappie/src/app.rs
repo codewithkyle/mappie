@@ -550,7 +550,7 @@ impl App {
         }
     }
 
-    /// Keeps which of the Global page's groups are open for next time.
+    /// Keeps which groups of settings are open for next time.
     pub(crate) fn keep_groups(&mut self, ctx: &egui::Context) {
         let changes = theme::take_fold_changes(ctx);
         if changes.is_empty() {

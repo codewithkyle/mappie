@@ -338,7 +338,10 @@ fn group_toggle_walls() {
     assert!(selection(&h).iter().all(|r| r.kind == Kind::Wall));
     shot(&mut h, "5-walls-selected");
 
-    // Their shared dropdown sets what every one blocks, as one step.
+    // Their shared dropdown sets what every one blocks, as one step. It's
+    // folded away until it's wanted.
+    assert!(h.query_by_label("Blocks").is_none());
+    fold(&mut h, crate::inspector::BLOCKING);
     h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
     h.run_steps(2);
     h.get_by_label("Nothing").click();
@@ -1062,6 +1065,8 @@ fn terrain_tool_paints_and_undoes() {
     assert_eq!(slots(&h), start_slots);
 
     // Terrain can be switched off, and painting then does nothing.
+    assert!(h.query_by_label("Terrain on").is_none(), "folded away");
+    fold(&mut h, crate::terrain::TERRAIN);
     h.get_by_label("Terrain on").click();
     h.run_steps(3);
     let enabled = |h: &Harness<App>| {
@@ -1628,6 +1633,8 @@ fn q_and_the_button_reroll_the_object_to_place() {
     key(&mut h, Modifiers::NONE, Key::Q);
     let second = roll(&h);
     assert_ne!(first, second, "Q rolls again");
+    assert!(h.query_by_label("Re-roll").is_none(), "folded away");
+    fold(&mut h, crate::objects::VARIATION);
     h.get_by_label("Re-roll").click();
     h.run_steps(2);
     assert_ne!(roll(&h), second, "so does the button");
@@ -1810,7 +1817,7 @@ fn button(h: &mut Harness<App>, name: &str) {
     h.run_steps(3);
 }
 
-/// Opens the group called `name` on the Global page, or closes it.
+/// Opens the group of settings called `name`, or closes it.
 fn fold(h: &mut Harness<App>, name: &str) {
     h.get_by_role_and_label(Role::DisclosureTriangle, name)
         .click();
@@ -3407,8 +3414,10 @@ fn water_tool_paints_changes_its_look_and_undoes() {
     h.state_mut().viewport.fit_pending = true;
     h.run_steps(2);
 
-    // Settings are undoable.
-    h.get_by_label("Foam").click();
+    // Settings are undoable. The shore's are folded away.
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Foam").is_none());
+    fold(&mut h, crate::water::FOAM);
+    h.get_by_role_and_label(Role::CheckBox, "Foam").click();
     h.run_steps(3);
     assert!(!water_of(&h).unwrap().foam);
     key(&mut h, Modifiers::COMMAND, Key::Z);
@@ -3924,6 +3933,8 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     );
 
     // Until it blocks light, it has no height to set.
+    assert!(h.query_by_label("Height").is_none(), "folded away");
+    fold(&mut h, crate::inspector::BLOCKING);
     let height = h.get_by_role_and_label(Role::SpinButton, "Height");
     assert!(egui_kittest::kittest::NodeT::accesskit_node(&height).is_disabled());
     h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
@@ -3966,6 +3977,8 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
         },
     );
     assert_eq!(light_of(&h).height, None);
+    assert!(h.query_by_label("Height").is_none(), "folded away");
+    fold(&mut h, crate::inspector::SHADOWS);
     assert!(h.query_by_label("Reset").is_none());
     let spin = h.get_by_role_and_label(Role::SpinButton, "Height");
     assert_eq!(spin.value().as_deref(), Some("1.50 cells"));
@@ -4280,6 +4293,8 @@ fn glow_is_set_on_objects_and_terrain_textures() {
     shot(&mut h, "glow-off");
 
     // Turned on, it glows in the embers' orange.
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Glow").is_none());
+    fold(&mut h, crate::inspector::GLOW);
     assert!(h.query_by_label("Brightness").is_none());
     h.get_by_role_and_label(Role::CheckBox, "Glow").click();
     h.run_steps(3);
@@ -4316,7 +4331,12 @@ fn glow_is_set_on_objects_and_terrain_textures() {
     h.state_mut().doc.as_mut().unwrap().selection.clear();
     h.state_mut().set_tool(crate::app::Tool::Terrain);
     h.run_steps(3);
-    assert!(h.query_by_label("Layer 1 glow").is_some());
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Glow").is_none());
+    fold(&mut h, crate::terrain::LAYER_GLOW);
+    assert!(
+        h.query_by_label("Wherever layer 1's texture is painted.")
+            .is_some()
+    );
     h.get_by_role_and_label(Role::CheckBox, "Glow").click();
     h.run_steps(3);
     let terrain = current_level(&h).terrain.unwrap();

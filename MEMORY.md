@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-14: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), and a selection can be arranged and moved between layers (item 45). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-14: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), a selection can be arranged and moved between layers (item 45), and the Properties panels keep the basics up front with the rest in groups that fold away (item 46). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
 
 ## What this is
 
@@ -397,6 +397,13 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Layer picker** (`objects::layer_ui`, shared by the object, path and pattern tools and by a selection): the level's named layers, topmost first, with a "Walls and doors" marker where walls draw (`mesh::WALL_LAYER`, now the one constant, also used by `pick.rs`), and a number box beside it for a layer between the named ones (shows "Custom"). A selection used to get only the number.
    - **Groups**: `inspector::group_ui` now shows Layer for any group with layered things in it, mixed kinds included ("Mixed" when they differ); the rest of the group rows are still for one kind only.
    - Not done: no layer for floors or walls; no list of the level's layers to rename, add or hide; the object inspector's Scale, Flipped and Shadow widgets have no accessible names (a small-harness test of an object trips kittest's check, so the typed-layer test uses a pattern).
+
+46. **Properties, basics up front** (2026-12-14; the user asked for the Global tab's treatment on every properties panel, the way Blender shows what's needed and folds the rest away). What's changed most stays as plain rows; what's left alone more often than not is in `theme::fold` groups that **start closed** and say how they're set beside their title. Fold names are `pub const`s next to the code that draws them, and tests open them with `fold(&mut h, NAME)`.
+   - **A selection** (`panels.rs` `selection_section`): art or name, then `inspector::ui` (position, rotation, scale, layer, width, flipped, shadow, a portal's closed and kind, a light's range, intensity and colour), the Order row, Edit points, then `inspector::more_ui`, then Save as Prefab. `more_ui` has the folds: **Light blocking** (Blocks, Height, Direction; note says nothing / vision only / light and vision / mixed), **Shadows** for one light (Shadows, Height; "off"), **Glow** ("on" / "some").
+   - `more_ui` takes a slice, so one element and a group of one kind share the same code (the single-row helpers `blocks_row`, `height_row`, `side_row`, `glow_row` are gone). `group_ui` is now just Layer and the toggles.
+   - **Object tool**: Variation ("off" / "on") and When dragging fold away. **Prefab tool**: Prefab library (starts open only when no folder is set). **Terrain tool**: the brush comes first, then Layer glow ("on") and Terrain (Smooth blending, Terrain on); a level with terrain off still shows just the "Terrain on" tick. **Water tool**: Foam and Wet shore ("off").
+   - Left flat on purpose, being five rows or fewer: Select, Room, Pattern, Wall, Portal, Path, Light, Cave. Transforms stay up front for everything (a one-row "Transform" fold for patterns was worse).
+   - Fold state is kept per title in `Settings::groups`, as for the Global tab, so titles must stay unique across all panels (the terrain one is "Layer glow" because a selection's "Glow" can be on screen with it).
 
 ## Format knowledge (learned the hard way)
 

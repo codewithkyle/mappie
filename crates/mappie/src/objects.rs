@@ -18,6 +18,10 @@ use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
 use crate::viewport::View;
 
+/// The groups of settings that fold away under the object tool's.
+pub const VARIATION: &str = "Variation";
+pub const DRAGGING: &str = "When dragging";
+
 /// Where new objects go unless another layer is picked (DD's "User Layer 1").
 pub const DEFAULT_LAYER: i32 = 100;
 /// Scattered objects stay this many spacings apart, at least.
@@ -452,56 +456,62 @@ impl ObjectTool {
         self.scatter_ui(ui);
     }
 
+    /// What's used now and then, folded away: how each object differs from
+    /// the last, and what a drag drops.
     fn scatter_ui(&mut self, ui: &mut egui::Ui) {
-        theme::section(ui, "Variation");
-        let v = &mut self.variation;
-        theme::form(ui, "object variation", |ui| {
-            ui.label("Turn");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut v.turn, Turn::Off, "Off");
-                ui.selectable_value(&mut v.turn, Turn::Steps, "90°");
-                ui.selectable_value(&mut v.turn, Turn::Any, "Any");
+        let note = if self.variation.is_off() { "off" } else { "on" };
+        theme::fold(ui, VARIATION, note, false, |ui| {
+            let v = &mut self.variation;
+            theme::form(ui, "object variation", |ui| {
+                ui.label("Turn");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut v.turn, Turn::Off, "Off");
+                    ui.selectable_value(&mut v.turn, Turn::Steps, "90°");
+                    ui.selectable_value(&mut v.turn, Turn::Any, "Any");
+                });
+                ui.end_row();
+                ui.label("Size")
+                    .on_hover_text("How much bigger or smaller than Scale each object can be");
+                ui.add(
+                    egui::Slider::new(&mut v.size, 0.0..=90.0)
+                        .integer()
+                        .prefix("±")
+                        .suffix("%"),
+                );
+                ui.end_row();
+                ui.label("Flip");
+                ui.checkbox(&mut v.flip, "Random");
+                ui.end_row();
             });
-            ui.end_row();
-            ui.label("Size")
-                .on_hover_text("How much bigger or smaller than Scale each object can be");
-            ui.add(
-                egui::Slider::new(&mut v.size, 0.0..=90.0)
-                    .integer()
-                    .prefix("±")
-                    .suffix("%"),
-            );
-            ui.end_row();
-            ui.label("Flip");
-            ui.checkbox(&mut v.flip, "Random");
-            ui.end_row();
+            let reroll = ui
+                .add_enabled(!v.is_off(), egui::Button::new("Re-roll"))
+                .on_hover_text("New random turn, size and flip for the next object (Q)")
+                .on_disabled_hover_text("Turn on some variation first")
+                .clicked();
+            if reroll {
+                self.reroll();
+            }
         });
-        let reroll = ui
-            .add_enabled(!v.is_off(), egui::Button::new("Re-roll"))
-            .on_hover_text("New random turn, size and flip for the next object (Q)")
-            .on_disabled_hover_text("Turn on some variation first");
-        if reroll.clicked() {
-            self.reroll();
-        }
-        theme::section(ui, "When dragging");
-        theme::form(ui, "object scatter", |ui| {
-            ui.label("Spacing")
-                .on_hover_text("How far apart a drag drops objects, in cells");
-            ui.add(
-                egui::Slider::new(&mut self.spacing, 0.1..=20.0)
-                    .logarithmic(true)
-                    .max_decimals(2),
-            );
-            ui.end_row();
-            ui.label("Spread")
-                .on_hover_text("How far from the drag objects can land, in cells");
-            ui.add(
-                egui::Slider::new(&mut self.spread, 0.0..=20.0)
-                    .logarithmic(true)
-                    .smallest_positive(0.1)
-                    .max_decimals(2),
-            );
-            ui.end_row();
+        theme::fold(ui, DRAGGING, "", false, |ui| {
+            theme::form(ui, "object scatter", |ui| {
+                ui.label("Spacing")
+                    .on_hover_text("How far apart a drag drops objects, in cells");
+                ui.add(
+                    egui::Slider::new(&mut self.spacing, 0.1..=20.0)
+                        .logarithmic(true)
+                        .max_decimals(2),
+                );
+                ui.end_row();
+                ui.label("Spread")
+                    .on_hover_text("How far from the drag objects can land, in cells");
+                ui.add(
+                    egui::Slider::new(&mut self.spread, 0.0..=20.0)
+                        .logarithmic(true)
+                        .smallest_positive(0.1)
+                        .max_decimals(2),
+                );
+                ui.end_row();
+            });
         });
     }
 

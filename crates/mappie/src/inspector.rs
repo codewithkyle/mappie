@@ -48,18 +48,11 @@ pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>
     out
 }
 
-/// Shows `e`'s properties. Positions, ranges and heights are in grid cells;
-/// `lighting` is the map's, for the heights lights hang at and walls stand,
-/// and `layers` its level's named layers.
-/// `glow_start` gives the colour a glow starts with ([`glow_start`]).
-pub fn ui(
-    ui: &mut egui::Ui,
-    e: &Element,
-    cell: f32,
-    lighting: &Lighting,
-    layers: &[Layer],
-    glow_start: &dyn Fn(&Element) -> Color,
-) -> Option<Edited> {
+/// Shows the properties of `e` that are changed most: where it is, how big,
+/// which layer it's on. The rest folds away under them ([`more_ui`]).
+/// Positions and ranges are in grid cells; `layers` are its level's named
+/// layers.
+pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, layers: &[Layer]) -> Option<Edited> {
     let mut out = e.clone();
     let mut n = Notes::default();
 
@@ -116,10 +109,6 @@ pub fn ui(
                     n.edit = Some(("Edit color", true));
                 }
                 ui.end_row();
-                ui.label("Shadows");
-                n.note(ui.checkbox(&mut l.shadows, ""), "Edit shadows");
-                ui.end_row();
-                light_height_row(ui, &mut l.height, lighting.light_height, &mut n);
             }
             Element::Object(o) => {
                 transform(ui, &mut o.transform, cell, &mut n);
@@ -130,10 +119,6 @@ pub fn ui(
                 ui.label("Shadow");
                 n.note(ui.checkbox(&mut o.shadow, ""), "Edit shadow");
                 ui.end_row();
-                blocks_row(ui, &mut o.blocks, &mut n);
-                let usable = has_height(o.blocks, BlockedSide::Both);
-                height_row(ui, usable, &mut o.height, lighting.wall_height, &mut n);
-                glow_row(ui, &mut o.glow, &|| glow_start(e), &mut n);
             }
             Element::Tiles(t) => {
                 ui.label("Tint");
@@ -142,10 +127,8 @@ pub fn ui(
                 }
                 ui.end_row();
             }
-            Element::Wall(w) => {
-                blocks_row(ui, &mut w.blocks, &mut n);
-                side_row(ui, w.blocks, &mut w.blocked_side, &mut n);
-            }
+            // What a wall blocks is with the rest that folds away.
+            Element::Wall(_) => {}
             Element::Portal(p) => {
                 // Ones in walls go where their wall says; drag to slide them.
                 if p.wall.is_none() {
@@ -177,16 +160,10 @@ pub fn ui(
                     "Edit width",
                 );
                 ui.end_row();
-                blocks_row(ui, &mut p.blocks, &mut n);
-                let usable = has_height(p.blocks, p.blocked_side);
-                height_row(ui, usable, &mut p.height, lighting.wall_height, &mut n);
-                side_row(ui, p.blocks, &mut p.blocked_side, &mut n);
-                glow_row(ui, &mut p.glow, &|| glow_start(e), &mut n);
             }
             Element::Pattern(p) => {
                 position(ui, &mut p.transform.position, cell, &mut n);
                 layer_row(ui, &mut p.layer, layers, &mut n);
-                glow_row(ui, &mut p.glow, &|| glow_start(e), &mut n);
             }
         }
     });
@@ -250,16 +227,6 @@ fn kind_ui(ui: &mut egui::Ui, current: PortalKind, label: egui::Id) -> Option<Po
 /// The undo label for changing what something blocks.
 pub const BLOCKS_UNDO: &str = "Edit blocking";
 
-/// The "Blocks" row of a form.
-fn blocks_row(ui: &mut egui::Ui, blocks: &mut Blocks, n: &mut Notes) {
-    let label = ui.label("Blocks");
-    if let Some(b) = blocks_ui(ui, "blocks", Some(*blocks), label.id) {
-        *blocks = b;
-        n.edit = Some((BLOCKS_UNDO, false));
-    }
-    ui.end_row();
-}
-
 /// A dropdown of what something blocks: nothing, vision only, or light and
 /// vision. `None` shows as mixed, for a group that doesn't agree. Returns
 /// the choice when one is made. `label` names it for screen readers.
@@ -292,24 +259,6 @@ pub fn blocks_ui(
 
 /// The undo label for changing how tall something is.
 pub const HEIGHT_UNDO: &str = "Edit height";
-
-/// The "Height" row of a form; off unless `usable` ([`has_height`]).
-/// `wall_height` is the map's, which full height is.
-fn height_row(
-    ui: &mut egui::Ui,
-    usable: bool,
-    height: &mut Height,
-    wall_height: f32,
-    n: &mut Notes,
-) {
-    let label = ui.label("Height");
-    if let Some((h, merge)) = height_ui(ui, "height", Some(*height), usable, wall_height, label.id)
-    {
-        *height = h;
-        n.edit = Some((HEIGHT_UNDO, merge));
-    }
-    ui.end_row();
-}
 
 /// How tall something that blocks light is, in cells: "Full" (as tall as
 /// the walls, `wall_height`) until it's changed, with a button to go back
@@ -443,18 +392,6 @@ impl SideChange {
     }
 }
 
-/// The "Direction" row of a form, for something blocking `blocks`.
-fn side_row(ui: &mut egui::Ui, blocks: Blocks, side: &mut BlockedSide, n: &mut Notes) {
-    let label = ui.label("Direction");
-    let one_way = side.one_way();
-    let usable = blocks != Blocks::None;
-    if let Some(change) = side_ui(ui, "blocked side", Some(one_way), one_way, usable, label.id) {
-        change.apply(side);
-        n.edit = Some((change.undo_label(), false));
-    }
-    ui.end_row();
-}
-
 /// Both ways or one way, and a button turning one-way round. `one_way` is
 /// `None` for a group that doesn't agree; `can_flip` is whether any is one
 /// way. Off when what it's for blocks nothing. Returns the change when one
@@ -582,16 +519,14 @@ impl Toggle {
 }
 
 /// Shows the layer a group of elements is on (one of `layers`, or a
-/// number) and, if they're all of one kind, the toggles they share and
-/// what they block. A setting only some of them have shows as mixed;
-/// changing it sets it for all. Returns the edited copies and the undo
-/// label.
+/// number) and, if they're all of one kind, the toggles they share. A
+/// setting only some of them have shows as mixed; changing it sets it for
+/// all. The rest folds away under these ([`more_ui`]). Returns the edited
+/// copies and the undo label.
 pub fn group_ui(
     ui: &mut egui::Ui,
     group: &[Element],
-    wall_height: f32,
     layers: &[Layer],
-    glow_start: &dyn Fn(&Element) -> Color,
 ) -> Option<(Vec<Element>, &'static str, bool)> {
     let kind = group.first()?.kind();
     let mut edited = None;
@@ -638,88 +573,169 @@ pub fn group_ui(
             }
             ui.end_row();
         }
-        let mut copies = group.to_vec();
-        let mut all = copies.iter_mut().filter_map(blocks_of).map(|b| *b);
-        if let Some(first) = all.next() {
-            let shared = all.all(|b| b == first).then_some(first);
-            let label = ui.label("Blocks");
-            if let Some(b) = blocks_ui(ui, "group blocks", shared, label.id) {
-                for e in &mut copies {
-                    if let Some(v) = blocks_of(e) {
-                        *v = b;
-                    }
-                }
-                edited = Some((copies, BLOCKS_UNDO, false));
-            }
-            ui.end_row();
-        }
-        let mut copies = group.to_vec();
-        let heights: Vec<(bool, Height)> = copies
-            .iter_mut()
-            .filter_map(height_of)
-            .map(|(b, h)| (b, *h))
-            .collect();
-        if let Some(&(_, first)) = heights.first() {
-            let shared = heights.iter().all(|(_, h)| *h == first).then_some(first);
-            let usable = heights.iter().any(|(usable, _)| *usable);
-            let label = ui.label("Height");
-            let chosen = height_ui(ui, "group height", shared, usable, wall_height, label.id);
-            if let Some((h, merge)) = chosen {
-                for e in &mut copies {
-                    if let Some((_, v)) = height_of(e) {
-                        *v = h;
-                    }
-                }
-                edited = Some((copies, HEIGHT_UNDO, merge));
-            }
-            ui.end_row();
-        }
-        let mut copies = group.to_vec();
-        let sides: Vec<(Blocks, BlockedSide)> = copies
-            .iter_mut()
-            .filter_map(side_of)
-            .map(|(b, s)| (b, *s))
-            .collect();
-        if let Some(&(_, first)) = sides.first() {
-            let one_way = sides
-                .iter()
-                .all(|(_, s)| s.one_way() == first.one_way())
-                .then_some(first.one_way());
-            let can_flip = sides.iter().any(|(_, s)| s.one_way());
-            let usable = sides.iter().any(|(b, _)| *b != Blocks::None);
-            let label = ui.label("Direction");
-            if let Some(change) = side_ui(
-                ui,
-                "group blocked side",
-                one_way,
-                can_flip,
-                usable,
-                label.id,
-            ) {
-                for e in &mut copies {
-                    if let Some((_, side)) = side_of(e) {
-                        change.apply(side);
-                    }
-                }
-                edited = Some((copies, change.undo_label(), false));
-            }
-            ui.end_row();
-        }
-        let mut copies = group.to_vec();
-        let mut glows: Vec<Option<Glow>> =
-            copies.iter_mut().filter_map(glow_of).map(|g| *g).collect();
-        if glows.len() == group.len() {
-            let start = |i: usize| glow_start(&group[i]);
-            if let Some((label, merge)) = glow_rows(ui, &mut glows, &start) {
-                for (e, g) in copies.iter_mut().zip(glows) {
-                    if let Some(v) = glow_of(e) {
-                        *v = g;
-                    }
-                }
-                edited = Some((copies, label, merge));
-            }
-        }
     });
+    edited
+}
+
+/// The groups of settings that fold away under a selection's.
+pub const BLOCKING: &str = "Light blocking";
+pub const SHADOWS: &str = "Shadows";
+pub const GLOW: &str = "Glow";
+
+/// The settings of one element, or of several of one kind, that are left
+/// alone more often than not, each group folded away under its title:
+/// what they block and how tall they stand, how a light casts shadows,
+/// and how they glow. A group's title says how it's set while it's shut.
+/// `lighting` is the map's, for the heights walls stand and lights hang
+/// at; `glow_start` gives the colour a glow starts with ([`glow_start`]).
+/// Returns the edited copies and the undo label.
+pub fn more_ui(
+    ui: &mut egui::Ui,
+    group: &[Element],
+    lighting: &Lighting,
+    glow_start: &dyn Fn(&Element) -> Color,
+) -> Option<(Vec<Element>, &'static str, bool)> {
+    let kind = group.first()?.kind();
+    if group.iter().any(|e| e.kind() != kind) {
+        return None;
+    }
+    let mut edited = None;
+
+    let mut copies = group.to_vec();
+    let blocking: Vec<Blocks> = copies
+        .iter_mut()
+        .filter_map(blocks_of)
+        .map(|b| *b)
+        .collect();
+    if let Some(&first) = blocking.first() {
+        let shared = blocking.iter().all(|&b| b == first).then_some(first);
+        let note = match shared {
+            None => "mixed",
+            Some(Blocks::None) => "nothing",
+            Some(Blocks::Vision) => "vision only",
+            Some(Blocks::LightAndVision) => "light and vision",
+        };
+        theme::fold(ui, BLOCKING, note, false, |ui| {
+            theme::form(ui, "blocking", |ui| {
+                edited = blocking_rows(ui, group, shared, lighting.wall_height).or(edited.take());
+            });
+        });
+    }
+
+    if let [Element::Light(light)] = group {
+        let mut l = light.clone();
+        let mut n = Notes::default();
+        let note = if l.shadows { "" } else { "off" };
+        theme::fold(ui, SHADOWS, note, false, |ui| {
+            theme::form(ui, "light shadows", |ui| {
+                let label = ui.label("Shadows");
+                let shadows = ui
+                    .checkbox(&mut l.shadows, "")
+                    .labelled_by(label.id)
+                    .on_hover_text("Walls and other blockers cast shadows from this light.");
+                n.note(shadows, "Edit shadows");
+                ui.end_row();
+                light_height_row(ui, &mut l.height, lighting.light_height, &mut n);
+            });
+        });
+        if let Some((label, merge)) = n.edit {
+            edited = Some((vec![Element::Light(l)], label, merge));
+        }
+    }
+
+    let mut copies = group.to_vec();
+    let mut glows: Vec<Option<Glow>> = copies.iter_mut().filter_map(glow_of).map(|g| *g).collect();
+    if glows.len() == group.len() {
+        let glowing = glows.iter().filter(|g| g.is_some()).count();
+        let note = match glowing {
+            0 => "",
+            n if n == glows.len() => "on",
+            _ => "some",
+        };
+        theme::fold(ui, GLOW, note, false, |ui| {
+            theme::form(ui, "glow", |ui| {
+                let start = |i: usize| glow_start(&group[i]);
+                if let Some((label, merge)) = glow_rows(ui, &mut glows, &start) {
+                    for (e, g) in copies.iter_mut().zip(&glows) {
+                        if let Some(v) = glow_of(e) {
+                            *v = *g;
+                        }
+                    }
+                    edited = Some((std::mem::take(&mut copies), label, merge));
+                }
+            });
+        });
+    }
+    edited
+}
+
+/// The rows of a form for what `group` blocks (`shared`, if they agree),
+/// how tall they stand and which way they block.
+fn blocking_rows(
+    ui: &mut egui::Ui,
+    group: &[Element],
+    shared: Option<Blocks>,
+    wall_height: f32,
+) -> Option<(Vec<Element>, &'static str, bool)> {
+    let mut edited = None;
+    let mut copies = group.to_vec();
+    let label = ui.label("Blocks");
+    if let Some(b) = blocks_ui(ui, "blocks", shared, label.id) {
+        for e in &mut copies {
+            if let Some(v) = blocks_of(e) {
+                *v = b;
+            }
+        }
+        edited = Some((copies, BLOCKS_UNDO, false));
+    }
+    ui.end_row();
+
+    let mut copies = group.to_vec();
+    let heights: Vec<(bool, Height)> = copies
+        .iter_mut()
+        .filter_map(height_of)
+        .map(|(b, h)| (b, *h))
+        .collect();
+    if let Some(&(_, first)) = heights.first() {
+        let shared = heights.iter().all(|(_, h)| *h == first).then_some(first);
+        let usable = heights.iter().any(|(usable, _)| *usable);
+        let label = ui.label("Height");
+        let chosen = height_ui(ui, "height", shared, usable, wall_height, label.id);
+        if let Some((h, merge)) = chosen {
+            for e in &mut copies {
+                if let Some((_, v)) = height_of(e) {
+                    *v = h;
+                }
+            }
+            edited = Some((copies, HEIGHT_UNDO, merge));
+        }
+        ui.end_row();
+    }
+
+    let mut copies = group.to_vec();
+    let sides: Vec<(Blocks, BlockedSide)> = copies
+        .iter_mut()
+        .filter_map(side_of)
+        .map(|(b, s)| (b, *s))
+        .collect();
+    if let Some(&(_, first)) = sides.first() {
+        let one_way = sides
+            .iter()
+            .all(|(_, s)| s.one_way() == first.one_way())
+            .then_some(first.one_way());
+        let can_flip = sides.iter().any(|(_, s)| s.one_way());
+        let usable = sides.iter().any(|(b, _)| *b != Blocks::None);
+        let label = ui.label("Direction");
+        if let Some(change) = side_ui(ui, "blocked side", one_way, can_flip, usable, label.id) {
+            for e in &mut copies {
+                if let Some((_, side)) = side_of(e) {
+                    change.apply(side);
+                }
+            }
+            edited = Some((copies, change.undo_label(), false));
+        }
+        ui.end_row();
+    }
     edited
 }
 
@@ -775,15 +791,6 @@ pub fn glow_start(art: &dyn Fn(&str) -> Option<Color>, e: &Element) -> Color {
 
 /// How big art is made before its glow's colour is chosen from it.
 const GLOW_SAMPLE_SIZE: u32 = 256;
-
-/// The glow rows of an element's form.
-fn glow_row(ui: &mut egui::Ui, glow: &mut Option<Glow>, start: &dyn Fn() -> Color, n: &mut Notes) {
-    let mut glows = [*glow];
-    if let Some(edit) = glow_rows(ui, &mut glows, &|_| start()) {
-        *glow = glows[0];
-        n.edit = Some(edit);
-    }
-}
 
 /// Rows of a form for how `glows` glow, one per element: whether they do,
 /// and if they all do, the first's colour, brightness and match, which
@@ -1041,13 +1048,19 @@ mod tests {
         let group = vec![wall(1, LightAndVision), wall(2, None), wall(3, Vision)];
         let mut h = Harness::new_ui_state(
             |ui, group: &mut Vec<Element>| {
-                if let Some((edited, label, _)) = group_ui(ui, group, 2.5, &[], &|_| Color::WHITE) {
+                let lighting = Lighting::default();
+                if let Some((edited, label, _)) = more_ui(ui, group, &lighting, &|_| Color::WHITE) {
                     assert_eq!(label, BLOCKS_UNDO);
                     *group = edited;
                 }
             },
             group,
         );
+        // What they block is folded away until it's asked for.
+        assert!(h.query_by_label("Blocks").is_none());
+        h.get_by_role_and_label(Role::DisclosureTriangle, BLOCKING)
+            .click();
+        h.run();
         h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
         h.run();
         h.get_by_label("Vision only").click();
@@ -1064,15 +1077,19 @@ mod tests {
     fn one_element_chooses_what_it_blocks() {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) =
-                    super::ui(ui, e, 256.0, &Lighting::default(), &[], &|_| Color::WHITE)
+                assert!(super::ui(ui, e, 256.0, &[]).is_none());
+                let (one, lighting) = (std::slice::from_ref(e), Lighting::default());
+                if let Some((mut edited, label, _)) = more_ui(ui, one, &lighting, &|_| Color::WHITE)
                 {
                     assert_eq!(label, BLOCKS_UNDO);
-                    *e = edited;
+                    *e = edited.remove(0);
                 }
             },
             wall(1, Blocks::LightAndVision),
         );
+        h.get_by_role_and_label(Role::DisclosureTriangle, BLOCKING)
+            .click();
+        h.run();
         h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
         h.run();
         h.get_by_label("Vision only").click();
@@ -1099,9 +1116,7 @@ mod tests {
         });
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) =
-                    super::ui(ui, e, 256.0, &Lighting::default(), &[], &|_| Color::WHITE)
-                {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &[]) {
                     assert_eq!(label, "Edit kind");
                     *e = edited;
                 }
@@ -1155,16 +1170,16 @@ mod tests {
         let group = vec![wall(1, Blocks::None), object(2, 100), object(3, 250)];
         let mut h = Harness::new_ui_state(
             |ui, group: &mut Vec<Element>| {
-                if let Some((edited, label, _)) =
-                    group_ui(ui, group, 2.5, &layers(), &|_| Color::WHITE)
-                {
+                if let Some((edited, label, _)) = group_ui(ui, group, &layers()) {
                     assert_eq!(label, LAYER_UNDO);
                     *group = edited;
                 }
+                let lighting = Lighting::default();
+                assert!(more_ui(ui, group, &lighting, &|_| Color::WHITE).is_none());
             },
             group,
         );
-        assert!(h.query_by_label("Blocks").is_none());
+        assert!(h.query_by_label(BLOCKING).is_none());
         let combo = h.get_by_role_and_label(Role::ComboBox, "Layer");
         assert_eq!(combo.value().as_deref(), Some("Mixed"));
         combo.click();
@@ -1183,11 +1198,7 @@ mod tests {
     fn a_layer_between_the_named_ones_can_be_typed() {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) =
-                    super::ui(ui, e, 256.0, &Lighting::default(), &layers(), &|_| {
-                        Color::WHITE
-                    })
-                {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &layers()) {
                     assert_eq!(label, LAYER_UNDO);
                     *e = edited;
                 }

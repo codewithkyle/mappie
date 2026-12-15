@@ -581,28 +581,31 @@ impl PrefabTool {
         }
         placer_ui(ui, &mut self.placer);
 
-        theme::section(ui, "Library");
-        match root {
-            Some(root) => {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(root.display().to_string()).small())
-                        .truncate(),
-                )
-                .on_hover_text(root.display().to_string());
+        // Where prefabs are kept is set once, if ever.
+        let note = if root.is_some() { "" } else { "no folder" };
+        theme::fold(ui, LIBRARY, note, root.is_none(), |ui| {
+            match root {
+                Some(root) => {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(root.display().to_string()).small())
+                            .truncate(),
+                    )
+                    .on_hover_text(root.display().to_string());
+                }
+                None => {
+                    ui.weak("No folder chosen.");
+                }
             }
-            None => {
-                ui.weak("No folder chosen.");
-            }
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Change Folder…").clicked() {
-                action = Some(Action::ChangeFolder);
-            }
-            if let Some(root) = root
-                && ui.button("Open").clicked()
-            {
-                action = Some(Action::Reveal(root.to_owned()));
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Change Folder…").clicked() {
+                    action = Some(Action::ChangeFolder);
+                }
+                if let Some(root) = root
+                    && ui.button("Open").clicked()
+                {
+                    action = Some(Action::Reveal(root.to_owned()));
+                }
+            });
         });
         action
     }
@@ -634,6 +637,9 @@ impl PrefabTool {
         }
     }
 }
+
+/// The group that folds away under the prefab tool's settings.
+pub const LIBRARY: &str = "Prefab library";
 
 /// Scale, turn and snapping for placing a paste or prefab.
 pub fn placer_ui(ui: &mut egui::Ui, placer: &mut Placer) {

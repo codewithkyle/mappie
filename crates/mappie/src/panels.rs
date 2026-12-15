@@ -602,6 +602,60 @@ impl App {
             art
         });
         let mut to_points = false;
+        let layers = &open.doc.levels[self.level].layers;
+        let edited = match selected.as_slice() {
+            [] => {
+                ui.weak("Nothing yet. Click something on the map.");
+                None
+            }
+            [one] => inspector::ui(ui, one, open.doc.grid.cell_size, layers)
+                .map(|(e, label, merge)| (vec![e], label, merge)),
+            many => {
+                let mut counts = BTreeMap::new();
+                for e in many {
+                    *counts.entry(e.kind()).or_insert(0) += 1;
+                }
+                ui.label(crate::resize::counted(&counts));
+                inspector::group_ui(ui, many, layers)
+            }
+        };
+        // What's over what, among the same kind of thing on the same layer.
+        let mut arranged = None;
+        if selected.iter().any(|e| arrange::has_order(e.kind())) {
+            theme::form(ui, "arrange", |ui| {
+                ui.label("Order");
+                ui.horizontal(|ui| {
+                    for (how, glyph, keys, what) in ARRANGE {
+                        let name = how.label();
+                        if theme::icon_button(ui, glyph, false, true, name)
+                            .on_hover_text(format!("{name} ({keys})\n{what}"))
+                            .clicked()
+                        {
+                            arranged = Some(how);
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+        }
+        if let [one] = selected.as_slice()
+            && mappie_doc::points::editable(one.kind())
+        {
+            let r = one.reference();
+            let mut on = self.select.editing_points() == Some(r);
+            let toggle = ui
+                .toggle_value(&mut on, format!("{} Edit points", icon::POLYGON))
+                .on_hover_text(
+                    "Or double-click it. Drag points to move them, double-click an edge \
+                     to add one. A room's floor and walls keep their shared corners \
+                     together.",
+                );
+            if toggle.changed() {
+                self.select.edit_points(on.then_some(r));
+                to_points = on;
+            }
+        }
+        // The settings left alone more often than not, folded away.
         let assets = &self.assets;
         let art_colors = std::cell::RefCell::new(BTreeMap::<String, Option<Color>>::new());
         let art_color = |texture: &str| {
@@ -611,53 +665,8 @@ impl App {
                 .or_insert_with(|| inspector::art_color(assets, texture))
         };
         let glow_start = |e: &Element| inspector::glow_start(&art_color, e);
-        let edited = match selected.as_slice() {
-            [] => {
-                ui.weak("Nothing yet. Click something on the map.");
-                None
-            }
-            [one] => {
-                let edited = inspector::ui(
-                    ui,
-                    one,
-                    open.doc.grid.cell_size,
-                    &open.doc.lighting,
-                    &open.doc.levels[self.level].layers,
-                    &glow_start,
-                )
-                .map(|(e, label, merge)| (vec![e], label, merge));
-                if mappie_doc::points::editable(one.kind()) {
-                    let r = one.reference();
-                    let mut on = self.select.editing_points() == Some(r);
-                    let toggle = ui
-                        .toggle_value(&mut on, format!("{} Edit points", icon::POLYGON))
-                        .on_hover_text(
-                            "Or double-click it. Drag points to move them, double-click an edge \
-                             to add one. A room's floor and walls keep their shared corners \
-                             together.",
-                        );
-                    if toggle.changed() {
-                        self.select.edit_points(on.then_some(r));
-                        to_points = on;
-                    }
-                }
-                edited
-            }
-            many => {
-                let mut counts = BTreeMap::new();
-                for e in many {
-                    *counts.entry(e.kind()).or_insert(0) += 1;
-                }
-                ui.label(crate::resize::counted(&counts));
-                inspector::group_ui(
-                    ui,
-                    many,
-                    open.doc.lighting.wall_height,
-                    &open.doc.levels[self.level].layers,
-                    &glow_start,
-                )
-            }
-        };
+        let more = inspector::more_ui(ui, &selected, &open.doc.lighting, &glow_start);
+        let edited = more.or(edited);
         let edited = match new_art {
             Some(art) => {
                 let mut heights = BTreeMap::new();
@@ -688,25 +697,6 @@ impl App {
                 geometry: true,
                 lighting: true,
                 ..Changed::default()
-            });
-        }
-        // What's over what, among the same kind of thing on the same layer.
-        let mut arranged = None;
-        if selected.iter().any(|e| arrange::has_order(e.kind())) {
-            theme::form(ui, "arrange", |ui| {
-                ui.label("Order");
-                ui.horizontal(|ui| {
-                    for (how, glyph, keys, what) in ARRANGE {
-                        let name = how.label();
-                        if theme::icon_button(ui, glyph, false, true, name)
-                            .on_hover_text(format!("{name} ({keys})\n{what}"))
-                            .clicked()
-                        {
-                            arranged = Some(how);
-                        }
-                    }
-                });
-                ui.end_row();
             });
         }
         if let Some(how) = arranged {

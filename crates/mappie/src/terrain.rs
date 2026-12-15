@@ -52,6 +52,10 @@ struct LayerDrag(usize);
 /// The biggest the brush gets, in cells.
 const MAX_RADIUS: f32 = 40.0;
 
+/// The groups of settings that fold away under the terrain brush's.
+pub const LAYER_GLOW: &str = "Layer glow";
+pub const TERRAIN: &str = "Terrain";
+
 pub struct TerrainTool {
     pub browser: AssetBrowser,
     /// Which of the map's textures the brush paints.
@@ -295,9 +299,11 @@ impl TerrainTool {
         grid: &Grid,
         glow_start: &dyn Fn(&str) -> Color,
     ) -> Option<(Terrain, &'static str, bool)> {
-        theme::section(ui, "Terrain");
-        let mut on = terrain.is_some_and(|t| t.enabled);
-        if ui.checkbox(&mut on, "Terrain on").changed() {
+        let toggle = |ui: &mut egui::Ui| {
+            let mut on = terrain.is_some_and(|t| t.enabled);
+            if !ui.checkbox(&mut on, "Terrain on").changed() {
+                return None;
+            }
             let mut t = terrain
                 .cloned()
                 .unwrap_or_else(|| Terrain::new(grid, vec![None]));
@@ -307,36 +313,15 @@ impl TerrainTool {
             } else {
                 "Turn terrain off"
             };
-            return Some((t, label, false));
-        }
-        let terrain = terrain.filter(|t| t.enabled)?;
+            Some((t, label, false))
+        };
+        // Without terrain there's nothing to paint, so turning it on is
+        // all there is to do.
+        let Some(terrain) = terrain.filter(|t| t.enabled) else {
+            theme::section(ui, "Terrain");
+            return toggle(ui);
+        };
 
-        let mut edited = None;
-        let mut smooth = terrain.smooth_blending;
-        let blending = ui
-            .checkbox(&mut smooth, "Smooth blending")
-            .on_hover_text("Fade textures evenly instead of following their bumps and cracks.");
-        if blending.changed() {
-            let mut t = terrain.clone();
-            t.smooth_blending = smooth;
-            edited = Some((t, "Change terrain blending", false));
-        }
-        if let Some(Some(texture)) = terrain.slots.get(self.slot) {
-            theme::section(ui, &format!("Layer {} glow", self.slot + 1));
-            ui.weak("Wherever this layer's texture is painted.");
-            theme::form(ui, "terrain glow", |ui| {
-                let mut glows = [terrain.glow.get(texture).copied()];
-                let start = |_| glow_start(texture);
-                if let Some((label, merge)) = inspector::glow_rows(ui, &mut glows, &start) {
-                    let mut t = terrain.clone();
-                    match glows[0] {
-                        Some(g) => t.glow.insert(texture.clone(), g),
-                        None => t.glow.remove(texture),
-                    };
-                    edited = Some((t, label, merge));
-                }
-            });
-        }
         theme::section(ui, "Brush");
         theme::form(ui, "brush", |ui| {
             ui.label("Radius");
@@ -354,6 +339,44 @@ impl TerrainTool {
                 .on_hover_text("How much of the brush fades out towards its edge");
             ui.add(egui::Slider::new(&mut self.softness, 0.0..=1.0).max_decimals(2));
             ui.end_row();
+        });
+
+        let mut edited = None;
+        if let Some(Some(texture)) = terrain.slots.get(self.slot) {
+            let glowing = terrain.glow.contains_key(texture);
+            let note = if glowing { "on" } else { "" };
+            theme::fold(ui, LAYER_GLOW, note, false, |ui| {
+                ui.weak(format!(
+                    "Wherever layer {}'s texture is painted.",
+                    self.slot + 1
+                ));
+                theme::form(ui, "terrain glow", |ui| {
+                    let mut glows = [terrain.glow.get(texture).copied()];
+                    let start = |_| glow_start(texture);
+                    if let Some((label, merge)) = inspector::glow_rows(ui, &mut glows, &start) {
+                        let mut t = terrain.clone();
+                        match glows[0] {
+                            Some(g) => t.glow.insert(texture.clone(), g),
+                            None => t.glow.remove(texture),
+                        };
+                        edited = Some((t, label, merge));
+                    }
+                });
+            });
+        }
+        theme::fold(ui, TERRAIN, "", false, |ui| {
+            let mut smooth = terrain.smooth_blending;
+            let blending = ui
+                .checkbox(&mut smooth, "Smooth blending")
+                .on_hover_text("Fade textures evenly instead of following their bumps and cracks.");
+            if blending.changed() {
+                let mut t = terrain.clone();
+                t.smooth_blending = smooth;
+                edited = Some((t, "Change terrain blending", false));
+            }
+            if let Some(off) = toggle(ui) {
+                edited = Some(off);
+            }
         });
         edited
     }

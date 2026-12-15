@@ -32,8 +32,9 @@ pub struct Settings {
     /// How big the asset browsers' cells are, if they've been resized.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell_size: Option<f32>,
-    /// The Global page's groups that have been opened or closed by hand,
-    /// by title, and which way each was left.
+    /// The groups of settings (on the Global page and in the tools' and
+    /// selection's properties) that have been opened or closed by hand, by
+    /// title, and which way each was left.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub groups: BTreeMap<String, bool>,
 }

@@ -18,6 +18,10 @@ use crate::viewport::View;
 /// The ground the style swatches show water over.
 const SWATCH_GROUND: [f32; 3] = [0.77, 0.68, 0.48];
 
+/// The groups of settings that fold away under the water's.
+pub const FOAM: &str = "Foam";
+pub const WET_SHORE: &str = "Wet shore";
+
 /// What the tool does on the map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -205,17 +209,24 @@ impl WaterTool {
             ui.end_row();
         });
 
-        ui.add_space(4.0);
-        if ui
-            .checkbox(&mut w.foam, "Foam")
-            .on_hover_text("A broken line of foam along the shore")
-            .changed()
-        {
-            label = Some("Change water foam");
-            merge = false;
-        }
-        if w.foam {
+        // The edges are set once, if at all, so they fold away.
+        let off = |on: bool| if on { "" } else { "off" };
+        theme::fold(ui, FOAM, off(w.foam), false, |ui| {
             theme::form(ui, "water foam", |ui| {
+                let name = ui.label("Foam");
+                if ui
+                    .checkbox(&mut w.foam, "")
+                    .labelled_by(name.id)
+                    .on_hover_text("A broken line of foam along the shore")
+                    .changed()
+                {
+                    label = Some("Change water foam");
+                    merge = false;
+                }
+                ui.end_row();
+                if !w.foam {
+                    return;
+                }
                 ui.label("Colour");
                 if color_ui(ui, &mut w.foam_color) {
                     label = Some("Change foam colour");
@@ -230,17 +241,23 @@ impl WaterTool {
                 }
                 ui.end_row();
             });
-        }
-        if ui
-            .checkbox(&mut w.wet_edge, "Wet shore")
-            .on_hover_text("Darken the ground just outside the water")
-            .changed()
-        {
-            label = Some("Change wet shore");
-            merge = false;
-        }
-        if w.wet_edge {
+        });
+        theme::fold(ui, WET_SHORE, off(w.wet_edge), false, |ui| {
             theme::form(ui, "water wet edge", |ui| {
+                let name = ui.label("Wet shore");
+                if ui
+                    .checkbox(&mut w.wet_edge, "")
+                    .labelled_by(name.id)
+                    .on_hover_text("Darken the ground just outside the water")
+                    .changed()
+                {
+                    label = Some("Change wet shore");
+                    merge = false;
+                }
+                ui.end_row();
+                if !w.wet_edge {
+                    return;
+                }
                 ui.label("Colour");
                 if color_ui(ui, &mut w.wet_color) {
                     label = Some("Change wet shore colour");
@@ -255,7 +272,7 @@ impl WaterTool {
                 }
                 ui.end_row();
             });
-        }
+        });
         ui.add_space(4.0);
         if ui.button(format!("{} Remove water", icon::TRASH)).clicked() {
             return Some((None, "Remove water", false));
