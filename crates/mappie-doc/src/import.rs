@@ -353,6 +353,7 @@ impl Importer {
                 .paths
                 .iter()
                 .map(|p| PathElement {
+                    shadow: None,
                     glow: Default::default(),
                     id: self.id(&p.node_id),
                     transform: transform(p.position, p.rotation, p.scale),

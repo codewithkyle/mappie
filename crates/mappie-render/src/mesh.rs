@@ -13,6 +13,7 @@ use mappie_doc::{
 
 use mappie_assets::RecolorRule;
 
+use crate::path_shadows;
 use crate::textures::{EDGE_SHADE, TextureKind, WHITE, Wrap};
 
 #[repr(C)]
@@ -123,26 +124,31 @@ pub fn shadow_casters<'a>(
     level.objects.iter().filter(move |o| enabled && o.shadow)
 }
 
-/// Builds the level's geometry. `texture_size` gives the pixel size of a
-/// loaded texture, or `None` if it's missing. Custom colors use the default
-/// rule; see [`build_level_with`].
+/// Builds the level's geometry. `cell` is the map's cell size;
+/// `texture_size` gives the pixel size of a loaded texture, or `None` if
+/// it's missing. Custom colors use the default rule; see
+/// [`build_level_with`].
 pub fn build_level(
     level: &Level,
+    cell: f32,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
 ) -> SceneMesh {
-    build_level_with(level, shadow, texture_size, |_| RecolorRule::default())
+    build_level_with(level, cell, shadow, texture_size, |_| {
+        RecolorRule::default()
+    })
 }
 
 /// [`build_level`], with `recolor_rule` giving the custom-color rule of the
 /// pack each texture comes from.
 pub fn build_level_with(
     level: &Level,
+    cell: f32,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
     recolor_rule: impl Fn(&str) -> RecolorRule,
 ) -> SceneMesh {
-    let (mut under, over) = build_level_parts(level, shadow, texture_size, recolor_rule);
+    let (mut under, over) = build_level_parts(level, cell, shadow, texture_size, recolor_rule);
     under.append(over);
     under
 }
@@ -151,6 +157,7 @@ pub fn build_level_with(
 /// floors and layers up to "Below Water", then the rest.
 pub fn build_level_parts(
     level: &Level,
+    cell: f32,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
     recolor_rule: impl Fn(&str) -> RecolorRule,
@@ -172,12 +179,18 @@ pub fn build_level_parts(
         tiles(&mut under, t, size(&t.tileset));
     }
     let mut over = SceneMesh::default();
+    let mut shades = path_shadows::stacks(level, cell).into_iter().peekable();
     for item in items {
         let mesh = if item.order().0 <= BELOW_WATER {
             &mut under
         } else {
             &mut over
         };
+        if let Item::Path(p) = item
+            && let Some(stack) = shades.next_if(|s| s.paths[0].id == p.id)
+        {
+            mesh.lay_shade(&stack);
+        }
         let first = mesh.vertices.len();
         match item {
             Item::Pattern(p) => pattern(mesh, p, size(&p.texture)),
@@ -842,6 +855,23 @@ impl SceneMesh {
         self.end();
     }
 
+    /// The shade of a stack of paths, which is drawn beforehand
+    /// ([`path_shadows::PathShadows`]), over all it can reach.
+    fn lay_shade(&mut self, stack: &path_shadows::Stack) {
+        self.begin(TextureKind::PathShade(stack.mask()), "", Wrap::Clamp);
+        let base = self.vertices.len() as u32;
+        let (lo, hi) = (stack.lo, stack.hi);
+        for pos in [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)] {
+            self.vertices.push(Vertex {
+                pos: pos.into(),
+                color: stack.channel(),
+                ..Default::default()
+            });
+        }
+        self.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        self.end();
+    }
+
     /// A drop shadow cast along `cast` (world units) from an object with
     /// transform `t`: its blurred silhouette (`half` the padded size)
     /// smeared from under the object to `cast` away. The quad covers the
@@ -1067,7 +1097,8 @@ const EDGE_LOOP_WINDOW: usize = 4 * PATH_SUBDIVISIONS;
 /// Collapses loops in one edge (`side`) of a strip. Segment `i`'s edge runs
 /// from `pts[i] + starts[i][side]` to `pts[i + 1] + ends[i + 1][side]`. When
 /// two edges cross, everything between them folded back on itself, so it
-/// all moves to the crossing point.
+/// all moves to the crossing point, unless the line itself loops round and
+/// crosses there ([`goes_round`]).
 fn trim_edge_loops(pts: &[Vec2], starts: &mut [[Vec2; 2]], ends: &mut [[Vec2; 2]], side: usize) {
     let segments = pts.len() - 1;
     let edge = |starts: &[[Vec2; 2]], ends: &[[Vec2; 2]], i: usize| {
@@ -1081,7 +1112,10 @@ fn trim_edge_loops(pts: &[Vec2], starts: &mut [[Vec2; 2]], ends: &mut [[Vec2; 2]
             .rev()
             .find_map(|j| {
                 let (b0, b1) = edge(starts, ends, j);
-                segment_intersection(a0, a1, b0, b1).map(|x| (j, x))
+                let x = segment_intersection(a0, a1, b0, b1)?;
+                let between = (i + 1..j).flat_map(|k| <[Vec2; 2]>::from(edge(starts, ends, k)));
+                let round: Vec<Vec2> = std::iter::once(x).chain(between).collect();
+                (!goes_round(&pts[i..=j + 1], &round)).then_some((j, x))
             });
         let Some((j, x)) = crossing else {
             i += 1;
@@ -1124,6 +1158,19 @@ fn trim_edge_loops(pts: &[Vec2], starts: &mut [[Vec2; 2]], ends: &mut [[Vec2; 2]
         }
         i = j + 1;
     }
+}
+
+/// Whether `edge`, a closed loop in one edge of the strip along `line`, is
+/// there because the line loops round too, rather than because it bends
+/// tighter than the strip is wide. A loop takes more than half a turn to
+/// come back across itself, and its edges go round the way it does; a fold's
+/// go round backwards.
+fn goes_round(line: &[Vec2], edge: &[Vec2]) -> bool {
+    let turn: f32 = line
+        .windows(3)
+        .map(|p| (p[1] - p[0]).angle_to(p[2] - p[1]))
+        .sum();
+    turn.abs() > std::f32::consts::PI && signed_area(edge) * turn > 0.0
 }
 
 /// Where segments `a0..a1` and `b0..b1` cross strictly inside both, if they
@@ -1382,7 +1429,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
         assert_eq!(mesh.vertices.len(), 12);
         let batches: Vec<_> = mesh
             .batches
@@ -1404,7 +1451,7 @@ mod tests {
             objects: vec![o],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(100, 50)));
         assert_eq!(mesh.vertices[0].uv, [1.0, 0.0]);
         // (-50, -25) rotated 90° clockwise (y down) -> (25, -50).
         let p = Vec2::from(mesh.vertices[0].pos);
@@ -1428,7 +1475,7 @@ mod tests {
             offset: Vec2::new(5.0, 10.0),
             blur: 20.0,
         };
-        let mesh = build_level(&level, &shadow, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, 256.0, &shadow, |_| Some(UVec2::new(100, 50)));
         let order: Vec<_> = mesh
             .batches
             .iter()
@@ -1448,7 +1495,7 @@ mod tests {
             enabled: false,
             ..shadow
         };
-        assert_eq!(build_level(&level, &off, |_| None).batches.len(), 3);
+        assert_eq!(build_level(&level, 256.0, &off, |_| None).batches.len(), 3);
     }
 
     #[test]
@@ -1470,7 +1517,7 @@ mod tests {
             offset: Vec2::new(0.0, 30.0),
             blur: 20.0,
         };
-        let mesh = build_level(&level, &shadow, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, 256.0, &shadow, |_| Some(UVec2::new(100, 50)));
         assert_eq!(mesh.batches[0].kind, TextureKind::Shadow(20));
         let quad = &mesh.vertices[..4];
         // The sun's in the west, so the shadow runs 30 east (as far as the
@@ -1497,7 +1544,7 @@ mod tests {
         }
         // Sunk to the horizon, it's longer.
         level.sun.angle = 10.0;
-        let mesh = build_level(&level, &shadow, |_| Some(UVec2::new(100, 50)));
+        let mesh = build_level(&level, 256.0, &shadow, |_| Some(UVec2::new(100, 50)));
         let far = mesh.vertices[..4]
             .iter()
             .map(|v| v.pos[0])
@@ -1535,7 +1582,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(512, 512)));
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(512, 512)));
         let area = |b: &Batch| -> f32 {
             mesh.indices[b.indices.start as usize..b.indices.end as usize]
                 .chunks_exact(3)
@@ -1741,6 +1788,7 @@ mod tests {
     #[test]
     fn paths_block_light_when_asked() {
         let fence = PathElement {
+            shadow: None,
             glow: Default::default(),
             id: 1,
             transform: Transform::default(),
@@ -1778,7 +1826,7 @@ mod tests {
             objects: vec![object("gone", 0, 0.0)],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| None);
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| None);
         assert_eq!(mesh.vertices[2].pos, [128.0, 128.0]);
     }
 
@@ -1801,7 +1849,7 @@ mod tests {
             walls: vec![wall],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
         let pos: Vec<[f32; 2]> = mesh.vertices.iter().map(|v| v.pos).collect();
         assert_eq!(
             pos,
@@ -1840,7 +1888,7 @@ mod tests {
                 walls: vec![wall(joint)],
                 ..Default::default()
             };
-            let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
+            let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
             let pos: Vec<Vec2> = mesh.vertices.iter().map(|v| v.pos.into()).collect();
             (pos, mesh.indices.len())
         };
@@ -1894,7 +1942,7 @@ mod tests {
             portals: vec![door(7), door(99)],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(100, 20)));
         // Each wall piece is six vertices: (edge, centerline, edge) at each end.
         let wall_verts: Vec<Vec2> = mesh.vertices[..18].iter().map(|v| v.pos.into()).collect();
         // First segment untouched, second split at 150 and 250.
@@ -1935,6 +1983,33 @@ mod tests {
         );
     }
 
+    /// A fence drawn straight across itself keeps its width all the way
+    /// round, either way round, while one with a loop smoothed into it
+    /// does too.
+    #[test]
+    fn a_path_that_crosses_itself_isnt_trimmed() {
+        let cross = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(300.0, 300.0),
+            Vec2::new(0.0, 300.0),
+            Vec2::new(300.0, 0.0),
+        ];
+        let back: Vec<Vec2> = cross.iter().rev().copied().collect();
+        for line in [cross.to_vec(), back, smooth_curve(&cross, false, 1.0)] {
+            let mut mesh = SceneMesh::default();
+            mesh.strip("a", &line, false, 60.0, 60.0, Color::WHITE, &[], false);
+            assert_eq!(mesh.vertices.len(), (line.len() - 1) * 6);
+            for v in mesh.vertices.chunks_exact(6) {
+                let at = |i: usize| Vec2::from(v[i].pos);
+                let along = (at(4) - at(1)).normalize();
+                for (edge, middle) in [(0, 1), (2, 1), (3, 4), (5, 4)] {
+                    let across = along.perp_dot(at(edge) - at(middle)).abs();
+                    assert!((across - 30.0).abs() < 0.5, "{across}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn subtract_gaps_splits_and_clips() {
         assert_eq!(subtract_gaps(0.0, 10.0, &[]), [(0.0, 10.0)]);
@@ -1967,7 +2042,7 @@ mod tests {
             patterns: vec![p],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.vertices[2].uv, [2.0, 2.0]);
     }
@@ -1992,7 +2067,7 @@ mod tests {
             patterns: vec![p],
             ..Default::default()
         };
-        let mesh = build_level(&level, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
+        let mesh = build_level(&level, 256.0, &NO_SHADOW, |_| Some(UVec2::new(256, 256)));
         assert_eq!(mesh.vertices[0].pos, [128.0, 0.0]);
         assert_eq!(mesh.vertices[0].uv, [0.0, 0.0]);
         assert_eq!(mesh.vertices[1].uv, [1.0, 0.0]);

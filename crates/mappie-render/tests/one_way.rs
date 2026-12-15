@@ -70,6 +70,7 @@ fn wall(side: BlockedSide) -> Wall {
 /// The same as a path.
 fn path(side: BlockedSide) -> PathElement {
     PathElement {
+        shadow: None,
         glow: Default::default(),
         id: 3,
         transform: Transform::default(),

@@ -435,6 +435,7 @@ mod tests {
     fn path_level() -> Level {
         Level {
             paths: vec![PathElement {
+                shadow: None,
                 glow: Default::default(),
                 id: 4,
                 transform: Transform {

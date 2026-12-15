@@ -5,9 +5,10 @@ use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, Pos2};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{EditBuilder, Element};
-use mappie_doc::{AssetPath, Level, PathElement, Transform};
+use mappie_doc::{AssetPath, Level, PathElement, PathShadow, Transform};
 use mappie_render::mesh::path_centerline;
 
+use crate::inspector::path_shadow_rows;
 use crate::line::{self, Finished, Line};
 use crate::objects::{DEFAULT_LAYER, layer_row};
 use crate::room::{Asset, picker};
@@ -29,6 +30,8 @@ pub struct PathTool {
     pub smooth: bool,
     /// Swap which side of the art faces which way.
     pub flipped: bool,
+    /// The shade it throws on what's beneath it.
+    pub shadow: Option<PathShadow>,
     pub snap: bool,
     /// Picker search text.
     query: String,
@@ -43,6 +46,7 @@ impl Default for PathTool {
             layer: DEFAULT_LAYER,
             smooth: true,
             flipped: false,
+            shadow: None,
             snap: false,
             query: String::new(),
             line: Line::default(),
@@ -113,6 +117,7 @@ impl PathTool {
             }
             ui.end_row();
             layer_row(ui, &mut self.layer, level);
+            path_shadow_rows(ui, std::slice::from_mut(&mut self.shadow));
         });
         ui.checkbox(&mut self.smooth, "Smooth")
             .on_hover_text("Curve through the points. Off joins them with straight lines.");
@@ -175,6 +180,7 @@ impl PathTool {
             *p -= position;
         }
         PathElement {
+            shadow: self.shadow,
             glow: Default::default(),
             id: 0,
             transform: Transform {

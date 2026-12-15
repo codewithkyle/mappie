@@ -56,6 +56,7 @@ fn map(light_height: Option<f32>) -> Document {
 /// a quarter of a cell wide.
 fn fence(height: Height) -> PathElement {
     PathElement {
+        shadow: None,
         glow: Default::default(),
         id: 2,
         transform: Transform::default(),
@@ -168,6 +169,7 @@ fn lower_blockers_cast_shadows_that_end() {
 /// `fence` of `height`, `id`, from `a` to `b`.
 fn fence_from(id: u64, height: Height, a: Vec2, b: Vec2) -> PathElement {
     PathElement {
+        shadow: None,
         id,
         points: vec![a, b],
         ..fence(height)

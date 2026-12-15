@@ -666,6 +666,58 @@ impl Glow {
     }
 }
 
+/// Which side of a path its shadow falls on, by the order of its points, as
+/// for [`BlockedSide`]: walking along it, `Right` is on your right. A
+/// cliff's art has its foot there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowSide {
+    #[default]
+    Both,
+    Left,
+    Right,
+}
+
+impl ShadowSide {
+    /// The other side; both sides stay both.
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::Both => Self::Both,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// The shade a path throws on what's beneath it, for the look of height:
+/// darkest along its art's outline, then fading out. It's the same in any
+/// light, unlike the shadows lights and the sun cast, and falls under the
+/// path and whatever it's joined to. Only Mappie draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PathShadow {
+    #[serde(default)]
+    pub side: ShadowSide,
+    /// How dark it is at the outline, 0 to 1 (black).
+    pub strength: f32,
+    /// How far from the outline it has faded away, in cells.
+    pub reach: f32,
+}
+
+impl PathShadow {
+    pub const MIN_REACH: f32 = 0.05;
+    pub const MAX_REACH: f32 = 4.0;
+}
+
+impl Default for PathShadow {
+    fn default() -> Self {
+        Self {
+            side: ShadowSide::Both,
+            strength: 0.6,
+            reach: 0.5,
+        }
+    }
+}
+
 /// Dungeondraft's `block_light`, and Mappie files from before vision-only
 /// blocking, say "blocks light" as true or false.
 impl From<bool> for Blocks {
@@ -804,6 +856,9 @@ pub struct PathElement {
     /// How it glows, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<Glow>,
+    /// The shade it throws on what's beneath it, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<PathShadow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1172,6 +1227,29 @@ mod tests {
         doc.levels[0].objects[0].in_water = true;
         let (back, notes) = Document::load(saved(&doc).as_bytes()).unwrap();
         assert!(back.levels[0].objects[0].in_water && notes.is_empty());
+    }
+
+    #[test]
+    fn a_paths_shadow_is_saved_only_when_it_has_one() {
+        let path = serde_json::json!({
+            "id": 1, "transform": Transform::default(), "points": [[0.0, 0.0], [9.0, 0.0]],
+            "closed": false, "smoothness": 1.0, "texture": "", "width": 256.0, "layer": 100,
+            "fade_in": false, "fade_out": false, "grow": false, "shrink": false, "blocks": "none",
+        });
+        let mut path: PathElement = serde_json::from_value(path).unwrap();
+        assert_eq!(path.shadow, None, "older maps' don't");
+        let json = serde_json::to_value(&path).unwrap();
+        assert!(json.get("shadow").is_none());
+        path.shadow = Some(PathShadow {
+            side: ShadowSide::Left,
+            ..PathShadow::default()
+        });
+        let json = serde_json::to_value(&path).unwrap();
+        assert_eq!(json["shadow"]["side"], "left");
+        let back: PathElement = serde_json::from_value(json).unwrap();
+        assert_eq!(back, path);
+        assert_eq!(ShadowSide::Left.flipped(), ShadowSide::Right);
+        assert_eq!(ShadowSide::Both.flipped(), ShadowSide::Both);
     }
 
     #[test]

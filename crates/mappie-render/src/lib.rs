@@ -9,6 +9,7 @@ pub mod glow;
 pub mod headless;
 pub mod lighting;
 pub mod mesh;
+mod path_shadows;
 mod smoke;
 mod standing;
 pub mod terrain;
@@ -28,6 +29,7 @@ use wgpu::util::DeviceExt;
 use bloom::{Bloom, BloomKey};
 use lighting::{Baked, LightBaker, LightGrid, WaterLight};
 use mesh::{Batch, SceneMesh, Vertex};
+use path_shadows::{PathShadows, SHADE_FORMAT};
 use smoke::SmokeGpu;
 use standing::{NOWHERE, Outlines, Standing};
 use terrain::LayerCache;
@@ -263,6 +265,8 @@ struct LevelArt {
     water: Option<(mappie_doc::Water, WaterGpu)>,
     /// The objects standing in the water, if any.
     standing: Option<Standing>,
+    /// The shade paths throw, if any.
+    path_shadows: Option<PathShadows>,
     /// Everything over the water.
     mesh: GpuMesh,
     /// Smoke, over all of that.
@@ -286,6 +290,7 @@ impl LevelArt {
             under: GpuMesh::new(device, SceneMesh::default()),
             water: None,
             standing: None,
+            path_shadows: None,
             mesh: GpuMesh::new(device, SceneMesh::default()),
             smoke: None,
         }
@@ -316,6 +321,8 @@ struct Offscreen {
     /// How far everything is from the objects standing in the water, and
     /// what water reads it through. Made when there are some.
     standing: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    /// How dark paths' shade is, as many as have been needed.
+    path_shadows: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
     /// How much of it is smoke ([`SMOKE_FORMAT`]). Made when there's some.
     smoke: Option<wgpu::TextureView>,
 }
@@ -341,10 +348,15 @@ pub struct Renderer {
     effects_params: wgpu::Buffer,
     /// Draws how far everything is from what stands in the water.
     standing_pipeline: wgpu::RenderPipeline,
-    standing_layout: wgpu::BindGroupLayout,
+    /// A texture over the view, to read pixel for pixel.
+    over_view_layout: wgpu::BindGroupLayout,
     /// For water that nothing stands in.
     nothing_standing: wgpu::BindGroup,
     outlines: Outlines,
+    /// Draws how dark paths' shade is.
+    path_shade_pipeline: wgpu::RenderPipeline,
+    /// Lays that shade over the map.
+    path_shadow_pipeline: wgpu::RenderPipeline,
     /// Binds the same things as `water_layout`.
     smoke_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -555,13 +567,13 @@ impl Renderer {
             ],
         });
         let water_shader = shader("water", include_str!("shaders/water.wgsl"));
-        let standing_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("distance from what stands in water"),
+        let over_view_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("over the view"),
             entries: &[texture_entry(0)],
         });
         let far = [water::f16_bits(NOWHERE)];
         let far = water::distance_texture(device, queue, UVec2::ONE, &far);
-        let nothing_standing = standing_group(device, &standing_layout, &far);
+        let nothing_standing = over_view_group(device, &over_view_layout, &far);
         // The nearest of them wins.
         let keep_least = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -585,10 +597,44 @@ impl Renderer {
                 alpha: keep_least,
             }),
         );
+        let path_shadows_shader = shader("path shadows", include_str!("shaders/path_shadows.wgsl"));
+        // The darkest of a stack's paths wins.
+        let keep_darkest = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        };
+        let path_shade_pipeline = pipeline(
+            device,
+            "path shade",
+            &[&globals_layout, &textures.layout],
+            &path_shadows_shader,
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<path_shadows::Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &path_shadows::Vertex::ATTRIBUTES,
+            })],
+            ("vs_shade", "fs_shade"),
+            &[SHADE_FORMAT],
+            Some(wgpu::BlendState {
+                color: keep_darkest,
+                alpha: keep_darkest,
+            }),
+        );
+        let path_shadow_pipeline = pipeline(
+            device,
+            "path shadows",
+            &[&globals_layout, &over_view_layout],
+            &path_shadows_shader,
+            &vertex_layout,
+            ("vs_lay", "fs_lay"),
+            &MAP_TARGETS,
+            premultiplied,
+        );
         let water_bake_pipeline = pipeline(
             device,
             "water for bouncing light",
-            &[&globals_layout, &water_layout, &standing_layout],
+            &[&globals_layout, &water_layout, &over_view_layout],
             &water_shader,
             &[],
             ("vs_map", "fs_bake"),
@@ -622,7 +668,7 @@ impl Renderer {
             &[
                 &globals_layout,
                 &water_layout,
-                &standing_layout,
+                &over_view_layout,
                 &effects_layout,
             ],
             &water_shader,
@@ -728,9 +774,11 @@ impl Renderer {
             effects_layout,
             effects_params,
             standing_pipeline,
-            standing_layout,
+            over_view_layout,
             nothing_standing,
             outlines: Outlines::default(),
+            path_shade_pipeline,
+            path_shadow_pipeline,
             smoke_pipeline,
             grid_pipeline,
             blit_pipeline,
@@ -991,6 +1039,15 @@ impl Renderer {
         self.textures
             .load_all(device, queue, assets, shadow_kind, casters);
 
+        // Art that failed to load, or is our own, is taken as solid.
+        let outlines = path_shadows::textures(level)
+            .into_iter()
+            .filter(|&p| self.textures.get(TextureKind::Color, p).is_some())
+            .filter(|p| !p.starts_with(textures::BUILT_IN))
+            .collect::<Vec<_>>();
+        self.textures
+            .load_all(device, queue, assets, TextureKind::Outline, outlines);
+
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
         let rule = |p: &str| assets.recolor_rule(p);
         let cell = doc.grid.cell_size;
@@ -1007,10 +1064,11 @@ impl Renderer {
             .as_ref()
             .map(|c| c.floor.clone())
             .unwrap_or_default();
-        let (floors, over) = mesh::build_level_parts(level, shadow, size, rule);
+        let (floors, over) = mesh::build_level_parts(level, cell, shadow, size, rule);
         under.append(floors);
         art.under = GpuMesh::new(device, under);
         art.mesh = GpuMesh::new(device, over);
+        art.path_shadows = PathShadows::new(device, &self.textures, level, cell);
         let water = level
             .water
             .as_ref()
@@ -1148,6 +1206,7 @@ impl Renderer {
                 glow: target("map glow", GLOW_FORMAT),
                 beneath: None,
                 standing: None,
+                path_shadows: Vec::new(),
                 smoke: None,
             });
         }
@@ -1170,8 +1229,17 @@ impl Renderer {
             .is_some_and(|s| s.art.standing.is_some());
         if stands && offscreen.standing.is_none() {
             let view = map_target(device, viewport_px, "standing in water", DISTANCE_FORMAT);
-            let group = standing_group(device, &self.standing_layout, &view);
+            let group = over_view_group(device, &self.over_view_layout, &view);
             offscreen.standing = Some((view, group));
+        }
+        let shades = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.art.path_shadows.as_ref());
+        for _ in offscreen.path_shadows.len()..shades.map_or(0, PathShadows::masks) {
+            let view = map_target(device, viewport_px, "path shade", SHADE_FORMAT);
+            let group = over_view_group(device, &self.over_view_layout, &view);
+            offscreen.path_shadows.push((view, group));
         }
         let offscreen = self.offscreen.as_ref().unwrap();
 
@@ -1300,6 +1368,10 @@ impl Renderer {
             }
             _ => &self.nothing_standing,
         };
+        let shades = &offscreen.path_shadows;
+        if let Some(scene) = &self.scene {
+            self.draw_path_shade(encoder, &self.globals_bind_group, shades, &scene.art);
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("map"),
             color_attachments: &[
@@ -1310,7 +1382,7 @@ impl Renderer {
         });
         let Some(scene) = &self.scene else { return };
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
-        self.draw_ground(&mut pass, &scene.art);
+        self.draw_ground(&mut pass, &scene.art, shades);
         if let (Some((_, water)), Some(beneath)) = (&scene.art.water, &offscreen.beneath) {
             // Water shows what's drawn so far bent, so it needs a copy.
             drop(pass);
@@ -1339,7 +1411,7 @@ impl Renderer {
             pass.set_bind_group(3, &group, &[]);
             pass.draw(0..6, 0..1);
         }
-        self.draw_over(&mut pass, &scene.art);
+        self.draw_over(&mut pass, &scene.art, shades);
         if let (Some(smoke), Some(cover)) = (&scene.art.smoke, &offscreen.smoke) {
             // A pass of its own, as it also draws how much of it there is.
             drop(pass);
@@ -1458,30 +1530,88 @@ impl Renderer {
         standing.draw(&mut pass);
     }
 
+    /// Draws how dark the shade of `art`'s paths is into `masks`, as
+    /// `globals` see it.
+    fn draw_path_shade(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        globals: &wgpu::BindGroup,
+        masks: &[(wgpu::TextureView, wgpu::BindGroup)],
+        art: &LevelArt,
+    ) {
+        let Some(shade) = &art.path_shadows else {
+            return;
+        };
+        for (i, (view, _)) in masks.iter().enumerate().take(shade.masks()) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("path shade"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.path_shade_pipeline);
+            pass.set_bind_group(0, globals, &[]);
+            shade.draw(&mut pass, i);
+        }
+    }
+
     /// Draws a level's ground and what else lies under its water. The
-    /// globals are already bound, as for the rest.
-    fn draw_ground(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt) {
+    /// globals are already bound, as for the rest, and `shades` drawn
+    /// ([`Renderer::draw_path_shade`]).
+    fn draw_ground(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        art: &LevelArt,
+        shades: &[(wgpu::TextureView, wgpu::BindGroup)],
+    ) {
         if let Some(terrain) = &art.terrain {
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_bind_group(1, &terrain.bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
         pass.set_pipeline(&self.sprite_pipeline);
-        self.draw_mesh(pass, &art.under);
+        self.draw_mesh(pass, &art.under, shades);
     }
 
     /// Draws what's over a level's water, all but its smoke, which lies
     /// over whatever else is drawn and isn't what light bounces off.
-    fn draw_over(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt) {
+    fn draw_over(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        art: &LevelArt,
+        shades: &[(wgpu::TextureView, wgpu::BindGroup)],
+    ) {
         pass.set_pipeline(&self.sprite_pipeline);
-        self.draw_mesh(pass, &art.mesh);
+        self.draw_mesh(pass, &art.mesh, shades);
     }
 
-    /// Draws `mesh` with the current pipeline.
-    fn draw_mesh(&self, pass: &mut wgpu::RenderPass<'_>, mesh: &GpuMesh) {
+    /// Draws `mesh` with the current pipeline, which is the sprites' if
+    /// there are any of paths' `shades` in it.
+    fn draw_mesh(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh: &GpuMesh,
+        shades: &[(wgpu::TextureView, wgpu::BindGroup)],
+    ) {
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
         for batch in &mesh.batches {
+            if let TextureKind::PathShade(mask) = batch.kind {
+                if let Some((_, group)) = shades.get(mask) {
+                    pass.set_pipeline(&self.path_shadow_pipeline);
+                    pass.set_bind_group(1, group, &[]);
+                    pass.draw_indexed(batch.indices.clone(), 0, 0..1);
+                    pass.set_pipeline(&self.sprite_pipeline);
+                }
+                continue;
+            }
             let Some(tex) = self.textures.get(batch.kind, &batch.texture).or_else(|| {
                 // A missing asset shows as the checker; its shadow is just skipped.
                 (batch.kind == TextureKind::Color).then_some(&self.textures.missing)
@@ -1585,8 +1715,18 @@ impl Renderer {
                 &view,
                 &scene.art,
             );
-            standing_group(device, &self.standing_layout, &view)
+            over_view_group(device, &self.over_view_layout, &view)
         });
+        let shades = scene.art.path_shadows.as_ref();
+        let shades: Vec<_> = (0..shades.map_or(0, PathShadows::masks))
+            .map(|_| {
+                let view = target("path shade for lighting", SHADE_FORMAT);
+                let group = over_view_group(device, &self.over_view_layout, &view);
+                (view, group)
+            })
+            .collect();
+        let globals = &self.bake_globals_bind_group;
+        self.draw_path_shade(&mut encoder, globals, &shades, &scene.art);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting albedo"),
@@ -1597,7 +1737,7 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
-            self.draw_ground(&mut pass, &scene.art);
+            self.draw_ground(&mut pass, &scene.art, &shades);
             if let Some((_, water)) = &scene.art.water {
                 pass.set_pipeline(&self.water_bake_pipeline);
                 pass.set_bind_group(1, &water.bind_group, &[]);
@@ -1605,7 +1745,7 @@ impl Renderer {
                 pass.set_bind_group(2, standing, &[]);
                 pass.draw(0..6, 0..1);
             }
-            self.draw_over(&mut pass, &scene.art);
+            self.draw_over(&mut pass, &scene.art, &shades);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1615,14 +1755,14 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
             pass.set_pipeline(&self.mask_pipeline);
-            self.draw_mesh(&mut pass, &scene.occluders);
+            self.draw_mesh(&mut pass, &scene.occluders, &[]);
             if let Some(mesh) = scene
                 .covered
                 .as_ref()
                 .filter(|_| mappie_doc::sun::needs_covered(level))
             {
                 pass.set_pipeline(&self.covered_pipeline);
-                self.draw_mesh(&mut pass, mesh);
+                self.draw_mesh(&mut pass, mesh, &[]);
             }
         }
         let shore = scene.art.water.as_ref();
@@ -1690,14 +1830,14 @@ impl Renderer {
     }
 }
 
-/// What water reads the distances in `view` from what stands in it through.
-fn standing_group(
+/// What a shader reads `view`, a texture over the view, through.
+fn over_view_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("distance from what stands in water"),
+        label: Some("over the view"),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
@@ -1875,6 +2015,10 @@ mod shader_tests {
             (
                 "standing",
                 format!("{common}\n{}", include_str!("shaders/standing.wgsl")),
+            ),
+            (
+                "path shadows",
+                format!("{common}\n{}", include_str!("shaders/path_shadows.wgsl")),
             ),
             (
                 "smoke",

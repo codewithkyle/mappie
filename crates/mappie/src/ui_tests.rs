@@ -2562,6 +2562,76 @@ fn the_path_tool_draws_a_cliff_edge() {
 }
 
 #[test]
+fn paths_throw_shadows() {
+    use crate::inspector::{PATH_SHADOW, PATH_SHADOW_REACH};
+    use mappie_doc::{PathShadow, ShadowSide};
+    let Some(mut h) = harness() else { return };
+    let start = current_level(&h);
+    let shadows = |h: &Harness<App>| -> Vec<Option<PathShadow>> {
+        current_level(h).paths.iter().map(|p| p.shadow).collect()
+    };
+    let tick = |h: &mut Harness<App>| {
+        h.get_by_role_and_label(Role::CheckBox, PATH_SHADOW).click();
+        h.run_steps(3);
+    };
+    let one = ElementRef {
+        kind: Kind::Path,
+        id: start.paths[0].id,
+    };
+    h.state_mut().doc.as_mut().unwrap().selection = [one].into_iter().collect();
+    h.run_steps(2);
+    assert!(
+        h.query_by_label(PATH_SHADOW_REACH).is_none(),
+        "off, so away"
+    );
+    tick(&mut h);
+    assert_eq!(shadows(&h), [Some(PathShadow::default()), None]);
+    assert!(h.query_all_by_label(PATH_SHADOW_REACH).next().is_some());
+
+    // One side, then the other.
+    let side = |h: &Harness<App>| shadows(h)[0].unwrap().side;
+    h.get_by_value("Both sides").click();
+    h.run_steps(2);
+    h.get_by_label("One side").click();
+    h.run_steps(3);
+    assert_eq!(side(&h), ShadowSide::Right);
+    h.get_by_label("Flip").click();
+    h.run_steps(3);
+    assert_eq!(side(&h), ShadowSide::Left);
+    shot(&mut h, "path-shadow");
+
+    // Many at once: those that have one keep theirs.
+    select_kind(&mut h, Kind::Path);
+    tick(&mut h);
+    assert_eq!(side(&h), ShadowSide::Left);
+    assert_eq!(shadows(&h)[1], Some(PathShadow::default()));
+    h.get_by_value("Mixed").click();
+    h.run_steps(2);
+    h.get_by_label("Both sides").click();
+    h.run_steps(3);
+    assert_eq!(shadows(&h), [Some(PathShadow::default()); 2]);
+    tick(&mut h);
+    assert_eq!(shadows(&h), [None; 2]);
+    for _ in 0..6 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    assert_eq!(current_level(&h).paths, start.paths);
+
+    // New paths ask the same.
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    key(&mut h, Modifiers::NONE, Key::P);
+    h.state_mut().paths.texture = h.state().path_textures[0].path.clone();
+    h.run_steps(2);
+    tick(&mut h);
+    for at in [Vec2::new(-3.0, 0.0), Vec2::new(3.0, 0.0)] {
+        let (_, at) = around_middle(&h, at);
+        click(&mut h, at, Modifiers::NONE);
+    }
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(shadows(&h), [None, None, Some(PathShadow::default())]);
+}
+
+#[test]
 fn a_paths_points_can_be_edited() {
     let Some(mut h) = harness() else { return };
     let start = current_level(&h);

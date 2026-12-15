@@ -766,6 +766,7 @@ mod tests {
 
     fn path(points: &[(f32, f32)], closed: bool, blocks: Blocks) -> PathElement {
         PathElement {
+            shadow: None,
             glow: Default::default(),
             id: 50,
             transform: Transform::default(),

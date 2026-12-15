@@ -5,7 +5,8 @@ use eframe::egui;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Element, Kind};
 use mappie_doc::{
-    BlockedSide, Blocks, Color, Glow, Height, Layer, Lighting, PortalKind, Transform,
+    BlockedSide, Blocks, Color, Glow, Height, Layer, Lighting, PathShadow, PortalKind, ShadowSide,
+    Transform,
 };
 
 use crate::objects::layer_ui;
@@ -178,6 +179,11 @@ pub fn ui(
                     "Edit width",
                 );
                 ui.end_row();
+                let mut shadows = [p.shadow];
+                if let Some(edit) = path_shadow_rows(ui, &mut shadows) {
+                    [p.shadow] = shadows;
+                    n.edit = Some(edit);
+                }
             }
             Element::Pattern(p) => {
                 position(ui, &mut p.transform.position, cell, &mut n);
@@ -616,8 +622,153 @@ pub fn group_ui(
             }
             ui.end_row();
         }
+        let mut copies = group.to_vec();
+        let mut shadows: Vec<Option<PathShadow>> = copies
+            .iter_mut()
+            .filter_map(path_shadow_of)
+            .map(|s| *s)
+            .collect();
+        if !shadows.is_empty()
+            && let Some((label, merge)) = path_shadow_rows(ui, &mut shadows)
+        {
+            for (v, s) in copies.iter_mut().filter_map(path_shadow_of).zip(shadows) {
+                *v = s;
+            }
+            edited = Some((copies, label, merge));
+        }
     });
     edited
+}
+
+/// The shade `e` throws, if it's a path.
+fn path_shadow_of(e: &mut Element) -> Option<&mut Option<PathShadow>> {
+    match e {
+        Element::Path(p) => Some(&mut p.shadow),
+        _ => None,
+    }
+}
+
+/// The rows for the shade paths throw, as in [`path_shadow_rows`].
+pub const PATH_SHADOW: &str = "Shadow";
+pub const PATH_SHADOW_SIDE: &str = "Falls on";
+pub const PATH_SHADOW_STRENGTH: &str = "Darkness";
+pub const PATH_SHADOW_REACH: &str = "Reach";
+
+/// Rows of a form for the shade paths throw (`shadows`, one for each):
+/// whether they do, and if they all do, the side, darkness and reach of the
+/// first's, which changing sets for all. Returns the undo label and
+/// whether it continues the last frame's edit.
+pub fn path_shadow_rows(
+    ui: &mut egui::Ui,
+    shadows: &mut [Option<PathShadow>],
+) -> Option<(&'static str, bool)> {
+    let mut edit = None;
+    let on = shadows.iter().flatten().count();
+    let mut all = on > 0 && on == shadows.len();
+    let label = ui.label(PATH_SHADOW);
+    let r = ui
+        .add(egui::Checkbox::without_text(&mut all).indeterminate(on > 0 && on < shadows.len()))
+        .labelled_by(label.id)
+        .on_hover_text(
+            "Darkens what's beneath it along its outline, fading out, to make it look \
+             tall: for cliffs and walls. The same in any light. Only Mappie draws this.",
+        );
+    if r.changed() {
+        for s in shadows.iter_mut() {
+            *s = all.then(|| s.unwrap_or_default());
+        }
+        edit = Some((
+            if all {
+                "Turn shadow on"
+            } else {
+                "Turn shadow off"
+            },
+            false,
+        ));
+    }
+    ui.end_row();
+    let Some(&Some(first)) = shadows.first() else {
+        return edit;
+    };
+    if shadows.iter().any(Option::is_none) {
+        return edit;
+    }
+
+    let label = ui.label(PATH_SHADOW_SIDE);
+    ui.horizontal(|ui| {
+        let name = |one: bool| if one { "One side" } else { "Both sides" };
+        let one = |s: &PathShadow| s.side != ShadowSide::Both;
+        let same = shadows.iter().flatten().all(|s| one(s) == one(&first));
+        egui::ComboBox::from_id_salt("path shadow side")
+            .selected_text(if same { name(one(&first)) } else { "Mixed" })
+            .show_ui(ui, |ui| {
+                for v in [false, true] {
+                    let chosen = same && one(&first) == v;
+                    if ui.selectable_label(chosen, name(v)).clicked() && !chosen {
+                        for s in shadows.iter_mut().flatten() {
+                            s.side = match (v, s.side) {
+                                (false, _) => ShadowSide::Both,
+                                // Where a cliff's art has its foot.
+                                (true, ShadowSide::Both) => ShadowSide::Right,
+                                (true, side) => side,
+                            };
+                        }
+                        edit = Some(("Edit shadow side", false));
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id)
+            .on_hover_text("One side suits a cliff, whose top shouldn't be in its own shadow.");
+        let flip = ui
+            .add_enabled(shadows.iter().flatten().any(one), egui::Button::new("Flip"))
+            .on_hover_text("Put the shadow on the other side.");
+        if flip.clicked() {
+            for s in shadows.iter_mut().flatten() {
+                s.side = s.side.flipped();
+            }
+            edit = Some(("Flip shadow", false));
+        }
+    });
+    ui.end_row();
+
+    let label = ui.label(PATH_SHADOW_STRENGTH);
+    let mut percent = first.strength * 100.0;
+    let r = ui
+        .add(
+            egui::Slider::new(&mut percent, 0.0..=100.0)
+                .max_decimals(0)
+                .suffix("%"),
+        )
+        .labelled_by(label.id)
+        .on_hover_text("How dark it is right beside the path.");
+    if r.changed() {
+        for s in shadows.iter_mut().flatten() {
+            s.strength = percent / 100.0;
+        }
+        edit = Some(("Edit shadow darkness", r.dragged() && !r.drag_started()));
+    }
+    ui.end_row();
+
+    let label = ui.label(PATH_SHADOW_REACH);
+    let mut reach = first.reach;
+    let r = ui
+        .add(
+            egui::Slider::new(&mut reach, PathShadow::MIN_REACH..=PathShadow::MAX_REACH)
+                .logarithmic(true)
+                .max_decimals(2)
+                .suffix(" cells"),
+        )
+        .labelled_by(label.id)
+        .on_hover_text("How far from the path it fades out. Further looks taller.");
+    if r.changed() {
+        for s in shadows.iter_mut().flatten() {
+            s.reach = reach;
+        }
+        edit = Some(("Edit shadow reach", r.dragged() && !r.drag_started()));
+    }
+    ui.end_row();
+    edit
 }
 
 /// The groups of settings that fold away under a selection's.
@@ -1012,6 +1163,7 @@ mod tests {
 
     fn path(width: f32) -> Element {
         Element::Path(mappie_doc::PathElement {
+            shadow: None,
             glow: Default::default(),
             id: 1,
             transform: Transform::default(),

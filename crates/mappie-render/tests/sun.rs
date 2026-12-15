@@ -66,6 +66,7 @@ fn map() -> Document {
         blocked_side: Default::default(),
     });
     level.paths.push(PathElement {
+        shadow: None,
         glow: Default::default(),
         id: 3,
         transform: Transform::default(),

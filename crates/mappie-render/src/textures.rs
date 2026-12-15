@@ -14,6 +14,8 @@ use image::RgbaImage;
 use mappie_assets::AssetLibrary;
 use wgpu::util::DeviceExt;
 
+use crate::path_shadows::bake_outline;
+
 /// How a texture repeats when sampled outside 0..1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Wrap {
@@ -35,6 +37,12 @@ pub enum TextureKind {
     /// The asset's silhouette blurred by this radius (world units at scale
     /// 1), padded by the radius on every side. White, premultiplied.
     Shadow(u32),
+    /// Distances from the asset's outline, for the shade a path with it
+    /// throws ([`crate::path_shadows::bake_outline`]).
+    Outline,
+    /// Not an asset's: how dark paths' shade is, drawn over the view
+    /// beforehand, by which of those textures it is.
+    PathShade(usize),
 }
 
 /// Shadow silhouettes are baked at most this big; they're blurry anyway.
@@ -108,6 +116,8 @@ pub struct TextureCache {
     pub neutral: GpuTexture,
     /// Textures Mappie makes itself, by their [`BUILT_IN`] names.
     built_in: Vec<(&'static str, GpuTexture)>,
+    /// The outline of art that's opaque all over.
+    solid: GpuTexture,
 }
 
 /// Plain white, for areas drawn in a plain colour.
@@ -117,7 +127,7 @@ pub const WHITE: &str = "mappie:white";
 pub const EDGE_SHADE: &str = "mappie:edge-shade";
 
 /// Every texture name that starts with this is one of Mappie's own.
-const BUILT_IN: &str = "mappie:";
+pub(crate) const BUILT_IN: &str = "mappie:";
 
 impl TextureCache {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
@@ -176,6 +186,14 @@ impl TextureCache {
             let a = if v < 0.5 { 0.0 } else { t * t };
             image::Rgba([255, 255, 255, (a * 255.0).round() as u8])
         });
+        let solid = upload(
+            device,
+            queue,
+            &layout,
+            &samplers,
+            "solid outline",
+            &prepare(RgbaImage::clone(&white), 64, TextureKind::Outline),
+        );
         let built_in = [(WHITE, white), (EDGE_SHADE, shade)]
             .into_iter()
             .map(|(name, img)| {
@@ -198,6 +216,7 @@ impl TextureCache {
             missing,
             neutral,
             built_in,
+            solid,
         }
     }
 
@@ -217,6 +236,12 @@ impl TextureCache {
 
     pub fn size(&self, kind: TextureKind, path: &str) -> Option<UVec2> {
         self.get(kind, path).map(|t| t.size)
+    }
+
+    /// `path`'s outline, if it's loaded; otherwise, as for missing art, all
+    /// of it's opaque.
+    pub(crate) fn outline(&self, path: &str) -> &GpuTexture {
+        self.get(TextureKind::Outline, path).unwrap_or(&self.solid)
     }
 
     /// Drops shadow textures baked with a different blur than `keep`.
@@ -374,8 +399,10 @@ fn upload(
 
 /// Caps size at `max_dim`, premultiplies color textures, and builds the mip chain.
 pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedTexture {
-    if let TextureKind::Shadow(radius) = kind {
-        img = bake_shadow(&img, radius);
+    match kind {
+        TextureKind::Shadow(radius) => img = bake_shadow(&img, radius),
+        TextureKind::Outline => img = bake_outline(&img),
+        TextureKind::Color | TextureKind::Data | TextureKind::PathShade(_) => {}
     }
     if img.width() > max_dim || img.height() > max_dim {
         let scale = max_dim as f32 / img.width().max(img.height()) as f32;
@@ -383,7 +410,7 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
         let h = ((img.height() as f32 * scale) as u32).max(1);
         img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     }
-    if kind != TextureKind::Data {
+    if !matches!(kind, TextureKind::Data | TextureKind::Outline) {
         for p in img.pixels_mut() {
             let a = p[3] as u16;
             for c in &mut p.0[..3] {
