@@ -1,5 +1,6 @@
 //! How the app looks, and the small pieces every panel is built from.
 
+use eframe::egui::collapsing_header::CollapsingState;
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Response, RichText, Sense, Stroke, TextStyle,
     Theme, Ui, Vec2,
@@ -89,6 +90,81 @@ pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(title).size(12.5).strong());
     ui.add_space(1.0);
+}
+
+fn fold_id(title: &str) -> egui::Id {
+    egui::Id::unique(("fold", title))
+}
+
+fn folds_changed_id() -> egui::Id {
+    egui::Id::unique("folds changed")
+}
+
+/// Opens or closes the [`fold`] called `title`.
+pub fn set_fold(ctx: &egui::Context, title: &str, open: bool) {
+    let mut state = CollapsingState::load_with_default_open(ctx, fold_id(title), open);
+    state.set_open(open);
+    state.store(ctx);
+}
+
+/// The folds opened or closed by hand since this was last asked, and which
+/// way each went.
+pub fn take_fold_changes(ctx: &egui::Context) -> Vec<(String, bool)> {
+    ctx.data_mut(|d| d.remove_temp(folds_changed_id()))
+        .unwrap_or_default()
+}
+
+/// A group of settings that folds away under its title: click the title to
+/// open or close it. `note` is shown faintly at the title's far end, to say
+/// something about what's inside while it's closed. `title` names the fold,
+/// so no two may share one.
+pub fn fold(ui: &mut Ui, title: &str, note: &str, starts_open: bool, body: impl FnOnce(&mut Ui)) {
+    let mut state = CollapsingState::load_with_default_open(ui.ctx(), fold_id(title), starts_open);
+    ui.add_space(2.0);
+    let size = egui::vec2(ui.available_width(), 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, title));
+    if response.clicked() {
+        state.toggle(ui);
+        let change = (title.to_owned(), state.is_open());
+        ui.data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<(String, bool)>>(folds_changed_id())
+                .push(change);
+        });
+    }
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            ui.visuals().widgets.hovered.weak_bg_fill
+        } else {
+            WELL
+        };
+        ui.painter().rect_filled(rect, 3.0, fill);
+        let mut arrow = response.clone();
+        arrow.rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 12.0, rect.center().y),
+            Vec2::splat(11.0),
+        );
+        egui::collapsing_header::paint_default_icon(ui, state.openness(ui.ctx()), &arrow);
+        ui.painter().text(
+            egui::pos2(rect.left() + 24.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(12.5),
+            ui.visuals().strong_text_color(),
+        );
+        ui.painter().text(
+            egui::pos2(rect.right() - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            note,
+            FontId::proportional(11.5),
+            ui.visuals().weak_text_color(),
+        );
+    }
+    state.show_body_unindented(ui, |ui| {
+        ui.add_space(2.0);
+        body(ui);
+        ui.add_space(6.0);
+    });
 }
 
 /// Label-and-control rows whose columns line up with other panels'.

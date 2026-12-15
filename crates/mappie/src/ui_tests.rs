@@ -1520,7 +1520,7 @@ fn panels_follow_the_tool() {
 
     // Map-wide settings live on their own page, not under every tool.
     assert!(h.query_by_label("Lighting on").is_none());
-    h.get_by_label("Map").click();
+    h.get_by_label("Global").click();
     h.run_steps(2);
     assert!(h.query_by_label("Lighting on").is_some());
     assert!(h.query_by_label("Placing").is_none());
@@ -1810,6 +1810,13 @@ fn button(h: &mut Harness<App>, name: &str) {
     h.run_steps(3);
 }
 
+/// Opens the group called `name` on the Global page, or closes it.
+fn fold(h: &mut Harness<App>, name: &str) {
+    h.get_by_role_and_label(Role::DisclosureTriangle, name)
+        .click();
+    h.run_steps(3);
+}
+
 fn scratch_file(name: &str) -> PathBuf {
     let dir = root().join("target/ui-tests");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2070,7 +2077,7 @@ fn a_side_cannot_take_the_map_below_one_cell() {
         ..Default::default()
     };
     h.state_mut().create(new);
-    h.state_mut().side_tab = crate::panels::SideTab::Map;
+    h.state_mut().side_tab = crate::panels::SideTab::Global;
     h.run_steps(3);
     shot(&mut h, "resize-map-tab");
     button(&mut h, "Resize…");
@@ -3819,9 +3826,10 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     h.run_steps(2);
     assert_eq!(light_of(&h).height, None);
 
-    // The map's light height is on the Map page.
-    h.get_by_label("Map").click();
+    // The map's light height is on the Global page.
+    h.get_by_label("Global").click();
     h.run_steps(2);
+    fold(&mut h, "Heights");
     h.get_by_role_and_label(Role::Slider, "Light height")
         .set_value_accesskit(2.0);
     h.run_steps(3);
@@ -3865,7 +3873,7 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
 }
 
 #[test]
-fn the_sun_is_set_on_the_map_page() {
+fn the_sun_is_set_on_the_global_page() {
     let Some(mut h) = harness() else { return };
     // A small map with a walled room and crates outside, in daylight shade.
     let outpost = current_level(&h);
@@ -3917,8 +3925,11 @@ fn the_sun_is_set_on_the_map_page() {
     h.state_mut().show_document(doc, None, Vec::new());
     h.run_steps(3);
     let sun = |h: &Harness<App>| current_level(h).sun;
-    h.get_by_label("Map").click();
+    h.get_by_label("Global").click();
     h.run_steps(2);
+    for group in ["Heights", "Sun and moon", "Sky light"] {
+        fold(&mut h, group);
+    }
     assert!(!sun(&h).enabled);
     shot(&mut h, "sun-off");
 
@@ -3965,11 +3976,54 @@ fn the_sun_is_set_on_the_map_page() {
 }
 
 #[test]
-fn the_look_and_clouds_are_set_on_the_map_page() {
+fn groups_on_the_global_page_fold_away_and_stay_that_way() {
+    let Some(mut h) = harness() else { return };
+    let exposure = |h: &Harness<App>| {
+        h.query_by_role_and_label(Role::Slider, "Exposure")
+            .is_some()
+    };
+    h.get_by_label("Global").click();
+    h.run_steps(2);
+    // Only the first few settings show to begin with.
+    assert!(h.query_by_label("Lighting on").is_some());
+    assert!(h.query_by_label("Bounce").is_none());
+    assert!(!exposure(&h));
+    shot(&mut h, "global-folded");
+
+    fold(&mut h, "Look");
+    assert!(exposure(&h));
+    fold(&mut h, "Lighting");
+    assert!(h.query_by_label("Lighting on").is_none());
+    assert_eq!(
+        h.state().settings.groups,
+        [("Look".to_owned(), true), ("Lighting".to_owned(), false)].into()
+    );
+    shot(&mut h, "global-look-open");
+
+    // Another page and back, and they're as they were left.
+    h.get_by_label("Properties").click();
+    h.run_steps(2);
+    h.get_by_label("Global").click();
+    h.run_steps(2);
+    assert!(exposure(&h));
+    assert!(h.query_by_label("Lighting on").is_none());
+
+    // What was kept last time opens them the same way.
+    crate::theme::set_fold(&h.ctx, "Bounced light", true);
+    h.run_steps(3);
+    assert!(h.query_by_label("Bounce").is_some());
+    shot(&mut h, "global-bounce-open");
+}
+
+#[test]
+fn the_look_and_clouds_are_set_on_the_global_page() {
     let Some(mut h) = harness() else { return };
     let look = |h: &Harness<App>| current_level(h).look;
-    h.get_by_label("Map").click();
+    h.get_by_label("Global").click();
     h.run_steps(2);
+    for group in ["Look", "Bloom"] {
+        fold(&mut h, group);
+    }
     assert!(look(&h).is_default());
 
     h.get_by_role_and_label(Role::Slider, "Exposure")
@@ -3999,6 +4053,11 @@ fn the_look_and_clouds_are_set_on_the_map_page() {
     shot(&mut h, "look-warm");
 
     // Clouds come with the sun.
+    for group in ["Sun and moon", "Clouds"] {
+        fold(&mut h, group);
+    }
+    let clouds = h.get_by_role_and_label(Role::Slider, "Clouds");
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&clouds).is_disabled());
     h.get_by_label("Sun or moon on this level").click();
     h.run_steps(2);
     h.get_by_role_and_label(Role::Slider, "Clouds")

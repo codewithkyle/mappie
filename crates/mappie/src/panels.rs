@@ -22,12 +22,17 @@ use crate::thumbs::{Form, Thumbnails};
 pub const RAIL_WIDTH: f32 = 62.0;
 const RAIL_TILE: egui::Vec2 = egui::vec2(50.0, 50.0);
 
+/// What a group on the Global page says beside its title.
+fn off(on: bool) -> &'static str {
+    if on { "" } else { "off" }
+}
+
 /// Which page the side panel is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SideTab {
     #[default]
     Properties,
-    Map,
+    Global,
 }
 
 impl App {
@@ -401,14 +406,14 @@ impl App {
     pub(crate) fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.side_tab, SideTab::Properties, "Properties");
-            ui.selectable_value(&mut self.side_tab, SideTab::Map, "Map");
+            ui.selectable_value(&mut self.side_tab, SideTab::Global, "Global");
         });
         ui.separator();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| match self.side_tab {
                 SideTab::Properties => self.properties_tab(ui),
-                SideTab::Map => self.map_tab(ui),
+                SideTab::Global => self.global_tab(ui),
             });
     }
 
@@ -652,8 +657,9 @@ impl App {
         }
     }
 
-    /// Settings and facts about the whole map.
-    fn map_tab(&mut self, ui: &mut egui::Ui) {
+    /// Settings and facts about the whole map, in groups that fold away
+    /// once they're set.
+    fn global_tab(&mut self, ui: &mut egui::Ui) {
         self.about_section(ui);
         self.lighting_section(ui);
         self.sun_section(ui);
@@ -686,25 +692,24 @@ impl App {
         let Some(level) = doc.levels.get(self.level) else {
             return;
         };
-        egui::CollapsingHeader::new("What's on this level")
-            .id_salt("counts")
-            .show(ui, |ui| {
-                theme::form(ui, "counts", |ui| {
-                    for (name, n) in [
-                        ("Objects", level.objects.len()),
-                        ("Walls", level.walls.len()),
-                        ("Portals", level.portals.len()),
-                        ("Paths", level.paths.len()),
-                        ("Patterns", level.patterns.len()),
-                        ("Floors", level.tiles.len()),
-                        ("Lights", level.lights.len()),
-                    ] {
-                        ui.label(name);
-                        ui.label(n.to_string());
-                        ui.end_row();
-                    }
-                });
+        ui.add_space(4.0);
+        theme::fold(ui, "What's on this level", "", false, |ui| {
+            theme::form(ui, "counts", |ui| {
+                for (name, n) in [
+                    ("Objects", level.objects.len()),
+                    ("Walls", level.walls.len()),
+                    ("Portals", level.portals.len()),
+                    ("Paths", level.paths.len()),
+                    ("Patterns", level.patterns.len()),
+                    ("Floors", level.tiles.len()),
+                    ("Lights", level.lights.len()),
+                ] {
+                    ui.label(name);
+                    ui.label(n.to_string());
+                    ui.end_row();
+                }
             });
+        });
     }
 
     /// Map-wide lighting settings; edits re-render live.
@@ -715,50 +720,63 @@ impl App {
         };
         let lighting = &mut open.doc.lighting;
         let before = (*lighting, level.ambient_light);
-        theme::section(ui, "Lighting");
-        ui.checkbox(&mut lighting.enabled, "Lighting on");
-        ui.add_enabled_ui(lighting.enabled, |ui| {
-            theme::form(ui, "lighting", |ui| {
-                ui.label("Ambient")
-                    .on_hover_text("The light everywhere, before any lamps");
-                theme::color_button(ui, &mut level.ambient_light);
-                ui.end_row();
+        theme::fold(ui, "Lighting", off(lighting.enabled), true, |ui| {
+            ui.checkbox(&mut lighting.enabled, "Lighting on");
+            ui.add_enabled_ui(lighting.enabled, |ui| {
+                theme::form(ui, "lighting", |ui| {
+                    ui.label("Ambient")
+                        .on_hover_text("The light everywhere, before any lamps");
+                    theme::color_button(ui, &mut level.ambient_light);
+                    ui.end_row();
 
-                ui.label("Brightness");
-                ui.add(egui::Slider::new(&mut lighting.brightness, 0.0..=3.0));
-                ui.end_row();
+                    ui.label("Brightness");
+                    ui.add(egui::Slider::new(&mut lighting.brightness, 0.0..=3.0));
+                    ui.end_row();
 
-                ui.label("Softness")
-                    .on_hover_text("How soft shadow edges are, from the size of each light");
-                ui.add(egui::Slider::new(&mut lighting.light_size, 0.0..=256.0).integer());
-                ui.end_row();
+                    ui.label("Softness")
+                        .on_hover_text("How soft shadow edges are, from the size of each light");
+                    ui.add(egui::Slider::new(&mut lighting.light_size, 0.0..=256.0).integer());
+                    ui.end_row();
+                });
+            });
+        });
+        let bounces = lighting.enabled && lighting.bounce > 0.0;
+        theme::fold(ui, "Bounced light", off(bounces), false, |ui| {
+            ui.add_enabled_ui(lighting.enabled, |ui| {
+                theme::form(ui, "bounce", |ui| {
+                    ui.label("Bounce").on_hover_text(
+                        "How much light lit surfaces reflect onto their surroundings",
+                    );
+                    ui.add(egui::Slider::new(&mut lighting.bounce, 0.0..=6.0));
+                    ui.end_row();
 
-                ui.label("Bounce")
-                    .on_hover_text("How much light lit surfaces reflect onto their surroundings");
-                ui.add(egui::Slider::new(&mut lighting.bounce, 0.0..=6.0));
-                ui.end_row();
+                    ui.label("Reach")
+                        .on_hover_text("How far reflected light carries, in world units");
+                    ui.add(egui::Slider::new(&mut lighting.bounce_reach, 32.0..=2048.0).integer());
+                    ui.end_row();
+                });
+            });
+        });
+        theme::fold(ui, "Heights", "", false, |ui| {
+            ui.add_enabled_ui(lighting.enabled, |ui| {
+                theme::form(ui, "heights", |ui| {
+                    let label = ui.label("Light height").on_hover_text(
+                        "How high lights hang, in cells, unless a light has its own. \
+                         Higher lights cast shorter shadows from paths and objects \
+                         lower than full height.",
+                    );
+                    ui.add(egui::Slider::new(&mut lighting.light_height, 0.25..=6.0).step_by(0.05))
+                        .labelled_by(label.id);
+                    ui.end_row();
 
-                ui.label("Reach")
-                    .on_hover_text("How far reflected light carries, in world units");
-                ui.add(egui::Slider::new(&mut lighting.bounce_reach, 32.0..=2048.0).integer());
-                ui.end_row();
-
-                let label = ui.label("Light height").on_hover_text(
-                    "How high lights hang, in cells, unless a light has its own. \
-                     Higher lights cast shorter shadows from paths and objects \
-                     lower than full height.",
-                );
-                ui.add(egui::Slider::new(&mut lighting.light_height, 0.25..=6.0).step_by(0.05))
-                    .labelled_by(label.id);
-                ui.end_row();
-
-                let label = ui.label("Wall height").on_hover_text(
-                    "How tall walls are, in cells, and paths and objects at full height. \
-                     The sun, and lights hung higher, shine over them.",
-                );
-                ui.add(egui::Slider::new(&mut lighting.wall_height, 0.5..=10.0).step_by(0.05))
-                    .labelled_by(label.id);
-                ui.end_row();
+                    let label = ui.label("Wall height").on_hover_text(
+                        "How tall walls are, in cells, and paths and objects at full height. \
+                         The sun, and lights hung higher, shine over them.",
+                    );
+                    ui.add(egui::Slider::new(&mut lighting.wall_height, 0.5..=10.0).step_by(0.05))
+                        .labelled_by(label.id);
+                    ui.end_row();
+                });
             });
         });
         if (*lighting, level.ambient_light) != before {
@@ -778,59 +796,66 @@ impl App {
         let before = *sun;
         let sky = &mut level.sky;
         let sky_before = *sky;
-        theme::section(ui, "Sun, moon and sky");
-        ui.add_enabled_ui(lit, |ui| {
-            ui.checkbox(&mut sun.enabled, "Sun or moon on this level")
-                .on_hover_text(
-                    "Light from the sky on everything open to it. Inside walls \
+        theme::fold(ui, "Sun and moon", off(lit && sun.enabled), false, |ui| {
+            ui.add_enabled_ui(lit, |ui| {
+                ui.checkbox(&mut sun.enabled, "Sun or moon on this level")
+                    .on_hover_text(
+                        "Light from the sky on everything open to it. Inside walls \
                      that close a room off, and in caves, it's covered. For \
                      moonlight, make it faint and blue.",
-                );
-            ui.add_enabled_ui(sun.enabled, |ui| {
-                theme::form(ui, "sun", |ui| {
-                    let label = ui
-                        .label("Direction")
-                        .on_hover_text("Where it is: 0° is the top of the map, 90° its right");
-                    ui.horizontal(|ui| {
-                        theme::dial(ui, &mut sun.direction, "Sun or moon direction");
+                    );
+                ui.add_enabled_ui(sun.enabled, |ui| {
+                    theme::form(ui, "sun", |ui| {
+                        let label = ui
+                            .label("Direction")
+                            .on_hover_text("Where it is: 0° is the top of the map, 90° its right");
+                        ui.horizontal(|ui| {
+                            theme::dial(ui, &mut sun.direction, "Sun or moon direction");
+                            ui.add(
+                                egui::DragValue::new(&mut sun.direction)
+                                    .range(0.0..=360.0)
+                                    .speed(1.0)
+                                    .max_decimals(0)
+                                    .suffix("°"),
+                            )
+                            .labelled_by(label.id);
+                        });
+                        ui.end_row();
+
+                        let label = ui
+                            .label("Angle")
+                            .on_hover_text("How high it is: lower, and shadows grow longer");
                         ui.add(
-                            egui::DragValue::new(&mut sun.direction)
-                                .range(0.0..=360.0)
-                                .speed(1.0)
+                            egui::Slider::new(&mut sun.angle, mappie_doc::sun::MIN_ANGLE..=90.0)
                                 .max_decimals(0)
                                 .suffix("°"),
                         )
                         .labelled_by(label.id);
+                        ui.end_row();
+
+                        let label = ui.label("Intensity");
+                        ui.add(egui::Slider::new(&mut sun.intensity, 0.0..=3.0))
+                            .labelled_by(label.id);
+                        ui.end_row();
+
+                        ui.label("Color");
+                        theme::color_button(ui, &mut sun.color);
+                        ui.end_row();
+
+                        let label = ui
+                            .label("Softness")
+                            .on_hover_text("How soft its shadows' edges are");
+                        ui.add(egui::Slider::new(&mut sun.softness, 0.0..=10.0).max_decimals(1))
+                            .labelled_by(label.id);
+                        ui.end_row();
                     });
-                    ui.end_row();
-
-                    let label = ui
-                        .label("Angle")
-                        .on_hover_text("How high it is: lower, and shadows grow longer");
-                    ui.add(
-                        egui::Slider::new(&mut sun.angle, mappie_doc::sun::MIN_ANGLE..=90.0)
-                            .max_decimals(0)
-                            .suffix("°"),
-                    )
-                    .labelled_by(label.id);
-                    ui.end_row();
-
-                    let label = ui.label("Intensity");
-                    ui.add(egui::Slider::new(&mut sun.intensity, 0.0..=3.0))
-                        .labelled_by(label.id);
-                    ui.end_row();
-
-                    ui.label("Color");
-                    theme::color_button(ui, &mut sun.color);
-                    ui.end_row();
-
-                    let label = ui
-                        .label("Softness")
-                        .on_hover_text("How soft its shadows' edges are");
-                    ui.add(egui::Slider::new(&mut sun.softness, 0.0..=10.0).max_decimals(1))
-                        .labelled_by(label.id);
-                    ui.end_row();
-
+                });
+            });
+        });
+        let cloudy = lit && sun.enabled && sun.has_clouds();
+        theme::fold(ui, "Clouds", off(cloudy), false, |ui| {
+            ui.add_enabled_ui(lit && sun.enabled, |ui| {
+                theme::form(ui, "clouds", |ui| {
                     let label = ui.label("Clouds").on_hover_text(
                         "How much of the ground lies in the shade of clouds: \
                          0 for a clear sky, 1 for overcast",
@@ -865,19 +890,23 @@ impl App {
                     ui.end_row();
                 });
             });
-            theme::form(ui, "sky", |ui| {
-                let label = ui.label("Sky light").on_hover_text(
-                    "Light from the open sky: open ground gets all of it, the foot \
+        });
+        theme::fold(ui, "Sky light", off(lit && sky.is_on()), false, |ui| {
+            ui.add_enabled_ui(lit, |ui| {
+                theme::form(ui, "sky", |ui| {
+                    let label = ui.label("Sky light").on_hover_text(
+                        "Light from the open sky: open ground gets all of it, the foot \
                      of a wall and narrow alleys less, and rooms and caves none. \
                      0 for none.",
-                );
-                ui.add(egui::Slider::new(&mut sky.intensity, 0.0..=2.0).max_decimals(2))
-                    .labelled_by(label.id);
-                ui.end_row();
+                    );
+                    ui.add(egui::Slider::new(&mut sky.intensity, 0.0..=2.0).max_decimals(2))
+                        .labelled_by(label.id);
+                    ui.end_row();
 
-                ui.label("Sky color");
-                theme::color_button(ui, &mut sky.color);
-                ui.end_row();
+                    ui.label("Sky color");
+                    theme::color_button(ui, &mut sky.color);
+                    ui.end_row();
+                });
             });
         });
         if *sun != before || *sky != sky_before {
@@ -904,94 +933,100 @@ impl App {
         };
         let look = &mut level.look;
         let before = *look;
-        theme::section(ui, "Look");
-        ui.add_enabled_ui(lit, |ui| {
-            theme::form(ui, "look", |ui| {
-                let label = ui
-                    .label("Preset")
-                    .on_hover_text("Sets everything below, to adjust from there");
-                egui::ComboBox::from_id_salt("look preset")
-                    .selected_text("Choose…")
-                    .show_ui(ui, |ui| {
-                        for preset in mappie_doc::look::Preset::ALL {
-                            if ui.selectable_label(false, preset.name()).clicked() {
-                                *look = preset.look();
+        theme::fold(ui, "Look", "", false, |ui| {
+            ui.add_enabled_ui(lit, |ui| {
+                theme::form(ui, "look", |ui| {
+                    let label = ui
+                        .label("Preset")
+                        .on_hover_text("Sets the look and the bloom, to adjust from there");
+                    egui::ComboBox::from_id_salt("look preset")
+                        .selected_text("Choose…")
+                        .show_ui(ui, |ui| {
+                            for preset in mappie_doc::look::Preset::ALL {
+                                if ui.selectable_label(false, preset.name()).clicked() {
+                                    *look = preset.look();
+                                }
                             }
-                        }
-                    })
-                    .response
-                    .labelled_by(label.id);
-                ui.end_row();
+                        })
+                        .response
+                        .labelled_by(label.id);
+                    ui.end_row();
 
-                let label = ui
-                    .label("Exposure")
-                    .on_hover_text("Brightness in stops: +1 doubles it, −1 halves it");
-                ui.add(egui::Slider::new(&mut look.exposure, -3.0..=3.0).max_decimals(2))
-                    .labelled_by(label.id);
-                ui.end_row();
+                    let label = ui
+                        .label("Exposure")
+                        .on_hover_text("Brightness in stops: +1 doubles it, −1 halves it");
+                    ui.add(egui::Slider::new(&mut look.exposure, -3.0..=3.0).max_decimals(2))
+                        .labelled_by(label.id);
+                    ui.end_row();
 
-                let label = ui
-                    .label("Contrast")
-                    .on_hover_text("More deepens the dark and brightens the lit");
-                ui.add(egui::Slider::new(&mut look.contrast, 0.5..=2.0).max_decimals(2))
-                    .labelled_by(label.id);
-                ui.end_row();
+                    let label = ui
+                        .label("Contrast")
+                        .on_hover_text("More deepens the dark and brightens the lit");
+                    ui.add(egui::Slider::new(&mut look.contrast, 0.5..=2.0).max_decimals(2))
+                        .labelled_by(label.id);
+                    ui.end_row();
 
-                let label = ui
-                    .label("Saturation")
-                    .on_hover_text("How vivid colours are: 0 grey, 1 as lit");
-                ui.add(egui::Slider::new(&mut look.saturation, 0.0..=2.0).max_decimals(2))
-                    .labelled_by(label.id);
-                ui.end_row();
+                    let label = ui
+                        .label("Saturation")
+                        .on_hover_text("How vivid colours are: 0 grey, 1 as lit");
+                    ui.add(egui::Slider::new(&mut look.saturation, 0.0..=2.0).max_decimals(2))
+                        .labelled_by(label.id);
+                    ui.end_row();
 
-                let label = ui
-                    .label("Warmth")
-                    .on_hover_text("Cooler (blue) to the left, warmer (orange) to the right");
-                ui.add(egui::Slider::new(&mut look.warmth, -1.0..=1.0).max_decimals(2))
-                    .labelled_by(label.id);
-                ui.end_row();
+                    let label = ui
+                        .label("Warmth")
+                        .on_hover_text("Cooler (blue) to the left, warmer (orange) to the right");
+                    ui.add(egui::Slider::new(&mut look.warmth, -1.0..=1.0).max_decimals(2))
+                        .labelled_by(label.id);
+                    ui.end_row();
 
-                ui.label("Shadow tint")
-                    .on_hover_text("A colour the dark parts take on; white for none");
-                theme::color_button(ui, &mut look.shadow_tint);
-                ui.end_row();
+                    ui.label("Shadow tint")
+                        .on_hover_text("A colour the dark parts take on; white for none");
+                    theme::color_button(ui, &mut look.shadow_tint);
+                    ui.end_row();
 
-                ui.label("Light tint")
-                    .on_hover_text("A colour the bright parts take on; white for none");
-                theme::color_button(ui, &mut look.light_tint);
-                ui.end_row();
-
-                let label = ui.label("Bloom").on_hover_text(
-                    "How much light brighter than the threshold spills around it, \
+                    ui.label("Light tint")
+                        .on_hover_text("A colour the bright parts take on; white for none");
+                    theme::color_button(ui, &mut look.light_tint);
+                    ui.end_row();
+                });
+            });
+        });
+        theme::fold(ui, "Bloom", off(lit && look.has_bloom()), false, |ui| {
+            ui.add_enabled_ui(lit, |ui| {
+                theme::form(ui, "bloom", |ui| {
+                    let label = ui.label("Bloom").on_hover_text(
+                        "How much light brighter than the threshold spills around it, \
                      so lamps, fire and glowing things shine. 0 for none.",
-                );
-                ui.add(egui::Slider::new(&mut look.bloom, 0.0..=1.0).max_decimals(2))
+                    );
+                    ui.add(egui::Slider::new(&mut look.bloom, 0.0..=1.0).max_decimals(2))
+                        .labelled_by(label.id);
+                    ui.end_row();
+
+                    let blooms = look.has_bloom();
+                    let label = ui
+                        .label("Bloom size")
+                        .on_hover_text("How far it spills, in cells");
+                    ui.add_enabled(
+                        blooms,
+                        egui::Slider::new(&mut look.bloom_size, 0.25..=8.0)
+                            .logarithmic(true)
+                            .max_decimals(2),
+                    )
                     .labelled_by(label.id);
-                ui.end_row();
+                    ui.end_row();
 
-                let blooms = look.has_bloom();
-                let label = ui
-                    .label("Bloom size")
-                    .on_hover_text("How far it spills, in cells");
-                ui.add_enabled(
-                    blooms,
-                    egui::Slider::new(&mut look.bloom_size, 0.25..=8.0)
-                        .logarithmic(true)
-                        .max_decimals(2),
-                )
-                .labelled_by(label.id);
-                ui.end_row();
-
-                let label = ui.label("Bloom threshold").on_hover_text(
-                    "How bright light must be to bloom: 1 is the map's art in \
+                    let label = ui.label("Bloom threshold").on_hover_text(
+                        "How bright light must be to bloom: 1 is the map's art in \
                      full light; lower, and dimmer light blooms too",
-                );
-                ui.add_enabled(
-                    blooms,
-                    egui::Slider::new(&mut look.bloom_threshold, 0.0..=2.0).max_decimals(2),
-                )
-                .labelled_by(label.id);
-                ui.end_row();
+                    );
+                    ui.add_enabled(
+                        blooms,
+                        egui::Slider::new(&mut look.bloom_threshold, 0.0..=2.0).max_decimals(2),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+                });
             });
         });
         if *look != before {
@@ -1010,69 +1045,70 @@ impl App {
             .is_some_and(|l| l.sun.enabled);
         let shadow = &mut open.doc.object_shadows;
         let before = *shadow;
-        theme::section(ui, "Object shadows");
-        ui.checkbox(&mut shadow.enabled, "Shadows on");
-        ui.add_enabled_ui(shadow.enabled, |ui| {
-            theme::form(ui, "shadow", |ui| {
-                ui.label("Color");
-                let mut rgba = egui::Rgba::from(egui::Color32::from_rgba_unmultiplied(
-                    shadow.color.r,
-                    shadow.color.g,
-                    shadow.color.b,
-                    shadow.color.a,
-                ));
-                if egui::color_picker::color_edit_button_rgba(
-                    ui,
-                    &mut rgba,
-                    egui::color_picker::Alpha::OnlyBlend,
-                )
-                .changed()
-                {
-                    let [r, g, b, a] = egui::Color32::from(rgba).to_srgba_unmultiplied();
-                    shadow.color = Color::rgba(r, g, b, a);
-                }
-                ui.end_row();
-
-                ui.label("Opacity");
-                let mut opacity = shadow.color.a as f32 / 255.0;
-                if ui
-                    .add(egui::Slider::new(&mut opacity, 0.0..=1.0).max_decimals(2))
+        theme::fold(ui, "Object shadows", off(shadow.enabled), false, |ui| {
+            ui.checkbox(&mut shadow.enabled, "Shadows on");
+            ui.add_enabled_ui(shadow.enabled, |ui| {
+                theme::form(ui, "shadow", |ui| {
+                    ui.label("Color");
+                    let mut rgba = egui::Rgba::from(egui::Color32::from_rgba_unmultiplied(
+                        shadow.color.r,
+                        shadow.color.g,
+                        shadow.color.b,
+                        shadow.color.a,
+                    ));
+                    if egui::color_picker::color_edit_button_rgba(
+                        ui,
+                        &mut rgba,
+                        egui::color_picker::Alpha::OnlyBlend,
+                    )
                     .changed()
-                {
-                    shadow.color.a = (opacity * 255.0).round() as u8;
-                }
-                ui.end_row();
+                    {
+                        let [r, g, b, a] = egui::Color32::from(rgba).to_srgba_unmultiplied();
+                        shadow.color = Color::rgba(r, g, b, a);
+                    }
+                    ui.end_row();
 
-                ui.label("Softness");
-                ui.add(egui::Slider::new(&mut shadow.blur, 0.0..=128.0).integer());
-                ui.end_row();
+                    ui.label("Opacity");
+                    let mut opacity = shadow.color.a as f32 / 255.0;
+                    if ui
+                        .add(egui::Slider::new(&mut opacity, 0.0..=1.0).max_decimals(2))
+                        .changed()
+                    {
+                        shadow.color.a = (opacity * 255.0).round() as u8;
+                    }
+                    ui.end_row();
 
-                // Edit the offset as distance + light angle; it's easier to reason about.
-                let mut distance = shadow.offset.length();
-                let mut angle = shadow.offset.y.atan2(shadow.offset.x).to_degrees();
-                // The sliders round what they're given just by showing it,
-                // which mustn't count as changing the shadow.
-                let shown = (distance.round(), angle.round());
-                let label = ui.label("Distance");
-                if sun {
-                    label.on_hover_text(
-                        "With the sun at 45°; lower, shadows reach further, away from the sun",
-                    );
-                }
-                ui.add(egui::Slider::new(&mut distance, 0.0..=128.0).integer());
-                ui.end_row();
-                ui.label("Angle");
-                ui.add_enabled(
-                    !sun,
-                    egui::Slider::new(&mut angle, -180.0..=180.0)
-                        .max_decimals(0)
-                        .suffix("°"),
-                )
-                .on_disabled_hover_text("Shadows fall away from the sun or moon on this level");
-                ui.end_row();
-                if (distance.round(), angle.round()) != shown {
-                    shadow.offset = glam::Vec2::from_angle(angle.to_radians()) * distance;
-                }
+                    ui.label("Softness");
+                    ui.add(egui::Slider::new(&mut shadow.blur, 0.0..=128.0).integer());
+                    ui.end_row();
+
+                    // Edit the offset as distance + light angle; it's easier to reason about.
+                    let mut distance = shadow.offset.length();
+                    let mut angle = shadow.offset.y.atan2(shadow.offset.x).to_degrees();
+                    // The sliders round what they're given just by showing it,
+                    // which mustn't count as changing the shadow.
+                    let shown = (distance.round(), angle.round());
+                    let label = ui.label("Distance");
+                    if sun {
+                        label.on_hover_text(
+                            "With the sun at 45°; lower, shadows reach further, away from the sun",
+                        );
+                    }
+                    ui.add(egui::Slider::new(&mut distance, 0.0..=128.0).integer());
+                    ui.end_row();
+                    ui.label("Angle");
+                    ui.add_enabled(
+                        !sun,
+                        egui::Slider::new(&mut angle, -180.0..=180.0)
+                            .max_decimals(0)
+                            .suffix("°"),
+                    )
+                    .on_disabled_hover_text("Shadows fall away from the sun or moon on this level");
+                    ui.end_row();
+                    if (distance.round(), angle.round()) != shown {
+                        shadow.offset = glam::Vec2::from_angle(angle.to_radians()) * distance;
+                    }
+                });
             });
         });
         if *shadow != before {
@@ -1240,7 +1276,7 @@ impl App {
                     .on_hover_text("Show them")
                     .clicked()
                 {
-                    self.side_tab = SideTab::Map;
+                    self.side_tab = SideTab::Global;
                 }
             }
             if self.packs_job.is_some() {

@@ -363,6 +363,9 @@ impl App {
         if let Some(size) = settings.cell_size {
             browser::set_cell_size(&cc.egui_ctx, size);
         }
+        for (group, open) in &settings.groups {
+            theme::set_fold(&cc.egui_ctx, group, *open);
+        }
         // When run from the repository, its Dungeondraft install and samples.
         let found = |p: &str| Path::new(p).exists().then(|| PathBuf::from(p));
         let dungeondraft = args
@@ -541,6 +544,16 @@ impl App {
             self.settings.cell_size = Some(size);
             self.save_settings();
         }
+    }
+
+    /// Keeps which of the Global page's groups are open for next time.
+    pub(crate) fn keep_groups(&mut self, ctx: &egui::Context) {
+        let changes = theme::take_fold_changes(ctx);
+        if changes.is_empty() {
+            return;
+        }
+        self.settings.groups.extend(changes);
+        self.save_settings();
     }
 
     /// Keeps the settings for next time, if there's somewhere to.
@@ -1390,6 +1403,7 @@ impl eframe::App for App {
         }
         self.thumbs.end_frame();
         self.keep_cell_size(&ctx);
+        self.keep_groups(&ctx);
     }
 
     /// An export still being written gets to finish.

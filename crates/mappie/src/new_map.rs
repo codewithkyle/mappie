@@ -64,7 +64,7 @@ impl NewMap {
             }
             let label = ui.label("Time of day").on_hover_text(
                 "How it's lit: the sun or moon and the light in the shade. \
-                 Change either later on the Map page.",
+                 Change either later on the Global page.",
             );
             egui::ComboBox::from_id_salt("time of day")
                 .selected_text(self.time.name())

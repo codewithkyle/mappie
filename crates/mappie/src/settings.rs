@@ -1,6 +1,7 @@
 //! What Mappie remembers between runs: where the assets are and which maps
 //! were open lately.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,10 @@ pub struct Settings {
     /// How big the asset browsers' cells are, if they've been resized.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell_size: Option<f32>,
+    /// The Global page's groups that have been opened or closed by hand,
+    /// by title, and which way each was left.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, bool>,
 }
 
 impl Settings {
@@ -153,6 +158,7 @@ mod tests {
                 ..Default::default()
             },
             cell_size: Some(96.0),
+            groups: [("Bloom".to_owned(), true), ("Lighting".to_owned(), false)].into(),
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), Ok(settings));
