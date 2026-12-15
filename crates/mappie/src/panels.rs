@@ -430,21 +430,21 @@ impl App {
                     cave,
                 );
                 if let Some((cave, label)) = edited {
-                    self.edit(|t| t.set_cave(Some(cave), label, false));
+                    self.edit(|t| t.set_painted(Some(cave), label, false));
                 }
             }
             Tool::Water => {
                 let Some(open) = &self.doc else { return };
                 let water = open.doc.levels[self.level].water.as_ref();
                 if let Some(water) = self.water.assets_ui(ui, water) {
-                    self.edit(|t| t.set_water(Some(water), "Change water look", false));
+                    self.edit(|t| t.set_painted(Some(water), "Change water look", false));
                 }
             }
             Tool::Smoke => {
                 let Some(open) = &self.doc else { return };
                 let smoke = open.doc.levels[self.level].smoke.as_ref();
                 if let Some(smoke) = self.smoke.assets_ui(ui, smoke) {
-                    self.edit(|t| t.set_smoke(Some(smoke), "Change smoke look", false));
+                    self.edit(|t| t.set_painted(Some(smoke), "Change smoke look", false));
                 }
             }
             Tool::Prefab => {
@@ -542,14 +542,14 @@ impl App {
                 let Some(open) = &self.doc else { return };
                 let cave = open.doc.levels[self.level].cave.as_ref();
                 if let Some((cave, label, merge)) = self.caves.options_ui(ui, cave) {
-                    self.edit(|t| t.set_cave(cave, label, merge));
+                    self.edit(|t| t.set_painted(cave, label, merge));
                 }
             }
             Tool::Water => {
                 let Some(open) = &self.doc else { return };
                 let water = open.doc.levels[self.level].water.as_ref();
                 if let Some((water, label, merge)) = self.water.options_ui(ui, water) {
-                    self.edit(|t| t.set_water(water, label, merge));
+                    self.edit(|t| t.set_painted(water, label, merge));
                 }
             }
             Tool::Roof => {
@@ -563,7 +563,7 @@ impl App {
                 let smoke = open.doc.levels[self.level].smoke.as_ref();
                 let edited = self.smoke.options_ui(ui, smoke, &open.doc.grid);
                 if let Some((smoke, label, merge)) = edited {
-                    self.edit(|t| t.set_smoke(smoke, label, merge));
+                    self.edit(|t| t.set_painted(smoke, label, merge));
                 }
             }
             Tool::Prefab => {
@@ -1016,7 +1016,10 @@ impl App {
                         let label = ui.label(name).on_hover_text(tip);
                         ui.add_enabled(
                             cloudy,
-                            egui::DragValue::new(value).speed(0.05).max_decimals(2),
+                            egui::DragValue::new(value)
+                                .range(-theme::FAR..=theme::FAR)
+                                .speed(0.05)
+                                .max_decimals(2),
                         )
                         .labelled_by(label.id);
                         ui.end_row();

@@ -15,17 +15,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
 use glam::Vec2;
+use mappie_doc::area::Change;
 use mappie_doc::arrange::{self, Arrange};
-use mappie_doc::cave::CaveChange;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
 use mappie_doc::points::{self, Vertex};
 use mappie_doc::portals::{self, Search};
-use mappie_doc::smoke::SmokeChange;
 use mappie_doc::terrain::{Region, TerrainChange};
-use mappie_doc::water::WaterChange;
-use mappie_doc::{Cave, Document, ElementId, Level, Light, Smoke, Terrain, Water};
+use mappie_doc::{Document, ElementId, Level, Light, Terrain};
 use mappie_render::mesh::{PATH_SUBDIVISIONS, path_centerline};
 
+use crate::brush::Painted;
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
 use crate::theme;
 use crate::viewport::View;
@@ -56,14 +55,14 @@ pub struct Changed {
 }
 
 impl Changed {
-    const EDIT: Changed = Changed {
+    pub(crate) const EDIT: Changed = Changed {
         geometry: true,
         lighting: true,
         terrain: false,
         painted: None,
     };
     /// What's drawn changed, but not how it's lit.
-    const DRAWN: Changed = Changed {
+    pub(crate) const DRAWN: Changed = Changed {
         lighting: false,
         ..Self::EDIT
     };
@@ -194,71 +193,29 @@ impl Target<'_> {
         }
     }
 
-    /// Records a cave stroke or fill that has already been applied.
-    pub(crate) fn commit_cave(&mut self, label: &str, change: CaveChange) -> Changed {
-        self.history.push(Edit::cave(label, self.level, change));
-        Changed::EDIT
+    /// Records a stroke or fill of something painted (a cave, water,
+    /// smoke) that has already been applied.
+    pub(crate) fn commit_painted<T: Painted>(&mut self, label: &str, change: Change<T>) -> Changed {
+        self.history.push(Edit::painted(label, self.level, change));
+        T::CHANGED
     }
 
-    /// Replaces the level's cave (or takes it away) as one undo step;
-    /// `merge` folds it into the last step if that was the same kind of
-    /// change, as when dragging a slider.
-    pub fn set_cave(&mut self, cave: Option<Cave>, label: &str, merge: bool) -> Changed {
-        let level = &mut self.doc.levels[self.level];
-        let before = std::mem::replace(&mut level.cave, cave.clone());
-        let change = CaveChange::Replaced {
-            before,
-            after: cave,
-        };
+    /// Replaces what's painted on the level (or takes it away) as one undo
+    /// step; `merge` folds it into the last step if that was the same kind
+    /// of change, as when dragging a slider.
+    pub fn set_painted<T: Painted>(&mut self, it: Option<T>, label: &str, merge: bool) -> Changed {
+        let slot = T::on(&mut self.doc.levels[self.level]);
+        // Choosing what's already chosen is no step to undo.
+        if *slot == it {
+            return Changed::default();
+        }
+        let before = std::mem::replace(slot, it.clone());
+        let change = Change::Replaced { before, after: it };
         self.history
-            .push_merging(Edit::cave(label, self.level, change), merge);
-        Changed::EDIT
+            .push_merging(Edit::painted(label, self.level, change), merge);
+        T::CHANGED
     }
 
-    /// Records a water stroke or fill that has already been applied.
-    pub(crate) fn commit_water(&mut self, label: &str, change: WaterChange) -> Changed {
-        self.history.push(Edit::water(label, self.level, change));
-        Changed::EDIT
-    }
-
-    /// Replaces the level's water (or takes it away) as one undo step;
-    /// `merge` folds it into the last step if that was the same kind of
-    /// change, as when dragging a slider.
-    pub fn set_water(&mut self, water: Option<Water>, label: &str, merge: bool) -> Changed {
-        let level = &mut self.doc.levels[self.level];
-        let before = std::mem::replace(&mut level.water, water.clone());
-        let change = WaterChange::Replaced {
-            before,
-            after: water,
-        };
-        self.history
-            .push_merging(Edit::water(label, self.level, change), merge);
-        Changed::EDIT
-    }
-
-    /// Records a smoke stroke or fill that has already been applied. Light
-    /// takes no notice of smoke, so the level isn't lit again.
-    pub(crate) fn commit_smoke(&mut self, label: &str, change: SmokeChange) -> Changed {
-        self.history.push(Edit::smoke(label, self.level, change));
-        Changed::DRAWN
-    }
-
-    /// Replaces the level's smoke (or takes it away) as one undo step;
-    /// `merge` folds it into the last step if that was the same kind of
-    /// change, as when dragging a slider.
-    pub fn set_smoke(&mut self, smoke: Option<Smoke>, label: &str, merge: bool) -> Changed {
-        let level = &mut self.doc.levels[self.level];
-        let before = std::mem::replace(&mut level.smoke, smoke.clone());
-        let change = SmokeChange::Replaced {
-            before,
-            after: smoke,
-        };
-        self.history
-            .push_merging(Edit::smoke(label, self.level, change), merge);
-        Changed::DRAWN
-    }
-
-    /// Replaces the level's terrain as one undo step.
     /// Replaces the level's terrain as one undo step; `merge` folds it
     /// into the last step if that was the same kind of change, as when
     /// dragging a slider.
@@ -1361,7 +1318,13 @@ fn grab(
     let grabbed = hits
         .iter()
         .find(|r| t.selection.contains(r))
-        .or(hits.first().filter(|r| !is_ground(r.kind)))
+        // A roof is picked by its outline before whatever lies under it,
+        // but that mustn't keep a wall or a post along its edge from
+        // being dragged: one that isn't selected is passed over here.
+        .or(hits
+            .iter()
+            .find(|r| r.kind != Kind::Roof)
+            .filter(|r| !is_ground(r.kind)))
         .copied();
     let Some(mut grabbed) = grabbed else {
         if !modifiers.shift {

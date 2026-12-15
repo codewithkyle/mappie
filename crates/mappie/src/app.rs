@@ -124,6 +124,8 @@ pub struct App {
     /// The menu for changing the selection's art was showing last frame, and
     /// still is this frame. Only showing it keeps it open.
     pub(crate) art_was_open: bool,
+    /// Something was being typed into a box when the last frame ended.
+    was_typing: bool,
     pub(crate) art_menu_open: bool,
     /// The menu's search box is yet to be given the keyboard.
     pub(crate) art_menu_focus: bool,
@@ -483,6 +485,7 @@ impl App {
             cave_walls,
             art_query: String::new(),
             art_was_open: false,
+            was_typing: false,
             art_menu_open: false,
             art_menu_focus: false,
             catalog: None,
@@ -691,6 +694,11 @@ impl App {
         }
         if changed.lighting {
             r.relight(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+        }
+        drop(renderer);
+        if changed.terrain {
+            // Ground hides the level below, so that comes and goes with it.
+            self.load_below();
         }
     }
 
@@ -1324,6 +1332,17 @@ impl eframe::App for App {
                 });
         }
         let modal = self.is_modal();
+        // Enter or Esc that ends typing in a box is the box's alone. Left
+        // in, it reaches the map in the same frame, where the box no longer
+        // has the keyboard: Enter then finishes a shape that's half drawn,
+        // and Esc drops it, deselects, or puts the tool away. (Dialogs read
+        // their own keys, and keep the map from reading any.)
+        if !modal && self.was_typing && !ctx.egui_wants_keyboard_input() {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+        }
         let changed = egui::CentralPanel::no_frame()
             .show(ui, |ui| {
                 let Some(open) = &mut self.doc else {
@@ -1516,6 +1535,7 @@ impl eframe::App for App {
         self.thumbs.end_frame();
         self.keep_cell_size(&ctx);
         self.keep_groups(&ctx);
+        self.was_typing = ctx.egui_wants_keyboard_input();
     }
 
     /// An export still being written gets to finish.
@@ -1578,8 +1598,11 @@ impl App {
         if key(Modifiers::NONE, Key::Home) {
             self.viewport.fit_pending = true;
         }
+        // Not with a button held: a slider being dragged in a panel would
+        // go on to change the level switched to.
+        let held = ctx.input(|i| i.pointer.any_down());
         for (k, up) in [(Key::PageUp, true), (Key::PageDown, false)] {
-            if key(Modifiers::NONE, k) {
+            if key(Modifiers::NONE, k) && !held {
                 self.step_level(up);
             }
         }

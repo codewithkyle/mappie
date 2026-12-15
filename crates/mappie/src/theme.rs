@@ -5,7 +5,13 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Response, RichText, Sense, Stroke, TextStyle,
     Theme, Ui, Vec2,
 };
+
 pub use egui_phosphor::regular as icon;
+
+/// As far from 0 as a number box with no limits of its own goes. Without
+/// one a box takes "inf", "nan" or forty digits as typed, and the map can
+/// then be neither drawn nor saved.
+pub const FAR: f64 = 1.0e6;
 
 /// Width of the label column in panels, so settings line up between sections.
 const LABEL_WIDTH: f32 = 84.0;

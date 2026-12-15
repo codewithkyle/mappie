@@ -1172,6 +1172,7 @@ fn position(ui: &mut egui::Ui, p: &mut glam::Vec2, cell: f32, note: &mut Notes) 
             let mut cells = *v / cell;
             let r = ui.add(
                 egui::DragValue::new(&mut cells)
+                    .range(-theme::FAR..=theme::FAR)
                     .speed(0.01)
                     .max_decimals(2)
                     .prefix(axis),
@@ -1190,6 +1191,7 @@ fn rotation(ui: &mut egui::Ui, radians: &mut f32, note: &mut Notes) {
     let mut degrees = radians.to_degrees().rem_euclid(360.0);
     let r = ui.add(
         egui::DragValue::new(&mut degrees)
+            .range(-theme::FAR..=theme::FAR)
             .speed(1.0)
             .max_decimals(1)
             .suffix("°"),

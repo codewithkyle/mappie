@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use glam::{IVec2, UVec2, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::Grid;
 use crate::geom::{distance_to_segment, in_rings};
 use crate::resize::Margins;
 use crate::terrain::{Brush, Region};
+use crate::{Grid, Level};
 
 /// Samples per grid cell along each axis of a new mask.
 pub const SAMPLES_PER_CELL: u32 = 8;
@@ -522,6 +522,62 @@ impl MaskChange {
 
     pub(crate) fn apply(&self, mask: &mut Mask, undo: bool) {
         mask.write(self.region, if undo { &self.before } else { &self.after });
+    }
+}
+
+/// Something a level has one of, or none, that's painted on as masks: a
+/// cave, water, smoke. Saying these few things about it is all a new one
+/// needs for its strokes, fills and settings to be undo steps
+/// ([`Change`], [`crate::edit::Edit::painted`]).
+pub trait Painted: Clone + std::fmt::Debug + Sized {
+    /// Which of its masks, for something with more than one.
+    type Part: Copy + std::fmt::Debug;
+
+    /// The level's, if it has one.
+    fn on(level: &mut Level) -> &mut Option<Self>;
+    fn mask(&self, part: Self::Part) -> &Mask;
+    fn mask_mut(&mut self, part: Self::Part) -> &mut Mask;
+    /// `change` as what a step holds, which is how a step knows whose it is.
+    fn payload(change: Change<Self>) -> crate::edit::Payload;
+}
+
+/// A change to something painted on a level, for undo.
+// Few are kept, so their size doesn't matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum Change<T: Painted> {
+    /// Its settings changed, or it came or went, so keep all of it.
+    Replaced { before: Option<T>, after: Option<T> },
+    /// A stroke or fill, keeping only the samples it reached.
+    Painted { part: T::Part, change: MaskChange },
+}
+
+impl<T: Painted> Change<T> {
+    /// Makes the change to `level`, or takes it back.
+    pub(crate) fn apply(&self, level: &mut Level, undo: bool) {
+        match self {
+            Self::Replaced { before, after } => {
+                *T::on(level) = if undo { before } else { after }.clone();
+            }
+            Self::Painted { part, change } => {
+                if let Some(it) = T::on(level) {
+                    change.apply(it.mask_mut(*part), undo);
+                }
+            }
+        }
+    }
+
+    /// Whether it keeps the whole thing, so that of two in a row only the
+    /// later one's `after` matters.
+    pub(crate) fn is_whole(&self) -> bool {
+        matches!(self, Self::Replaced { .. })
+    }
+
+    /// Takes in `later`, which followed it, when both are whole.
+    pub(crate) fn fold(&mut self, later: Self) {
+        if let (Self::Replaced { after, .. }, Self::Replaced { after: now, .. }) = (self, later) {
+            *after = now;
+        }
     }
 }
 

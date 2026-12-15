@@ -325,3 +325,70 @@ fn the_level_below_shows_faintly_where_this_one_is_empty() {
     let lowest = gpu.shown(&doc, at, false);
     assert_eq!(gpu.shown(&doc, at, true), lowest);
 }
+
+#[test]
+fn the_level_below_keeps_up_with_the_maps_shadow_settings() {
+    let Some(mut gpu) = Gpu::new() else { return };
+    // Only real art throws a shadow.
+    let pck = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dd/Dungeondraft.pck");
+    if gpu.1.add_pack(pck).is_err() {
+        eprintln!("no {pck}; skipping");
+        return;
+    }
+    let mut doc = house();
+    // Something on the ground that throws a shadow, seen from upstairs.
+    doc.levels[1].objects.push(mappie_doc::Object {
+        id: 9,
+        transform: Transform {
+            position: cells(15.0, 5.0),
+            scale: Vec2::splat(2.0),
+            ..Transform::default()
+        },
+        mirror: false,
+        texture: "res://textures/portals/door_00.png".into(),
+        layer: 100,
+        shadow: true,
+        blocks: Blocks::None,
+        custom_color: None,
+        height: Default::default(),
+        glow: None,
+        in_water: false,
+    });
+    doc.object_shadows.enabled = true;
+    doc.object_shadows.color = Color::rgba(0, 0, 0, 255);
+    doc.object_shadows.offset = Vec2::splat(CELL * 0.5);
+    let size = doc.grid.world_size();
+    let camera = Camera {
+        center: size * 0.5,
+        zoom: PX / CELL,
+    };
+    let px = (size * PX / CELL).as_uvec2();
+    let options = ViewOptions {
+        show_grid: false,
+        show_below: true,
+        ..ViewOptions::default()
+    };
+    let differ = |a: &image::RgbaImage, b: &image::RgbaImage| {
+        a.pixels().zip(b.pixels()).filter(|(p, q)| p != q).count()
+    };
+    gpu.0.load_level(&doc, 0, &gpu.1);
+    gpu.0.load_below(&doc, 0, &gpu.1);
+    let with = gpu.0.render(&camera, px, &options);
+
+    // The shadows are turned off, and the map is redrawn as after any edit.
+    doc.object_shadows.enabled = false;
+    gpu.0.time_rebuilds(&doc, 0, &gpu.1, 1);
+    let without = gpu.0.render(&camera, px, &options);
+    assert!(differ(&with, &without) > 20, "the shadow was there to lose");
+
+    // It's what loading the map afresh shows.
+    let mut fresh = Headless::new().unwrap();
+    fresh.load_level(&doc, 0, &gpu.1);
+    fresh.load_below(&doc, 0, &gpu.1);
+    let expected = fresh.render(&camera, px, &options);
+    assert_eq!(
+        differ(&without, &expected),
+        0,
+        "the level below was left stale"
+    );
+}

@@ -6,14 +6,14 @@
 //! shape mode fills a drawn shape (the room tool's drawing) and cuts it out
 //! with Alt. Right-dragging, or Alt, does the opposite of the brush.
 
-use eframe::egui::{self, Color32, Sense};
-use mappie_doc::area::{Mask, StrokeMode};
-use mappie_doc::smoke::{MAX_EDGE, SmokeChange, Style};
-use mappie_doc::{Color, Grid, Level, Smoke};
+use eframe::egui::{self, Color32};
+use mappie_doc::area::StrokeMode;
+use mappie_doc::smoke::{MAX_EDGE, Style};
+use mappie_doc::{Color, Grid, Smoke};
 
-use crate::brush::{self, AreaBrush, Change, Job, Painted};
+use crate::brush::{self, AreaBrush, Job, Painted};
 use crate::panels::MAX_SHUFFLED_SEED;
-use crate::select::{ACCENT, Changed, Target};
+use crate::select::{Changed, Target};
 use crate::theme::{self, icon};
 use crate::viewport::View;
 
@@ -50,22 +50,10 @@ const MODES: [(Mode, &str, &str, &str); 3] = [
 ];
 
 impl Painted for Smoke {
-    /// Smoke is all one mask.
-    type Part = ();
     const AREA: () = ();
     const THIN: bool = true;
-
-    fn on(level: &mut Level) -> &mut Option<Self> {
-        &mut level.smoke
-    }
-
-    fn mask(&self, (): ()) -> &Mask {
-        &self.area
-    }
-
-    fn mask_mut(&mut self, (): ()) -> &mut Mask {
-        &mut self.area
-    }
+    /// Light takes no notice of smoke, so the level isn't lit again.
+    const CHANGED: Changed = Changed::DRAWN;
 
     fn fits(&self, grid: &Grid) -> bool {
         self.area.fits(grid)
@@ -73,14 +61,6 @@ impl Painted for Smoke {
 
     fn fit(&mut self, grid: &Grid) {
         Smoke::fit(self, grid);
-    }
-
-    fn commit(t: &mut Target, label: &str, change: Change<Self>) -> Changed {
-        let change = match change {
-            Change::Replaced { before, after } => SmokeChange::Replaced { before, after },
-            Change::Painted { change, .. } => SmokeChange::Painted(change),
-        };
-        t.commit_smoke(label, change)
     }
 }
 
@@ -117,26 +97,16 @@ impl SmokeTool {
     /// has some; returns it changed.
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, smoke: Option<&Smoke>) -> Option<Smoke> {
         let smoke = smoke.filter(|s| !s.is_empty());
-        ui.strong("Looks");
-        ui.weak("Drawn by Mappie, so no packs are needed. Fine-tune them in Properties.");
-        ui.add_space(4.0);
-        let mut chosen = None;
-        let width = ui.available_width();
-        let columns = ((width / 120.0).floor() as usize).max(1);
-        let size = egui::vec2((width - 6.0 * (columns - 1) as f32) / columns as f32, 64.0);
-        egui::Grid::new("smoke styles")
-            .spacing([6.0, 6.0])
-            .show(ui, |ui| {
-                for (i, style) in Style::ALL.iter().enumerate() {
-                    let on = smoke.map_or(self.style == *style, |s| style.matches(s));
-                    if swatch(ui, style, size, on).clicked() {
-                        chosen = Some(*style);
-                    }
-                    if (i + 1) % columns == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
+        let on = |style: &Style| smoke.map_or(self.style == *style, |it| style.matches(it));
+        let chosen = brush::looks(
+            ui,
+            "smoke styles",
+            "Drawn by Mappie, so no packs are needed. Fine-tune them in Properties.",
+            &Style::ALL,
+            |style| style.name,
+            on,
+            swatch,
+        );
         let style = chosen?;
         self.style = style;
         smoke.map(|s| style.apply(s.clone()))
@@ -323,7 +293,12 @@ impl SmokeTool {
                 ] {
                     let name = ui.label(name).on_hover_text(tip);
                     if ui
-                        .add(egui::DragValue::new(value).speed(0.05).max_decimals(2))
+                        .add(
+                            egui::DragValue::new(value)
+                                .range(-theme::FAR..=theme::FAR)
+                                .speed(0.05)
+                                .max_decimals(2),
+                        )
                         .labelled_by(name.id)
                         .changed()
                     {
@@ -375,10 +350,7 @@ impl SmokeTool {
 
 /// A style's button: it thickening from left to right over mossy ground,
 /// with its name.
-fn swatch(ui: &mut egui::Ui, style: &Style, size: egui::Vec2, on: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, style.name));
-    let painter = ui.painter_at(rect);
+fn swatch(painter: &egui::Painter, band: egui::Rect, style: &Style) {
     let over = |c: Color, a: f32| {
         let [r, g, b, _] = c.to_f32();
         let mix = |s: f32, g: f32| ((s * a + g * (1.0 - a)) * 255.0).round() as u8;
@@ -388,7 +360,6 @@ fn swatch(ui: &mut egui::Ui, style: &Style, size: egui::Vec2, on: bool) -> egui:
             mix(b, SWATCH_GROUND[2]),
         )
     };
-    let band = rect.shrink(1.0);
     let steps = 24;
     for i in 0..steps {
         let t = i as f32 / (steps - 1) as f32;
@@ -398,22 +369,4 @@ fn swatch(ui: &mut egui::Ui, style: &Style, size: egui::Vec2, on: bool) -> egui:
         let r = egui::Rect::from_x_y_ranges(x0..=x1, band.y_range());
         painter.rect_filled(r, 0.0, over(style.color, amount));
     }
-    let name = egui::Rect::from_x_y_ranges(band.x_range(), band.bottom() - 18.0..=band.bottom());
-    painter.rect_filled(name, 0.0, Color32::from_black_alpha(140));
-    painter.text(
-        name.center(),
-        egui::Align2::CENTER_CENTER,
-        style.name,
-        egui::FontId::proportional(12.0),
-        Color32::WHITE,
-    );
-    let stroke = if on {
-        egui::Stroke::new(2.0, ACCENT)
-    } else if response.hovered() {
-        egui::Stroke::new(1.0, ui.visuals().widgets.hovered.fg_stroke.color)
-    } else {
-        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
-    };
-    painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
-    response
 }

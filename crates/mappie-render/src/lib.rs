@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use glam::{Mat4, UVec2, Vec2};
 use mappie_assets::AssetLibrary;
 use mappie_doc::terrain::Region;
-use mappie_doc::{Document, Level, Look, Tiles, WaterEffects, levels, roofs, sun};
+use mappie_doc::{Document, DropShadow, Level, Look, Tiles, WaterEffects, levels, roofs, sun};
 use wgpu::util::DeviceExt;
 
 use bloom::{Bloom, BloomKey};
@@ -267,7 +267,7 @@ struct LevelArt {
     /// The water, and what it was made from: finding how far everything
     /// is from the shore takes long enough to notice on a big map, and
     /// most rebuilds (an object being dragged, say) leave the water alone.
-    water: Option<(mappie_doc::Water, WaterGpu)>,
+    water: Option<WaterGpu>,
     /// The objects standing in the water, if any.
     standing: Option<Standing>,
     /// The shade paths throw, if any.
@@ -276,6 +276,16 @@ struct LevelArt {
     mesh: GpuMesh,
     /// Smoke, over all of that.
     smoke: Option<SmokeGpu>,
+}
+
+/// How a level's art is to be drawn, which decides how much of it is made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// The level being edited, with everything on it.
+    Fully,
+    /// The level below it: [`Renderer::draw_ground`], its water lying
+    /// still, and [`Renderer::draw_over`].
+    Faintly,
 }
 
 /// A cave's meshes, kept with the cave they were made from for the same
@@ -287,6 +297,13 @@ struct CaveArt {
 }
 
 impl LevelArt {
+    /// As many of `shades` as its own paths' shade was drawn into: any
+    /// past those hold another level's, or an earlier frame's.
+    fn own<'a, T>(&self, shades: &'a [T]) -> &'a [T] {
+        let masks = self.path_shadows.as_ref().map_or(0, PathShadows::masks);
+        &shades[..masks.min(shades.len())]
+    }
+
     /// Only the ground, until the rest is built.
     fn ground(device: &wgpu::Device, terrain: Option<TerrainGpu>) -> Self {
         Self {
@@ -322,6 +339,15 @@ impl Covering {
     }
 }
 
+/// The level below the one being edited, drawn faintly under it.
+struct Below {
+    /// Which level it is: its place in the map's list, and its id.
+    level: (usize, i32),
+    /// The drop shadows its art was built with.
+    shadows: DropShadow,
+    art: LevelArt,
+}
+
 struct Scene {
     /// The level being edited.
     art: LevelArt,
@@ -333,9 +359,8 @@ struct Scene {
     /// What covers it on the levels above, likewise, or after they or
     /// their heights change. Editing this level leaves it alone.
     above: Option<(Vec<(i32, f32)>, Covering)>,
-    /// The level below, if it's to be shown, and the kind of shadows its
-    /// textures were loaded with.
-    below: Option<(LevelArt, TextureKind)>,
+    /// The level below, if it's to be shown.
+    below: Option<Below>,
     map_size: Vec2,
     cell_size: f32,
     grid_color: [f32; 4],
@@ -386,6 +411,8 @@ pub struct Renderer {
     over_view_layout: wgpu::BindGroupLayout,
     /// For water that nothing stands in.
     nothing_standing: wgpu::BindGroup,
+    /// For water the lighting hasn't been worked out for yet: no light.
+    no_water_light: wgpu::TextureView,
     outlines: Outlines,
     /// Draws how dark paths' shade is.
     path_shade_pipeline: wgpu::RenderPipeline,
@@ -640,6 +667,8 @@ impl Renderer {
         let far = [water::f16_bits(NOWHERE)];
         let far = water::distance_texture(device, queue, UVec2::ONE, &far);
         let nothing_standing = over_view_group(device, &over_view_layout, &far);
+        // A single texel of nothing.
+        let no_water_light = water::distance_texture(device, queue, UVec2::ONE, &[0]);
         // The nearest of them wins.
         let keep_least = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -844,6 +873,7 @@ impl Renderer {
             standing_pipeline,
             over_view_layout,
             nothing_standing,
+            no_water_light,
             outlines: Outlines::default(),
             path_shade_pipeline,
             path_shadow_pipeline,
@@ -958,10 +988,10 @@ impl Renderer {
         match roofs::as_lit(doc, level_index) {
             Some(level) if self.scene.is_some() => {
                 let failed = self.build_geometry(device, queue, doc, &level, assets).1;
-                // The textures of its shadows go when their blur changes.
-                let shadows = mesh::shadow_kind(&doc.object_shadows);
+                // The level below has the same drop shadows, built into
+                // its art.
                 let below = self.scene.as_ref().and_then(|s| s.below.as_ref());
-                if below.is_some_and(|(_, kind)| *kind != shadows) {
+                if below.is_some_and(|b| b.shadows != doc.object_shadows) {
                     self.load_below(device, queue, doc, level_index, assets);
                 }
                 failed
@@ -997,8 +1027,11 @@ impl Renderer {
 
     /// Loads the level below `doc`'s level `level_index`, the one that's
     /// loaded, so [`ViewOptions::show_below`] can show it; lets go of it if
-    /// there's none. Loading another level lets go of it too. Returns
-    /// textures that failed to load.
+    /// there's none, or if the loaded level's ground hides all of it.
+    /// Loading another level lets go of it too. Call it again when which
+    /// level is below may have changed, or the loaded level's ground has
+    /// come or gone: it does nothing if what it has is still right.
+    /// Returns textures that failed to load.
     pub fn load_below(
         &mut self,
         device: &wgpu::Device,
@@ -1007,31 +1040,64 @@ impl Renderer {
         level_index: usize,
         assets: &AssetLibrary,
     ) -> Vec<(String, String)> {
-        self.unload_below();
-        let below = levels::below(doc, level_index).and_then(|i| doc.levels.get(i));
-        let (Some(level), true) = (below, self.scene.is_some()) else {
+        let found = levels::below(doc, level_index).and_then(|i| Some((i, doc.levels.get(i)?)));
+        // Ground covers the whole map, so nothing under it can show.
+        let hidden = self.scene.as_ref().is_none_or(|s| s.art.terrain.is_some());
+        let (Some((index, level)), false) = (found, hidden) else {
+            self.unload_below();
             return Vec::new();
         };
-        let mut layers = std::mem::take(&mut self.below_layers);
-        let (terrain, mut failed) =
-            self.load_terrain(device, queue, doc, level, assets, &mut layers);
-        self.below_layers = layers;
-        let mut art = LevelArt::ground(device, terrain);
-        let more = self
-            .build_art(device, queue, doc, level, assets, &mut art)
-            .1;
-        failed.extend(more);
+        let key = (index, level.id);
+        let had = self.scene.as_mut().and_then(|s| s.below.take());
+        let mut failed = Vec::new();
+        let mut below = match had.filter(|b| b.level == key) {
+            // Nothing changes a level while another is being edited (a
+            // step undone on it loads it), so it's as it was.
+            Some(below) if below.shadows == doc.object_shadows => {
+                if let Some(scene) = &mut self.scene {
+                    scene.below = Some(below);
+                }
+                return failed;
+            }
+            // Its ground, cave and water are still right.
+            Some(below) => below,
+            None => {
+                let mut layers = std::mem::take(&mut self.below_layers);
+                let (terrain, lost) =
+                    self.load_terrain(device, queue, doc, level, assets, &mut layers);
+                self.below_layers = layers;
+                failed = lost;
+                Below {
+                    level: key,
+                    shadows: doc.object_shadows,
+                    art: LevelArt::ground(device, terrain),
+                }
+            }
+        };
+        below.shadows = doc.object_shadows;
+        let more = self.build_art(
+            device,
+            queue,
+            doc,
+            level,
+            assets,
+            &mut below.art,
+            Shown::Faintly,
+        );
+        failed.extend(more.1);
         if let Some(scene) = &mut self.scene {
-            scene.below = Some((art, mesh::shadow_kind(&doc.object_shadows)));
+            scene.below = Some(below);
         }
         failed
     }
 
-    /// Lets go of the level [`Renderer::load_below`] loaded.
+    /// Lets go of the level [`Renderer::load_below`] loaded, and of its
+    /// ground's textures.
     pub fn unload_below(&mut self) {
         if let Some(scene) = &mut self.scene {
             scene.below = None;
         }
+        self.below_layers.clear();
     }
 
     /// Shows newly painted terrain weights in `region`.
@@ -1111,7 +1177,15 @@ impl Renderer {
         let Some(mut scene) = self.scene.take() else {
             return (0, Vec::new());
         };
-        let (sprites, failed) = self.build_art(device, queue, doc, level, assets, &mut scene.art);
+        let (sprites, failed) = self.build_art(
+            device,
+            queue,
+            doc,
+            level,
+            assets,
+            &mut scene.art,
+            Shown::Fully,
+        );
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
         let solid_rows = |p: &str| {
             let texture = self.textures.get(TextureKind::Color, p)?;
@@ -1134,6 +1208,7 @@ impl Renderer {
     /// [`Renderer::load_terrain`]'s. What's slow to make and hasn't
     /// changed since `art` was last built is kept. Returns the number of
     /// sprite textures and the ones that failed.
+    #[allow(clippy::too_many_arguments)]
     fn build_art(
         &mut self,
         device: &wgpu::Device,
@@ -1142,6 +1217,7 @@ impl Renderer {
         level: &Level,
         assets: &AssetLibrary,
         art: &mut LevelArt,
+        shown: Shown,
     ) -> (usize, Vec<(String, String)>) {
         let sprites = sprite_textures(level);
         let failed = self.textures.load_all(
@@ -1196,12 +1272,22 @@ impl Renderer {
             .water
             .as_ref()
             .filter(|w| w.area.fits(&doc.grid) && !w.is_empty());
-        if art.water.as_ref().map(|(w, _)| w) != water {
-            art.water = water.map(|w| {
+        match water {
+            None => art.water = None,
+            Some(w) if art.water.as_ref().is_some_and(|a| a.is_of(w)) => {}
+            Some(w) => {
                 let sampler = self.textures.sampler(Wrap::Clamp);
-                let gpu = WaterGpu::new(device, queue, &self.water_layout, sampler, w);
-                (w.clone(), gpu)
-            });
+                let (layout, last) = (&self.water_layout, art.water.take());
+                art.water = Some(WaterGpu::new(device, queue, layout, sampler, w, last));
+            }
+        }
+        // The level below is drawn without what plays on its water or
+        // drifts over it, so neither is made for it. (The outlines are
+        // also kept for one level at a time.)
+        if shown == Shown::Faintly {
+            art.standing = None;
+            art.smoke = None;
+            return (sprites.len(), failed);
         }
         art.standing = water.and_then(|w| {
             let (outlines, textures) = (&mut self.outlines, &self.textures);
@@ -1334,15 +1420,25 @@ impl Renderer {
             });
         }
         let below = self.scene.as_ref().and_then(|s| s.below.as_ref());
-        let below = below.filter(|_| options.show_below).map(|(art, _)| art);
+        let below = below.filter(|_| options.show_below).map(|b| &b.art);
+        // Ground hides all of it.
+        let grounded = self.scene.as_ref().is_some_and(|s| s.art.terrain.is_some());
+        let below = below.filter(|_| !grounded);
         let wet = self.scene.as_ref().is_some_and(|s| s.art.water.is_some());
         let smoky = self.scene.as_ref().is_some_and(|s| s.art.smoke.is_some());
+        // Each of these is as big as the view, so they're made when
+        // they're first needed and let go of when they no longer are: a
+        // map with none of it shouldn't keep what the last one needed.
         let offscreen = self.offscreen.as_mut().unwrap();
-        if smoky && offscreen.smoke.is_none() {
+        if !smoky {
+            offscreen.smoke = None;
+        } else if offscreen.smoke.is_none() {
             offscreen.smoke = Some(map_target(device, viewport_px, "map smoke", SMOKE_FORMAT));
         }
         // The level below is faded through it as well.
-        if (wet || below.is_some()) && offscreen.beneath.is_none() {
+        if !(wet || below.is_some()) {
+            offscreen.beneath = None;
+        } else if offscreen.beneath.is_none() {
             let target = |label, format| map_target(device, viewport_px, label, format);
             offscreen.beneath = Some([
                 target("under water", OFFSCREEN_FORMAT),
@@ -1353,7 +1449,9 @@ impl Renderer {
             .scene
             .as_ref()
             .is_some_and(|s| s.art.standing.is_some());
-        if stands && offscreen.standing.is_none() {
+        if !stands {
+            offscreen.standing = None;
+        } else if offscreen.standing.is_none() {
             let view = map_target(device, viewport_px, "standing in water", DISTANCE_FORMAT);
             let group = over_view_group(device, &self.over_view_layout, &view);
             offscreen.standing = Some((view, group));
@@ -1361,6 +1459,7 @@ impl Renderer {
         let shades = self.scene.as_ref().map(|s| &s.art).into_iter().chain(below);
         let shades = shades.filter_map(|art| art.path_shadows.as_ref());
         let shades = shades.map(PathShadows::masks).max().unwrap_or(0);
+        offscreen.path_shadows.truncate(shades);
         for _ in offscreen.path_shadows.len()..shades {
             let view = map_target(device, viewport_px, "path shade", SHADE_FORMAT);
             let group = over_view_group(device, &self.over_view_layout, &view);
@@ -1509,7 +1608,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
             self.draw_ground(&mut pass, art, shades);
-            if let Some((_, water)) = &art.water {
+            if let Some(water) = &art.water {
                 self.draw_still_water(&mut pass, water, &self.nothing_standing);
             }
             self.draw_over(&mut pass, art, shades);
@@ -1543,7 +1642,7 @@ impl Renderer {
             pass.draw(0..6, 0..1);
         }
         self.draw_ground(&mut pass, &scene.art, shades);
-        if let (Some((_, water)), Some(beneath)) = (&scene.art.water, &offscreen.beneath) {
+        if let (Some(water), Some(beneath)) = (&scene.art.water, &offscreen.beneath) {
             // Water shows what's drawn so far bent, so it needs a copy.
             drop(pass);
             for (from, to) in [&offscreen.view, &offscreen.glow].into_iter().zip(beneath) {
@@ -1627,8 +1726,11 @@ impl Renderer {
         [color, glow]: &[wgpu::TextureView; 2],
         light: Option<&WaterLight>,
     ) -> wgpu::BindGroup {
-        let neutral = &self.textures.neutral.view;
-        let [first, rest, slopes] = light.map_or([neutral; 3], |l| [&l.first, &l.rest, &l.slopes]);
+        // Water painted since the map was last lit (a stroke lights it
+        // only once it's done) has none of its own yet, and shouldn't
+        // glint as if it had: grey here sparkles in a pitch-dark room.
+        let none = &self.no_water_light;
+        let [first, rest, slopes] = light.map_or([none; 3], |l| [&l.first, &l.rest, &l.slopes]);
         let texture = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -1737,7 +1839,7 @@ impl Renderer {
             pass.draw(0..6, 0..1);
         }
         pass.set_pipeline(&self.sprite_pipeline);
-        self.draw_mesh(pass, &art.under, shades);
+        self.draw_mesh(pass, &art.under, art.own(shades));
     }
 
     /// Draws water as it looks with no light playing on it, as what lies
@@ -1763,7 +1865,7 @@ impl Renderer {
         shades: &[(wgpu::TextureView, wgpu::BindGroup)],
     ) {
         pass.set_pipeline(&self.sprite_pipeline);
-        self.draw_mesh(pass, &art.mesh, shades);
+        self.draw_mesh(pass, &art.mesh, art.own(shades));
     }
 
     /// Draws `mesh` with the current pipeline, which is the sprites' if
@@ -1910,7 +2012,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
             self.draw_ground(&mut pass, &scene.art, &shades);
-            if let Some((_, water)) = &scene.art.water {
+            if let Some(water) = &scene.art.water {
                 let standing = standing.as_ref().unwrap_or(&self.nothing_standing);
                 self.draw_still_water(&mut pass, water, standing);
             }
@@ -1970,7 +2072,7 @@ impl Renderer {
             &glow,
             &mask,
             overhead.as_ref(),
-            shore.map(|(_, w)| (&w.shore, w.samples_per_cell)),
+            shore.map(|w| (&w.shore, w.samples_per_cell)),
             covered,
             self.geometry_generation,
         );

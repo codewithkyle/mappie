@@ -61,33 +61,8 @@ struct Effects {
 @group(3) @binding(5) var light_slopes: texture_2d<f32>;
 @group(3) @binding(6) var clamp_samp: sampler;
 
-const TAU: f32 = 6.2831853;
-
-fn hash(p: vec2<i32>) -> f32 {
-    var h = (u32(p.x) * 0x8da6b343u) ^ (u32(p.y) * 0xd8163841u);
-    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
-    h = (h ^ (h >> 12u)) * 0x297a2d39u;
-    h = h ^ (h >> 15u);
-    return f32(h) / 4294967295.0;
-}
-
-fn gradient(i: vec2<i32>) -> vec2<f32> {
-    let a = hash(i) * TAU;
-    return vec2(cos(a), sin(a));
-}
-
-/// Smooth gradient noise, about -0.7..0.7, crossing zero along winding
-/// lines roughly a unit apart.
-fn noise(p: vec2<f32>) -> f32 {
-    let i = vec2<i32>(floor(p));
-    let f = fract(p);
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    let n00 = dot(gradient(i), f);
-    let n10 = dot(gradient(i + vec2(1, 0)), f - vec2(1.0, 0.0));
-    let n01 = dot(gradient(i + vec2(0, 1)), f - vec2(0.0, 1.0));
-    let n11 = dot(gradient(i + vec2(1, 1)), f - vec2(1.0, 1.0));
-    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
-}
+/// Water's noise is the same on every map.
+const NO_SEED: u32 = 0u;
 
 /// `noise` and its slope: value in x, slope in yz.
 fn noise_slope(p: vec2<f32>) -> vec3<f32> {
@@ -95,10 +70,10 @@ fn noise_slope(p: vec2<f32>) -> vec3<f32> {
     let f = fract(p);
     let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-    let g00 = gradient(i);
-    let g10 = gradient(i + vec2(1, 0));
-    let g01 = gradient(i + vec2(0, 1));
-    let g11 = gradient(i + vec2(1, 1));
+    let g00 = gradient(i, NO_SEED);
+    let g10 = gradient(i + vec2(1, 0), NO_SEED);
+    let g01 = gradient(i + vec2(0, 1), NO_SEED);
+    let g11 = gradient(i + vec2(1, 1), NO_SEED);
     let n00 = dot(g00, f);
     let n10 = dot(g10, f - vec2(1.0, 0.0));
     let n01 = dot(g01, f - vec2(0.0, 1.0));
@@ -168,7 +143,7 @@ const MESHES: f32 = 1.5;
 fn caustic(p_in: vec2<f32>, t: f32) -> f32 {
     // Winding the bottom a little hides that the waves are straight.
     let q = p_in * MESHES;
-    let p = q + vec2(noise(q * 0.6 + 7.3), noise(q * 0.6 + vec2(31.7, 9.1))) * 0.8;
+    let p = q + vec2(noise(q * 0.6 + 7.3, NO_SEED), noise(q * 0.6 + vec2(31.7, 9.1), NO_SEED)) * 0.8;
     var at = p;
     var squeeze = vec3(0.0);
     for (var step = 0; step < 4; step++) {
@@ -206,7 +181,7 @@ fn glint(slope: vec2<f32>, mirror: vec2<f32>, blur: f32) -> f32 {
 /// and between them it lies too smooth to.
 fn patches(p: vec2<f32>, t: f32) -> f32 {
     let drift = vec2(t * 0.05, -t * 0.035);
-    let n = noise(p * 0.55 + drift + 17.3) + noise(p * 1.3 - drift + 3.9) * 0.5;
+    let n = noise(p * 0.55 + drift + 17.3, NO_SEED) + noise(p * 1.3 - drift + 3.9, NO_SEED) * 0.5;
     return smoothstep(-0.15, 0.45, n);
 }
 
@@ -259,8 +234,8 @@ fn rings_at(p: vec2<f32>, o: f32, t: f32, px: f32) -> vec2<f32> {
     }
     let seen = 1.0 - smoothstep(0.03, 0.1, px);
     // Not quite even, and broken up, as other waves cross them.
-    let phase = o * 26.0 + noise(p * 1.6 + 2.7) * 3.0 - t * 2.6;
-    let broken = smoothstep(-0.5, 0.35, noise(p * 2.3 + vec2(t * 0.06, -t * 0.05) + 41.0));
+    let phase = o * 26.0 + noise(p * 1.6 + 2.7, NO_SEED) * 3.0 - t * 2.6;
+    let broken = smoothstep(-0.5, 0.35, noise(p * 2.3 + vec2(t * 0.06, -t * 0.05) + 41.0, NO_SEED));
     let fade = 1.0 - o / RINGS;
     let high = seen * broken * fade * fade * smoothstep(0.0, 0.06, o);
     return vec2(cos(phase), sin(phase)) * high;
@@ -278,7 +253,7 @@ struct Body {
 fn body_at(p: vec2<f32>, d: f32, slope: vec2<f32>) -> Body {
     // Deep in the middle, shallow at the shore; the ripples wobble the line
     // between them a little.
-    let wobble = (noise(p * 0.9 + 3.1) * 0.6 + dot(slope, vec2(0.02))) * min(water.depth, 1.0);
+    let wobble = (noise(p * 0.9 + 3.1, NO_SEED) * 0.6 + dot(slope, vec2(0.02))) * min(water.depth, 1.0);
     let depth = smoothstep(0.0, max(water.depth, 0.01), d + wobble * 0.35);
     let c = mix(water.shallow, water.deep, depth);
     return Body(vec4(c.rgb * c.a, c.a), depth);
@@ -290,7 +265,7 @@ fn foam_at(p: vec2<f32>, d: f32, t: f32) -> f32 {
     if water.foam.a <= 0.0 || width <= 0.0 {
         return 0.0;
     }
-    let broken = noise(p * 5.0 + vec2(t * 0.15, 0.0)) + noise(p * 11.0 - t * 0.1) * 0.5;
+    let broken = noise(p * 5.0 + vec2(t * 0.15, 0.0), NO_SEED) + noise(p * 11.0 - t * 0.1, NO_SEED) * 0.5;
     let near = 1.0 - smoothstep(0.0, width, d + max(broken, 0.0) * width * 1.5);
     // Thinner and patchier away from the very edge.
     return near * near * (0.55 + 0.45 * smoothstep(-0.3, 0.3, -broken)) * water.foam.a;
@@ -308,8 +283,8 @@ fn foam_around(p: vec2<f32>, o: f32, t: f32) -> f32 {
     if water.foam.a <= 0.0 || width <= 0.0 || o >= width * 2.5 {
         return 0.0;
     }
-    let clumps = noise(p * 2.7 + vec2(t * 0.12, -t * 0.09) + 13.7);
-    let bubbles = noise(p * 9.0 - t * 0.1 + 5.1) + noise(p * 21.0 + t * 0.13) * 0.6;
+    let clumps = noise(p * 2.7 + vec2(t * 0.12, -t * 0.09) + 13.7, NO_SEED);
+    let bubbles = noise(p * 9.0 - t * 0.1 + 5.1, NO_SEED) + noise(p * 21.0 + t * 0.13, NO_SEED) * 0.6;
     let wide = width * clamp(0.45 + clumps * 1.9, 0.08, 1.4);
     let edge = 1.0 - smoothstep(wide * 0.5, wide, o + bubbles * width * 0.5);
     let holes = 0.4 + 0.6 * smoothstep(-0.35, 0.25, -bubbles);

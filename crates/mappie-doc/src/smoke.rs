@@ -3,7 +3,8 @@
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
-use crate::area::{Mask, MaskChange};
+use crate::area::{Change, Mask, Painted};
+use crate::edit::Payload;
 use crate::{Color, Grid, Level};
 
 /// The widest smoke fades out over, in cells.
@@ -203,34 +204,29 @@ impl Smoke {
     }
 }
 
-/// A change to a level's smoke, for undo.
-// Few are kept, so their size doesn't matter.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
-pub enum SmokeChange {
-    /// Its settings changed, or it came or went, so keep all of it.
-    Replaced {
-        before: Option<Smoke>,
-        after: Option<Smoke>,
-    },
-    /// A stroke or fill, keeping only the samples it reached.
-    Painted(MaskChange),
-}
+impl Painted for Smoke {
+    /// It's all one mask.
+    type Part = ();
 
-impl SmokeChange {
-    pub(crate) fn apply(&self, level: &mut Level, undo: bool) {
-        match self {
-            Self::Replaced { before, after } => {
-                level.smoke = if undo { before } else { after }.clone();
-            }
-            Self::Painted(change) => {
-                if let Some(smoke) = &mut level.smoke {
-                    change.apply(&mut smoke.area, undo);
-                }
-            }
-        }
+    fn on(level: &mut Level) -> &mut Option<Self> {
+        &mut level.smoke
+    }
+
+    fn mask(&self, (): ()) -> &Mask {
+        &self.area
+    }
+
+    fn mask_mut(&mut self, (): ()) -> &mut Mask {
+        &mut self.area
+    }
+
+    fn payload(change: SmokeChange) -> Payload {
+        Payload::Smoke(change)
     }
 }
+
+/// A change to a level's smoke, for undo.
+pub type SmokeChange = Change<Smoke>;
 
 #[cfg(test)]
 mod tests {
@@ -248,7 +244,10 @@ mod tests {
         let old = smoke.area.clone();
         let square = vec![Vec2::ZERO, Vec2::new(512.0, 0.0), Vec2::new(512.0, 512.0)];
         let region = smoke.area.fill(&[square], true, CELL_SIZE).unwrap();
-        let change = SmokeChange::Painted(MaskChange::between(&old, &smoke.area, region).unwrap());
+        let change = SmokeChange::Painted {
+            part: (),
+            change: crate::area::MaskChange::between(&old, &smoke.area, region).unwrap(),
+        };
         change.apply(level, true);
         assert!(level.smoke.as_ref().unwrap().is_empty());
         change.apply(level, false);

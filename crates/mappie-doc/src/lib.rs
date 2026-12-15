@@ -978,6 +978,48 @@ impl Wall {
 }
 
 impl Level {
+    /// Every mask painted on the level, whatever it's of. They're resized
+    /// with the map and checked when a map is opened, all alike, so
+    /// something new that's painted only has to be added here. Every field
+    /// is named so that adding one doesn't compile until it's been decided
+    /// whether it belongs.
+    pub(crate) fn masks_mut(&mut self) -> Vec<&mut area::Mask> {
+        let Level {
+            cave,
+            water,
+            smoke,
+            // Not masks: the ground has weights of its own
+            // (`Terrain::resize`), and the rest isn't painted.
+            terrain: _,
+            id: _,
+            name: _,
+            elevation: _,
+            ambient_light: _,
+            layers: _,
+            tiles: _,
+            patterns: _,
+            walls: _,
+            portals: _,
+            paths: _,
+            objects: _,
+            lights: _,
+            roofs: _,
+            sun: _,
+            sky: _,
+            look: _,
+            unmodeled: _,
+        } = self;
+        let mut masks = Vec::new();
+        if let Some(cave) = cave {
+            masks.extend([&mut cave.area, &mut cave.entrances]);
+        }
+        masks.extend(water.as_mut().map(|w| &mut w.area));
+        masks.extend(smoke.as_mut().map(|s| &mut s.area));
+        masks
+    }
+}
+
+impl Level {
     /// An empty level called `name`, with the layers Dungeondraft gives its
     /// maps and white ambient light.
     pub fn named(name: impl Into<String>) -> Self {
@@ -1049,7 +1091,8 @@ impl Document {
         if !sides.contains(&grid.width) || !sides.contains(&grid.height) {
             return Err(Error::BadSize(grid.width, grid.height));
         }
-        if !(grid.cell_size.is_finite() && grid.cell_size > 0.0) {
+        // A cell of no size, or of one nothing could be measured in.
+        if !(1.0..=65536.0).contains(&grid.cell_size) {
             grid.cell_size = CELL_SIZE;
         }
         if self.levels.is_empty() {
@@ -1060,11 +1103,22 @@ impl Document {
         let mut ids = BTreeSet::new();
         for level in &mut self.levels {
             // What's showing is followed by its id as levels come and go.
-            while !ids.insert(level.id) {
-                level.id = ids.last().map_or(0, |&id: &i32| id.wrapping_add(1));
+            if !ids.insert(level.id) {
+                // The lowest that's free: there's always one, and counting
+                // on from the highest could go round for ever.
+                level.id = (0..).find(|id| !ids.contains(id)).unwrap_or(0);
+                ids.insert(level.id);
             }
             level.elevation = levels::within_reach(level.elevation);
             let name = &level.name;
+            if let Some(t) = &mut level.terrain {
+                // Ground is always at least one layer, and never more than
+                // can be drawn.
+                t.slots.truncate(terrain::MAX_SLOTS);
+                if t.slots.is_empty() {
+                    t.slots.push(None);
+                }
+            }
             if let Some(t) = &mut level.terrain
                 && !t.fits(grid)
             {
@@ -1077,18 +1131,17 @@ impl Document {
                 ));
             }
             let mut lost = false;
-            if let Some(cave) = &mut level.cave {
-                for mask in [&mut cave.area, &mut cave.entrances] {
-                    lost |= mask.repair();
-                }
-            }
-            if let Some(water) = &mut level.water {
-                lost |= water.area.repair();
+            for mask in level.masks_mut() {
+                lost |= mask.repair();
             }
             if let Some(smoke) = &mut level.smoke {
-                lost |= smoke.area.repair();
+                // Smoke over the whole map needs no paint, but does need
+                // a mask the size of the map to be drawn at all.
+                lost |= !smoke.area.fits(grid) && !smoke.area.is_blank();
+                smoke.fit(grid);
             }
             if lost {
+                let name = &level.name;
                 notes.push(format!(
                     "A painted area on {name} was damaged and starts again empty."
                 ));
@@ -1130,8 +1183,53 @@ impl Document {
     /// [`Document::repair`] does, with what it had to say.
     pub fn load(bytes: &[u8]) -> Result<(Self, Vec<String>), Error> {
         let mut doc = Self::parse(bytes)?;
-        let notes = doc.repair()?;
+        let mut notes = Vec::new();
+        // A number too big to hold reads as infinity, which shapes can't
+        // be worked out with and which can't be saved again. Mappie never
+        // writes one, so the file was changed by hand or is damaged.
+        if !doc.reads_back() {
+            let (mended, count) = Self::parse_within_reach(bytes)?;
+            doc = mended;
+            notes.push(format!(
+                "{count} of the file's numbers were too big to be real, and were read as 0."
+            ));
+        }
+        notes.extend(doc.repair()?);
         Ok((doc, notes))
+    }
+
+    /// Whether what would be saved can be opened again: a number that
+    /// isn't finite saves as something that can't.
+    fn reads_back(&self) -> bool {
+        self.to_json().is_ok_and(|b| Self::parse(&b).is_ok())
+    }
+
+    /// [`Document::parse`] for a file it has already taken, with every
+    /// number past what the map's numbers can hold read as 0. Returns how
+    /// many there were.
+    fn parse_within_reach(bytes: &[u8]) -> Result<(Self, usize), Error> {
+        fn zero(value: &mut serde_json::Value) -> usize {
+            use serde_json::Value;
+            match value {
+                Value::Number(n) => {
+                    let real = n.as_f64().is_some_and(|f| f.abs() <= f64::from(f32::MAX));
+                    if !real {
+                        *value = Value::from(0);
+                    }
+                    usize::from(!real)
+                }
+                Value::Array(items) => items.iter_mut().map(zero).sum(),
+                Value::Object(fields) => fields.values_mut().map(zero).sum(),
+                _ => 0,
+            }
+        }
+        let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let count = zero(&mut value);
+        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        if version.is_some_and(|v| v < 2) {
+            tiles::upgrade_v1(&mut value)?;
+        }
+        Ok((serde_json::from_value(value)?, count))
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, Error> {
@@ -1356,6 +1454,63 @@ mod tests {
         })
         .unwrap();
         assert_eq!(doc.next_id, 901);
+    }
+
+    #[test]
+    fn a_map_damaged_in_ways_that_stopped_the_program_still_opens() {
+        // A number too big to hold, in an outline: it used to read as
+        // infinity, which working out what's roofed over can't take.
+        let (doc, notes) = loaded(|j| {
+            j["levels"][0]["objects"][0]["transform"]["position"][0] = serde_json::json!(1e39);
+            j["levels"][0]["objects"][0]["transform"]["scale"][1] = serde_json::json!(-1e300);
+        })
+        .unwrap();
+        let t = doc.levels[0].objects[0].transform;
+        assert_eq!((t.position.x, t.scale.y), (0.0, 0.0));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("2 of"), "{notes:?}");
+        assert!(doc.reads_back());
+        // Big but real numbers are left as they are.
+        let (doc, notes) = loaded(|j| {
+            j["levels"][0]["objects"][0]["transform"]["position"][0] = serde_json::json!(1e30);
+        })
+        .unwrap();
+        assert_eq!(doc.levels[0].objects[0].transform.position.x, 1e30);
+        assert!(notes.is_empty(), "{notes:?}");
+
+        // Ground with no layers at all, which there's no drawing.
+        let (doc, _) =
+            loaded(|j| j["levels"][0]["terrain"]["slots"] = serde_json::json!([])).unwrap();
+        let terrain = doc.levels[0].terrain.as_ref().unwrap();
+        assert_eq!(terrain.slots, [None]);
+        assert!(terrain.fits(&doc.grid));
+
+        // Levels that share an id, at both ends of what an id can be:
+        // counting on from the highest went round for ever.
+        let (doc, _) = loaded(|j| {
+            let level = j["levels"][0].clone();
+            let levels = j["levels"].as_array_mut().unwrap();
+            levels.push(level.clone());
+            levels.push(level);
+            levels[0]["id"] = i32::MIN.into();
+            levels[1]["id"] = i32::MAX.into();
+            levels[2]["id"] = i32::MAX.into();
+        })
+        .unwrap();
+        let ids: BTreeSet<i32> = doc.levels.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn smoke_over_the_whole_map_survives_a_damaged_mask() {
+        let mut doc = Document::new(4, 4);
+        let mut smoke = Smoke::new(&doc.grid);
+        smoke.everywhere = 0.6;
+        smoke.area.data.pop();
+        doc.levels[0].smoke = Some(smoke);
+        doc.repair().unwrap();
+        let smoke = doc.levels[0].smoke.as_ref().unwrap();
+        assert!(!smoke.is_empty() && smoke.area.fits(&doc.grid));
     }
 
     #[test]

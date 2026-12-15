@@ -92,3 +92,33 @@ fn glow_of(c: vec4<f32>, params: vec4<f32>, matching: f32) -> vec3<f32> {
 /// with 2 (75% with 1, 94% with 3); 3 made a map where everything glows
 /// bake about 9 ms slower, 2 no slower.
 const GLOW_TAPS: i32 = 2;
+
+const TAU: f32 = 6.2831853;
+
+/// A number in 0..1 for each grid point, different for each `seed`.
+fn hash(p: vec2<i32>, seed: u32) -> f32 {
+    var h = (bitcast<u32>(p.x) * 0x8da6b343u) ^ (bitcast<u32>(p.y) * 0xd8163841u) ^ (seed * 0xcb1ab31fu);
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    h = h ^ (h >> 15u);
+    return f32(h) / 4294967295.0;
+}
+
+fn gradient(i: vec2<i32>, seed: u32) -> vec2<f32> {
+    let a = hash(i, seed) * TAU;
+    return vec2(cos(a), sin(a));
+}
+
+/// Smooth gradient noise, about -0.7..0.7, crossing zero along winding
+/// lines roughly a unit apart. What moves on the map (water, smoke) is
+/// made of it.
+fn noise(p: vec2<f32>, seed: u32) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let n00 = dot(gradient(i, seed), f);
+    let n10 = dot(gradient(i + vec2(1, 0), seed), f - vec2(1.0, 0.0));
+    let n01 = dot(gradient(i + vec2(0, 1), seed), f - vec2(0.0, 1.0));
+    let n11 = dot(gradient(i + vec2(1, 1), seed), f - vec2(1.0, 1.0));
+    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+}

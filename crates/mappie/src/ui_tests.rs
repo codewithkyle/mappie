@@ -5006,3 +5006,88 @@ fn the_roof_tool_draws_roofs_and_openings() {
     }
     assert!(roofs(&h).is_empty());
 }
+
+#[test]
+fn enter_and_esc_in_a_number_box_stay_in_the_box() {
+    let Some(mut h) = levels_app() else { return };
+    key(&mut h, Modifiers::NONE, Key::U);
+    h.state_mut().side_tab = crate::panels::SideTab::Global;
+    h.run_steps(2);
+    // Three corners of a roof, not yet finished.
+    for (x, y) in [(-3.0, -2.0), (3.0, -2.0), (3.0, 2.0)] {
+        let (_, p) = around_middle(&h, Vec2::new(x, y));
+        click(&mut h, p, Modifiers::NONE);
+    }
+    assert!(current_level(&h).roofs.is_empty());
+    let type_into_a_box = |h: &mut Harness<App>, end: Key| {
+        h.get_all_by_role(Role::SpinButton).next().unwrap().click();
+        h.run_steps(3);
+        h.event(egui::Event::Text("1".to_owned()));
+        h.run_steps(2);
+        key(h, Modifiers::NONE, end);
+    };
+
+    // Enter ends the typing. It doesn't also finish the roof.
+    type_into_a_box(&mut h, Key::Enter);
+    assert!(
+        current_level(&h).roofs.is_empty(),
+        "Enter in a box finished the shape being drawn"
+    );
+    // Nor does Esc there drop it, or put the tool away.
+    type_into_a_box(&mut h, Key::Escape);
+    assert_eq!(h.state().tool, crate::app::Tool::Roof);
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(current_level(&h).roofs.len(), 1, "the corners were kept");
+    // With nothing being typed, they mean what they did.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(h.state().tool, crate::app::Tool::Select);
+}
+
+#[test]
+fn a_roofs_edge_doesnt_keep_what_lies_under_it_from_being_dragged() {
+    let Some(mut h) = levels_app() else { return };
+    // A wall, and a roof whose edge runs along it.
+    let (from, a) = around_middle(&h, Vec2::new(-3.0, -2.0));
+    let (to, b) = around_middle(&h, Vec2::new(3.0, 2.0));
+    {
+        let app = h.state_mut();
+        let open = app.doc.as_mut().unwrap();
+        let id = open.doc.next_id;
+        open.doc.next_id += 1;
+        open.doc.levels[app.level].walls.push(mappie_doc::Wall {
+            id,
+            points: vec![from, Vec2::new(to.x, from.y)],
+            closed: false,
+            texture: String::new(),
+            color: mappie_doc::Color::WHITE,
+            kind: 0,
+            joint: 0,
+            normalize_uv: false,
+            shadow: false,
+            blocks: mappie_doc::Blocks::LightAndVision,
+            blocked_side: Default::default(),
+        });
+    }
+    key(&mut h, Modifiers::NONE, Key::U);
+    drag(&mut h, a, b);
+    assert_eq!(current_level(&h).roofs.len(), 1);
+    key(&mut h, Modifiers::NONE, Key::V);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(selection(&h).is_empty());
+
+    let wall = current_level(&h).walls[0].clone();
+    let (_, on_wall) = around_middle(&h, Vec2::new(0.0, -2.0));
+    drag(&mut h, on_wall, on_wall + egui::vec2(0.0, -60.0));
+    let moved = current_level(&h).walls[0].clone();
+    assert_ne!(
+        moved.points, wall.points,
+        "the wall under the roof's edge moved"
+    );
+    assert_eq!(selection(&h).len(), 1);
+    assert_eq!(selection(&h)[0].kind, Kind::Wall);
+    // A click there still picks the roof, as its outline is all there is of it.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    let (_, on_edge) = around_middle(&h, Vec2::new(-3.0, 0.5));
+    click(&mut h, on_edge, Modifiers::NONE);
+    assert_eq!(selection(&h)[0].kind, Kind::Roof);
+}

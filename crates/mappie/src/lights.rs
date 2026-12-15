@@ -112,7 +112,12 @@ impl LightTool {
             ui.label("Rotation");
             let mut degrees = self.rotation.to_degrees();
             if ui
-                .add(egui::DragValue::new(&mut degrees).suffix("°").speed(1.0))
+                .add(
+                    egui::DragValue::new(&mut degrees)
+                        .range(-theme::FAR..=theme::FAR)
+                        .suffix("°")
+                        .speed(1.0),
+                )
                 .changed()
             {
                 self.rotation = degrees.rem_euclid(360.0).to_radians();

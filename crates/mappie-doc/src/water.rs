@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::area::{Mask, MaskChange};
+use crate::area::{Change, Mask, Painted};
+use crate::edit::Payload;
 use crate::{Color, Grid, Level, Water};
 
 /// A ready-made look for water: its colours.
@@ -138,34 +139,29 @@ impl Water {
     }
 }
 
-/// A change to a level's water, for undo.
-// Few are kept, so their size doesn't matter.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
-pub enum WaterChange {
-    /// Its settings changed, or it came or went, so keep all of it.
-    Replaced {
-        before: Option<Water>,
-        after: Option<Water>,
-    },
-    /// A stroke or fill, keeping only the samples it reached.
-    Painted(MaskChange),
-}
+impl Painted for Water {
+    /// It's all one mask.
+    type Part = ();
 
-impl WaterChange {
-    pub(crate) fn apply(&self, level: &mut Level, undo: bool) {
-        match self {
-            Self::Replaced { before, after } => {
-                level.water = if undo { before } else { after }.clone();
-            }
-            Self::Painted(change) => {
-                if let Some(water) = &mut level.water {
-                    change.apply(&mut water.area, undo);
-                }
-            }
-        }
+    fn on(level: &mut Level) -> &mut Option<Self> {
+        &mut level.water
+    }
+
+    fn mask(&self, (): ()) -> &Mask {
+        &self.area
+    }
+
+    fn mask_mut(&mut self, (): ()) -> &mut Mask {
+        &mut self.area
+    }
+
+    fn payload(change: WaterChange) -> Payload {
+        Payload::Water(change)
     }
 }
+
+/// A change to a level's water, for undo.
+pub type WaterChange = Change<Water>;
 
 #[cfg(test)]
 mod tests {
@@ -192,7 +188,10 @@ mod tests {
         let old = water.area.clone();
         let square = vec![Vec2::ZERO, Vec2::new(512.0, 0.0), Vec2::new(512.0, 512.0)];
         let region = water.area.fill(&[square], true, CELL_SIZE).unwrap();
-        let change = WaterChange::Painted(MaskChange::between(&old, &water.area, region).unwrap());
+        let change = WaterChange::Painted {
+            part: (),
+            change: crate::area::MaskChange::between(&old, &water.area, region).unwrap(),
+        };
         change.apply(&mut level, true);
         assert!(level.water.as_ref().unwrap().is_empty());
         change.apply(&mut level, false);

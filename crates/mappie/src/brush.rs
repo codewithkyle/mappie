@@ -8,9 +8,9 @@
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers};
 use glam::Vec2;
-use mappie_doc::area::{Mask, MaskChange, Stroke, StrokeMode};
+use mappie_doc::Grid;
+use mappie_doc::area::{self, Change, MaskChange, Stroke, StrokeMode};
 use mappie_doc::terrain::Brush;
-use mappie_doc::{Grid, Level};
 
 use crate::line;
 use crate::polygon::Polygon;
@@ -71,35 +71,91 @@ pub fn mode_buttons<M: Copy + PartialEq>(
     chosen
 }
 
-/// Something a level has one of, or none, that's painted: a cave, water,
-/// smoke.
-pub trait Painted: Clone {
-    /// Which of its masks, for something with more than one.
-    type Part: Copy;
+/// The ready-made looks of something painted, as a grid of buttons that
+/// fills the width. `about` says what they are, `name` and `on` what each
+/// is called and whether it's the one in use, and `paint` draws one into
+/// its button. Returns the one clicked.
+pub fn looks<S: Copy>(
+    ui: &mut egui::Ui,
+    id: &str,
+    about: &str,
+    styles: &[S],
+    name: impl Fn(&S) -> &'static str,
+    on: impl Fn(&S) -> bool,
+    paint: impl Fn(&egui::Painter, egui::Rect, &S),
+) -> Option<S> {
+    ui.strong("Looks");
+    ui.weak(about);
+    ui.add_space(4.0);
+    let mut chosen = None;
+    let width = ui.available_width();
+    let columns = ((width / 120.0).floor() as usize).max(1);
+    let size = egui::vec2((width - 6.0 * (columns - 1) as f32) / columns as f32, 64.0);
+    egui::Grid::new(id).spacing([6.0, 6.0]).show(ui, |ui| {
+        for (i, style) in styles.iter().enumerate() {
+            let draw = |painter: &egui::Painter, band: egui::Rect| paint(painter, band, style);
+            if swatch(ui, name(style), size, on(style), draw).clicked() {
+                chosen = Some(*style);
+            }
+            if (i + 1) % columns == 0 {
+                ui.end_row();
+            }
+        }
+    });
+    chosen
+}
+
+/// A look's button: whatever `paint` draws of it, with its name along the
+/// bottom, and outlined when it's the one in use.
+fn swatch(
+    ui: &mut egui::Ui,
+    name: &str,
+    size: egui::Vec2,
+    on: bool,
+    paint: impl Fn(&egui::Painter, egui::Rect),
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    let painter = ui.painter_at(rect);
+    let band = rect.shrink(1.0);
+    paint(&painter, band);
+    let label = egui::Rect::from_x_y_ranges(band.x_range(), band.bottom() - 18.0..=band.bottom());
+    painter.rect_filled(label, 0.0, Color32::from_black_alpha(140));
+    painter.text(
+        label.center(),
+        egui::Align2::CENTER_CENTER,
+        name,
+        egui::FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    let stroke = if on {
+        egui::Stroke::new(2.0, ACCENT)
+    } else if response.hovered() {
+        egui::Stroke::new(1.0, ui.visuals().widgets.hovered.fg_stroke.color)
+    } else {
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+    };
+    painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+    response
+}
+
+/// Something painted on a level ([`area::Painted`]: a cave, water, smoke)
+/// that the brush can paint. What it adds is all a new one has to say to
+/// get the brush, the shapes, and undo for both.
+pub trait Painted: area::Painted + PartialEq {
     /// The mask drawn shapes fill.
     const AREA: Self::Part;
     /// Whether there can be a little of it, so the brush has a strength.
     /// The others are either there or not.
     const THIN: bool = false;
+    /// What has to be done again when it changes: everything, unless light
+    /// takes no notice of it.
+    const CHANGED: Changed = Changed::EDIT;
 
-    /// The level's, if it has one.
-    fn on(level: &mut Level) -> &mut Option<Self>;
-    fn mask(&self, part: Self::Part) -> &Mask;
-    fn mask_mut(&mut self, part: Self::Part) -> &mut Mask;
     /// Whether its masks are the right size for the map.
     fn fits(&self, grid: &Grid) -> bool;
     /// Makes them so, starting any that aren't empty.
     fn fit(&mut self, grid: &Grid);
-    /// Records a change that's already been made as an undo step.
-    fn commit(t: &mut Target, label: &str, change: Change<Self>) -> Changed;
-}
-
-/// What painting changed.
-pub enum Change<T: Painted> {
-    /// All of it: it was made, or made to fit the map, on the way.
-    Replaced { before: Option<T>, after: Option<T> },
-    /// Only the samples a stroke or fill reached.
-    Painted { part: T::Part, change: MaskChange },
 }
 
 /// What the tool's mode means for the brush just now.
@@ -374,7 +430,7 @@ impl<T: Painted> AreaBrush<T> {
             },
             (None, None) => return Changed::default(),
         };
-        T::commit(t, label, change)
+        t.commit_painted(label, change)
     }
 
     /// Takes back the stroke being painted.
@@ -426,6 +482,6 @@ impl<T: Painted> AreaBrush<T> {
             },
             (None, None) => return Changed::default(),
         };
-        T::commit(t, label, change)
+        t.commit_painted(label, change)
     }
 }

@@ -3,9 +3,8 @@
 
 use mappie_doc::area::Mask;
 use mappie_doc::{Smoke, smoke};
-use wgpu::util::DeviceExt;
 
-use crate::water::f16_bits;
+use crate::water::{distance_texture, f16_bits, painted_group};
 
 /// How many times longer than wide the longest streaks are.
 const LONGEST: f32 = 6.0;
@@ -72,29 +71,14 @@ impl SmokeGpu {
             .filter(|l| l.smoke.edge == smoke.edge && l.smoke.area == smoke.area)
             .map(|l| l.painted)
             .unwrap_or_else(|| painted(device, queue, &smoke.area, smoke.edge));
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("smoke params"),
-            contents: bytemuck::bytes_of(&Params::new(smoke)),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("smoke"),
+        let bind_group = painted_group(
+            device,
             layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&painted),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params.as_entire_binding(),
-                },
-            ],
-        });
+            sampler,
+            "smoke",
+            &painted,
+            &Params::new(smoke),
+        );
         Self {
             smoke: smoke.clone(),
             painted,
@@ -113,25 +97,6 @@ fn painted(
     let edge = edge.clamp(0.0, smoke::MAX_EDGE) * area.samples_per_cell as f32;
     // Half floats, as 256 levels would show as bands in a wide, dark fade.
     let amounts: Vec<u16> = area.blurred(edge).into_iter().map(f16_bits).collect();
-    device
-        .create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("smoke painted"),
-                size: wgpu::Extent3d {
-                    width: area.width.max(1),
-                    height: area.height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&amounts),
-        )
-        .create_view(&Default::default())
+    let size = glam::UVec2::new(area.width, area.height).max(glam::UVec2::ONE);
+    distance_texture(device, queue, size, &amounts)
 }

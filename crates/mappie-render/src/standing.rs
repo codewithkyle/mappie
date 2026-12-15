@@ -46,8 +46,17 @@ struct Key {
 }
 
 impl Key {
+    /// The scales outlines are made between; past them they're stretched.
+    const SMALLEST: f32 = 1e-3;
+    const BIGGEST: f32 = 1e3;
+
     fn new(object: &Object, reach: u32) -> Self {
-        let steps = |s: f32| (s.abs().max(1e-3).log2() * SCALE_STEPS).round() as i32;
+        // Kept to scales an outline can be made at: one from a damaged map
+        // could be anything, and a texture with no size stops the program.
+        let steps = |s: f32| {
+            let s = if s.is_finite() { s.abs() } else { 1.0 };
+            (s.clamp(Self::SMALLEST, Self::BIGGEST).log2() * SCALE_STEPS).round() as i32
+        };
         let scale = object.transform.scale;
         Self {
             texture: object.texture.clone(),
@@ -405,7 +414,12 @@ mod tests {
             let left = s / key(s, s).scale().x;
             assert!((0.91..1.1).contains(&left), "{s} {left}");
         }
-        // No scale at all is no trouble.
+        // No scale at all is no trouble, nor one from a damaged map: the
+        // outline still has a size a texture can be.
         assert!(key(0.0, 0.0).scale().x > 0.0);
+        for s in [3.0e38, -3.0e38, f32::INFINITY, f32::NAN] {
+            let scale = key(s, 1.0).scale();
+            assert!(scale.is_finite() && scale.x > 0.0, "{s} {scale}");
+        }
     }
 }

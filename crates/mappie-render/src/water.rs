@@ -78,6 +78,8 @@ impl Params {
 
 /// A level's water, ready to draw.
 pub(crate) struct WaterGpu {
+    /// What it was made from.
+    water: Water,
     pub bind_group: wgpu::BindGroup,
     /// How far each point is from the shore.
     pub shore: wgpu::TextureView,
@@ -85,51 +87,79 @@ pub(crate) struct WaterGpu {
 }
 
 impl WaterGpu {
+    pub(crate) fn is_of(&self, water: &Water) -> bool {
+        self.water == *water
+    }
+
+    /// Gets `water` ready to draw. `last` is what was drawn before it, whose
+    /// distances to the shore are used again if the shore hasn't moved:
+    /// working them out for a big map takes long enough to notice while a
+    /// colour or a slider is dragged.
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         water: &Water,
+        last: Option<WaterGpu>,
     ) -> Self {
         let mask = &water.area;
-        let spc = mask.samples_per_cell.max(1) as f32;
-        let distances: Vec<u16> = mask
-            .signed_distance(REACH * spc)
-            .into_iter()
-            .map(|d| f16_bits(d / spc))
-            .collect();
-        let size = glam::UVec2::new(mask.width, mask.height).max(glam::UVec2::ONE);
-        let view = distance_texture(device, queue, size, &distances);
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("water params"),
-            contents: bytemuck::bytes_of(&Params::new(water)),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("water"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params.as_entire_binding(),
-                },
-            ],
-        });
+        let shore = last
+            .filter(|l| l.water.area == water.area)
+            .map(|l| l.shore)
+            .unwrap_or_else(|| {
+                let spc = mask.samples_per_cell.max(1) as f32;
+                let distances: Vec<u16> = mask
+                    .signed_distance(REACH * spc)
+                    .into_iter()
+                    .map(|d| f16_bits(d / spc))
+                    .collect();
+                let size = glam::UVec2::new(mask.width, mask.height).max(glam::UVec2::ONE);
+                distance_texture(device, queue, size, &distances)
+            });
+        let params = Params::new(water);
         Self {
-            bind_group,
-            shore: view,
+            water: water.clone(),
+            bind_group: painted_group(device, layout, sampler, "water", &shore, &params),
+            shore,
             samples_per_cell: mask.samples_per_cell.max(1),
         }
     }
+}
+
+/// What something painted is drawn with, water and smoke alike: a texture
+/// of where it is, how to read that, and its settings.
+pub(crate) fn painted_group<P: bytemuck::Pod>(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    label: &str,
+    painted: &wgpu::TextureView,
+    params: &P,
+) -> wgpu::BindGroup {
+    let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::bytes_of(params),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(painted),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: params.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 /// What distances are kept in, on the GPU.

@@ -101,7 +101,12 @@ impl LayerCache {
         assets: &AssetLibrary,
         slots: &[Option<String>],
     ) -> (Layers, Vec<(String, String)>) {
-        let slots = &slots[..slots.len().clamp(1, MAX_SLOTS)];
+        // Ground always has a layer; a map that says otherwise is drawn
+        // as if it had one with no texture.
+        let slots = match slots {
+            [] => &[None][..],
+            _ => &slots[..slots.len().min(MAX_SLOTS)],
+        };
         let failed = self.decode(assets, slots.iter().flatten().map(String::as_str));
         let keep: Vec<&str> = slots.iter().flatten().map(String::as_str).collect();
         self.images.retain(|p, _| keep.contains(&p.as_str()));

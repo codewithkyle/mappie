@@ -2,7 +2,8 @@
 
 use glam::Vec2;
 
-use crate::area::{Mask, MaskChange};
+use crate::area::{Change, Mask, Painted};
+use crate::edit::Payload;
 use crate::{Cave, Color, Grid, Level};
 
 /// The grey Dungeondraft gives new caves' floors and walls.
@@ -62,34 +63,28 @@ impl Cave {
     }
 }
 
-/// A change to a level's cave, for undo.
-// Few are kept, so their size doesn't matter.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
-pub enum CaveChange {
-    /// Its settings changed, or it came or went, so keep all of it.
-    Replaced {
-        before: Option<Cave>,
-        after: Option<Cave>,
-    },
-    /// A stroke or fill, keeping only the samples it reached.
-    Painted { part: Part, change: MaskChange },
-}
+impl Painted for Cave {
+    type Part = Part;
 
-impl CaveChange {
-    pub(crate) fn apply(&self, level: &mut Level, undo: bool) {
-        match self {
-            Self::Replaced { before, after } => {
-                level.cave = if undo { before } else { after }.clone();
-            }
-            Self::Painted { part, change } => {
-                if let Some(cave) = &mut level.cave {
-                    change.apply(cave.mask_mut(*part), undo);
-                }
-            }
-        }
+    fn on(level: &mut Level) -> &mut Option<Self> {
+        &mut level.cave
+    }
+
+    fn mask(&self, part: Part) -> &Mask {
+        Cave::mask(self, part)
+    }
+
+    fn mask_mut(&mut self, part: Part) -> &mut Mask {
+        Cave::mask_mut(self, part)
+    }
+
+    fn payload(change: CaveChange) -> Payload {
+        Payload::Cave(change)
     }
 }
+
+/// A change to a level's cave, for undo.
+pub type CaveChange = Change<Cave>;
 
 /// Reads one of Dungeondraft's cave bitmaps into a mask for `grid`, or
 /// `None` if it isn't the size we expect.
@@ -190,7 +185,7 @@ mod tests {
         let old = cave.area.clone();
         let square = vec![Vec2::ZERO, Vec2::new(512.0, 0.0), Vec2::new(512.0, 512.0)];
         let region = cave.area.fill(&[square], true, CELL_SIZE).unwrap();
-        let change = MaskChange::between(&old, &cave.area, region).unwrap();
+        let change = crate::area::MaskChange::between(&old, &cave.area, region).unwrap();
         let change = CaveChange::Painted {
             part: Part::Area,
             change,

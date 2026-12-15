@@ -8,11 +8,11 @@
 
 use eframe::egui::{self, Color32};
 use mappie_assets::AssetLibrary;
-use mappie_doc::area::{Mask, StrokeMode};
-use mappie_doc::cave::{CaveChange, Part};
-use mappie_doc::{AssetPath, Cave, Grid, Level};
+use mappie_doc::area::StrokeMode;
+use mappie_doc::cave::Part;
+use mappie_doc::{AssetPath, Cave, Grid};
 
-use crate::brush::{self, AreaBrush, Change, Job, Painted};
+use crate::brush::{self, AreaBrush, Job, Painted};
 use crate::room::{Asset, picker};
 use crate::select::{Changed, Target};
 use crate::theme::{self, icon};
@@ -110,20 +110,7 @@ pub fn cave_assets(lib: &AssetLibrary, tilesets: &[Asset]) -> (Vec<Asset>, Vec<A
 }
 
 impl Painted for Cave {
-    type Part = Part;
     const AREA: Part = Part::Area;
-
-    fn on(level: &mut Level) -> &mut Option<Self> {
-        &mut level.cave
-    }
-
-    fn mask(&self, part: Part) -> &Mask {
-        Cave::mask(self, part)
-    }
-
-    fn mask_mut(&mut self, part: Part) -> &mut Mask {
-        Cave::mask_mut(self, part)
-    }
 
     fn fits(&self, grid: &Grid) -> bool {
         self.area.fits(grid) && self.entrances.fits(grid)
@@ -131,14 +118,6 @@ impl Painted for Cave {
 
     fn fit(&mut self, grid: &Grid) {
         Cave::fit(self, grid);
-    }
-
-    fn commit(t: &mut Target, label: &str, change: Change<Self>) -> Changed {
-        let change = match change {
-            Change::Replaced { before, after } => CaveChange::Replaced { before, after },
-            Change::Painted { part, change } => CaveChange::Painted { part, change },
-        };
-        t.commit_cave(label, change)
     }
 }
 

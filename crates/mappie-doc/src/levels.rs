@@ -81,7 +81,7 @@ pub fn is_blank(level: &Level) -> bool {
         && !level.terrain.as_ref().is_some_and(|t| t.enabled)
         && level.cave.as_ref().is_none_or(|c| c.area.is_blank())
         && level.water.as_ref().is_none_or(|w| w.area.is_blank())
-        && level.smoke.is_none()
+        && level.smoke.as_ref().is_none_or(|s| s.is_empty())
 }
 
 /// Makes an empty level beside `doc`'s level `beside`, a wall's height over
@@ -259,7 +259,7 @@ fn renumber(level: &mut Level, next: &mut ElementId) {
 /// isn't a step of its own, like its sun, as it was then), or the name or
 /// height it doesn't have now.
 #[derive(Debug, Clone)]
-pub(crate) enum LevelsChange {
+pub enum LevelsChange {
     Added {
         index: usize,
         held: Option<Box<Level>>,

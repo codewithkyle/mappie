@@ -6,6 +6,7 @@
 
 use glam::Vec2;
 
+use crate::area::Painted;
 use crate::cave::CaveChange;
 use crate::levels::LevelsChange;
 use crate::resize::Resize;
@@ -413,18 +414,82 @@ impl Change {
     }
 }
 
+/// What a step changed that isn't an element: one thing, of one of these
+/// kinds. A new kind of step is a variant here, and then everything a step
+/// does with it ([`Payload::apply`], [`Payload::folds`], [`Payload::fold`])
+/// has to say what, or it doesn't compile.
+// Few are kept, so their size doesn't matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum Payload {
+    Terrain(TerrainChange),
+    Cave(CaveChange),
+    Water(WaterChange),
+    Smoke(SmokeChange),
+    /// The map's size, which is every level's.
+    Resize(Resize),
+    /// The list of levels itself.
+    Levels(LevelsChange),
+}
+
+impl Payload {
+    /// Makes the change to `level`, or takes it back. Those that aren't
+    /// about one level ([`Payload::Resize`], [`Payload::Levels`]) are the
+    /// edit's to apply.
+    fn apply(&self, level: &mut Level, grid: &crate::Grid, undo: bool) {
+        match self {
+            Self::Terrain(t) => t.apply(level, grid, undo),
+            Self::Cave(c) => c.apply(level, undo),
+            Self::Water(w) => w.apply(level, undo),
+            Self::Smoke(s) => s.apply(level, undo),
+            Self::Resize(_) | Self::Levels(_) => {}
+        }
+    }
+
+    /// Whether `later`, which followed this, can be folded into it as one
+    /// step without losing any of either: both replace the same whole
+    /// thing, where only the latest replacement matters. Anything else is
+    /// kept as a step of its own.
+    fn folds(&self, later: &Self) -> bool {
+        match (self, later) {
+            (Self::Terrain(a), Self::Terrain(b)) => {
+                let whole = |c: &TerrainChange| matches!(c, TerrainChange::Replaced { .. });
+                whole(a) && whole(b)
+            }
+            (Self::Cave(a), Self::Cave(b)) => a.is_whole() && b.is_whole(),
+            (Self::Water(a), Self::Water(b)) => a.is_whole() && b.is_whole(),
+            (Self::Smoke(a), Self::Smoke(b)) => a.is_whole() && b.is_whole(),
+            (Self::Levels(a), Self::Levels(b)) => a.folds(b),
+            _ => false,
+        }
+    }
+
+    /// Takes in `later`, which [`Payload::folds`] into this: what to go
+    /// back to stays, and what to come back to is `later`'s.
+    fn fold(&mut self, later: Self) {
+        match (self, later) {
+            (
+                Self::Terrain(TerrainChange::Replaced { after, .. }),
+                Self::Terrain(TerrainChange::Replaced { after: now, .. }),
+            ) => *after = now,
+            (Self::Cave(a), Self::Cave(b)) => a.fold(b),
+            (Self::Water(a), Self::Water(b)) => a.fold(b),
+            (Self::Smoke(a), Self::Smoke(b)) => a.fold(b),
+            // A folded rename or height already knows what to go back to,
+            // and the map has what to come back to.
+            _ => {}
+        }
+    }
+}
+
 /// One undoable step.
 #[derive(Debug, Clone)]
 pub struct Edit {
     pub label: String,
     pub level: usize,
     changes: Vec<Change>,
-    terrain: Option<TerrainChange>,
-    cave: Option<CaveChange>,
-    water: Option<WaterChange>,
-    smoke: Option<SmokeChange>,
-    resize: Option<Resize>,
-    levels: Option<LevelsChange>,
+    /// What else it changed, if it wasn't only elements.
+    payload: Option<Payload>,
 }
 
 impl Edit {
@@ -434,199 +499,126 @@ impl Edit {
             label: label.into(),
             level,
             changes: Vec::new(),
-            terrain: None,
-            cave: None,
-            water: None,
-            smoke: None,
-            resize: None,
-            levels: None,
+            payload: None,
+        }
+    }
+
+    /// A step that changed only what `payload` says, which has already
+    /// been applied.
+    pub(crate) fn with(label: impl Into<String>, level: usize, payload: Payload) -> Self {
+        Self {
+            payload: Some(payload),
+            ..Self::empty(label, level)
         }
     }
 
     /// A step that changed only the terrain, which has already been applied.
     pub fn terrain(label: impl Into<String>, level: usize, change: TerrainChange) -> Self {
-        Self {
-            terrain: Some(change),
-            ..Self::empty(label, level)
-        }
+        Self::with(label, level, Payload::Terrain(change))
     }
 
-    /// A step that changed only the cave, which has already been applied.
-    pub fn cave(label: impl Into<String>, level: usize, change: CaveChange) -> Self {
-        Self {
-            cave: Some(change),
-            ..Self::empty(label, level)
-        }
-    }
-
-    /// A step that changed only the water, which has already been applied.
-    pub fn water(label: impl Into<String>, level: usize, change: WaterChange) -> Self {
-        Self {
-            water: Some(change),
-            ..Self::empty(label, level)
-        }
-    }
-
-    /// A step that changed only the smoke, which has already been applied.
-    pub fn smoke(label: impl Into<String>, level: usize, change: SmokeChange) -> Self {
-        Self {
-            smoke: Some(change),
-            ..Self::empty(label, level)
-        }
+    /// A step that changed only something painted on the level (its cave,
+    /// water or smoke), which has already been applied.
+    pub fn painted<T: Painted>(
+        label: impl Into<String>,
+        level: usize,
+        change: crate::area::Change<T>,
+    ) -> Self {
+        Self::with(label, level, T::payload(change))
     }
 
     /// A step that resized the map, which has already been applied.
     pub(crate) fn resize(label: impl Into<String>, level: usize, change: Resize) -> Self {
-        Self {
-            resize: Some(change),
-            ..Self::empty(label, level)
-        }
+        Self::with(label, level, Payload::Resize(change))
     }
 
     /// A step that added, took away or rearranged levels, or changed one's
     /// name or height, which has already been applied.
     pub(crate) fn levels(label: impl Into<String>, level: usize, change: LevelsChange) -> Self {
-        Self {
-            levels: Some(change),
-            ..Self::empty(label, level)
-        }
+        Self::with(label, level, Payload::Levels(change))
     }
 
     pub fn resizes_map(&self) -> bool {
-        self.resize.is_some()
+        matches!(self.payload, Some(Payload::Resize(_)))
     }
 
     /// Whether it's about the levels themselves rather than what's on one.
     pub fn changes_levels(&self) -> bool {
-        self.levels.is_some()
+        matches!(self.payload, Some(Payload::Levels(_)))
     }
 
     /// The index of the level it has just brought into `doc`, by being made
     /// or taken back, if it did.
     pub fn brought_level(&self) -> Option<usize> {
-        self.levels.as_ref()?.brought()
+        match &self.payload {
+            Some(Payload::Levels(l)) => l.brought(),
+            _ => None,
+        }
     }
 
     pub fn changes_terrain(&self) -> bool {
-        self.terrain.is_some()
-    }
-
-    pub fn changes_cave(&self) -> bool {
-        self.cave.is_some()
-    }
-
-    pub fn changes_water(&self) -> bool {
-        self.water.is_some()
-    }
-
-    pub fn changes_smoke(&self) -> bool {
-        self.smoke.is_some()
+        matches!(self.payload, Some(Payload::Terrain(_)))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty()
-            && self.terrain.is_none()
-            && self.cave.is_none()
-            && self.water.is_none()
-            && self.smoke.is_none()
-            && self.resize.is_none()
-            && self.levels.is_none()
+        self.changes.is_empty() && self.payload.is_none()
     }
 
     fn redo(&mut self, doc: &mut Document) {
-        if let Some(r) = &self.resize {
-            return r.redo(doc);
-        }
-        if let Some(l) = &mut self.levels {
-            return l.apply(doc, false);
-        }
-        let Some(level) = doc.levels.get_mut(self.level) else {
-            debug_assert!(false, "an edit to a level that isn't there");
-            return;
-        };
-        for c in &self.changes {
-            Change::apply(level, c.index, &c.before, &c.after);
-        }
-        if let Some(t) = &self.terrain {
-            t.apply(level, &doc.grid, false);
-        }
-        if let Some(c) = &self.cave {
-            c.apply(level, false);
-        }
-        if let Some(w) = &self.water {
-            w.apply(level, false);
-        }
-        if let Some(s) = &self.smoke {
-            s.apply(level, false);
-        }
+        self.apply(doc, false);
     }
 
     /// Takes the edit back without going through a history, for one that
     /// was never recorded.
     pub fn undo(&mut self, doc: &mut Document) {
-        if let Some(r) = &self.resize {
-            return r.undo(doc);
-        }
-        if let Some(l) = &mut self.levels {
-            return l.apply(doc, true);
+        self.apply(doc, true);
+    }
+
+    fn apply(&mut self, doc: &mut Document, undo: bool) {
+        match &mut self.payload {
+            Some(Payload::Resize(r)) if undo => return r.undo(doc),
+            Some(Payload::Resize(r)) => return r.redo(doc),
+            Some(Payload::Levels(l)) => return l.apply(doc, undo),
+            _ => {}
         }
         let Some(level) = doc.levels.get_mut(self.level) else {
             debug_assert!(false, "an edit to a level that isn't there");
             return;
         };
-        for c in self.changes.iter().rev() {
-            Change::apply(level, c.index, &c.after, &c.before);
+        if undo {
+            for c in self.changes.iter().rev() {
+                Change::apply(level, c.index, &c.after, &c.before);
+            }
+        } else {
+            for c in &self.changes {
+                Change::apply(level, c.index, &c.before, &c.after);
+            }
         }
-        if let Some(t) = &self.terrain {
-            t.apply(level, &doc.grid, true);
-        }
-        if let Some(s) = &self.smoke {
-            s.apply(level, true);
-        }
-        if let Some(w) = &self.water {
-            w.apply(level, true);
-        }
-        if let Some(c) = &self.cave {
-            c.apply(level, true);
+        if let Some(payload) = &self.payload {
+            payload.apply(level, &doc.grid, undo);
         }
     }
 
-    /// Adds the element changes of `later`, which followed this one.
+    /// Takes in `later`, which followed this one and [`Edit::folds`] into
+    /// it: its element changes, and the latest of whatever else both
+    /// replaced.
     pub fn extend(&mut self, later: Edit) {
+        debug_assert!(self.folds(&later), "steps that don't fold together");
         self.changes.extend(later.changes);
+        if let (Some(mine), Some(theirs)) = (&mut self.payload, later.payload) {
+            mine.fold(theirs);
+        }
     }
 
     /// Whether `later`, which followed this one, can be folded into it as
     /// one step without losing any of either: both change elements only,
-    /// or both replace the same whole thing (where only the latest
-    /// replacement matters). Anything else is kept as a step of its own.
+    /// or both replace the same whole thing ([`Payload::folds`]).
     fn folds(&self, later: &Edit) -> bool {
-        fn pair<T>(a: &Option<T>, b: &Option<T>, whole: impl Fn(&T) -> bool) -> bool {
-            match (a, b) {
-                (None, None) => true,
-                (Some(a), Some(b)) => whole(a) && whole(b),
-                _ => false,
-            }
+        match (&self.payload, &later.payload) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.folds(b),
+            _ => false,
         }
-        self.resize.is_none()
-            && later.resize.is_none()
-            && pair(&self.terrain, &later.terrain, |c| {
-                matches!(c, TerrainChange::Replaced { .. })
-            })
-            && pair(&self.cave, &later.cave, |c| {
-                matches!(c, CaveChange::Replaced { .. })
-            })
-            && pair(&self.water, &later.water, |c| {
-                matches!(c, WaterChange::Replaced { .. })
-            })
-            && pair(&self.smoke, &later.smoke, |c| {
-                matches!(c, SmokeChange::Replaced { .. })
-            })
-            && match (&self.levels, &later.levels) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.folds(b),
-                _ => false,
-            }
     }
 
     /// Elements that exist after the edit (`after = true`) or before it.
@@ -801,36 +793,7 @@ impl History {
             && last.touched(true) == edit.touched(true)
             && last.folds(&edit)
         {
-            // A folded rename or height already knows what to go back to.
-            last.changes.extend(edit.changes);
-            if let (
-                Some(CaveChange::Replaced { after, .. }),
-                Some(CaveChange::Replaced { after: now, .. }),
-            ) = (&mut last.cave, edit.cave)
-            {
-                *after = now;
-            }
-            if let (
-                Some(WaterChange::Replaced { after, .. }),
-                Some(WaterChange::Replaced { after: now, .. }),
-            ) = (&mut last.water, edit.water)
-            {
-                *after = now;
-            }
-            if let (
-                Some(SmokeChange::Replaced { after, .. }),
-                Some(SmokeChange::Replaced { after: now, .. }),
-            ) = (&mut last.smoke, edit.smoke)
-            {
-                *after = now;
-            }
-            if let (
-                Some(TerrainChange::Replaced { after, .. }),
-                Some(TerrainChange::Replaced { after: now, .. }),
-            ) = (&mut last.terrain, edit.terrain)
-            {
-                *after = now;
-            }
+            last.extend(edit);
             self.next_serial += 1;
             *serial = self.next_serial;
             return;
@@ -1040,8 +1003,8 @@ mod tests {
             before: None,
             after: d.levels[0].cave.clone(),
         };
-        h.push_merging(Edit::cave("Cave", 0, replaced(&d)), true);
-        h.push_merging(Edit::cave("Cave", 0, replaced(&d)), true);
+        h.push_merging(Edit::painted("Cave", 0, replaced(&d)), true);
+        h.push_merging(Edit::painted("Cave", 0, replaced(&d)), true);
         let once = h.state();
         // A change of another sort under the same name isn't swallowed.
         let b = EditBuilder::new(&mut d, 0, "Cave");
@@ -1092,6 +1055,47 @@ mod tests {
         h.retract(&mut d);
         assert_eq!(level(&d).element(copy), None);
         assert_eq!(h.redo_label(), None);
+    }
+
+    #[test]
+    fn a_step_added_to_keeps_the_latest_of_what_both_replaced() {
+        use crate::Smoke;
+        use crate::smoke::SmokeChange;
+        let mut d = doc();
+        let mut h = History::default();
+        let thin = Smoke {
+            everywhere: 0.2,
+            ..Smoke::new(&d.grid)
+        };
+        let thick = Smoke {
+            everywhere: 0.8,
+            ..thin.clone()
+        };
+        let step = |before: Option<&Smoke>, after: &Smoke| {
+            let change = SmokeChange::Replaced {
+                before: before.cloned(),
+                after: Some(after.clone()),
+            };
+            Edit::painted("Smoke", 0, change)
+        };
+        d.levels[0].smoke = Some(thin.clone());
+        h.push(step(None, &thin));
+        d.levels[0].smoke = Some(thick.clone());
+        // It used to keep the first step's smoke and drop this one's.
+        h.amend(step(Some(&thin), &thick));
+        h.undo(&mut d);
+        assert_eq!(d.levels[0].smoke, None);
+        assert!(h.undo(&mut d).is_none(), "one step");
+        h.redo(&mut d);
+        assert_eq!(d.levels[0].smoke, Some(thick));
+
+        // What can't be folded in is a step of its own.
+        let mut b = EditBuilder::new(&mut d, 0, "Delete");
+        b.remove(obj(1));
+        h.amend(b.finish());
+        h.undo(&mut d);
+        assert_eq!(xs(&d).len(), 3);
+        assert!(d.levels[0].smoke.is_some());
     }
 
     #[test]

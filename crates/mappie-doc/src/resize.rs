@@ -60,18 +60,15 @@ impl Margins {
             if let Some(terrain) = &mut level.terrain {
                 terrain.resize(&doc.grid, self);
             }
+            for mask in level.masks_mut() {
+                mask.resize(&doc.grid, self);
+            }
             if let Some(cave) = &mut level.cave {
-                cave.area.resize(&doc.grid, self);
-                cave.entrances.resize(&doc.grid, self);
                 // Dungeondraft's own data no longer fits the map.
                 cave.dd_bitmap.clear();
                 cave.dd_entrance_bitmap.clear();
             }
-            if let Some(water) = &mut level.water {
-                water.area.resize(&doc.grid, self);
-            }
             if let Some(smoke) = &mut level.smoke {
-                smoke.area.resize(&doc.grid, self);
                 // Its billows stay over what they were over.
                 smoke.offset += Vec2::new(self.left as f32, self.top as f32);
             }

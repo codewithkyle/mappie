@@ -105,7 +105,11 @@ pub(crate) fn stacks(level: &Level, cell: f32) -> Vec<Stack<'_>> {
         }
         let free = (0..CHANNELS * MOST_MASKS)
             .find(|&slot| !stacks.iter().any(|s| s.slot == slot && s.overlaps(&stack)));
-        match (free, stacks.last_mut()) {
+        // With no slot left it joins the nearest stack before it that it
+        // overlaps (there's one in every slot), not just the one before:
+        // that may be far off, and would then be laid here as well.
+        let before = stacks.iter_mut().rev().find(|s| s.overlaps(&stack));
+        match (free, before) {
             (None, Some(last)) => {
                 last.paths.append(&mut stack.paths);
                 last.lo = last.lo.min(stack.lo);
