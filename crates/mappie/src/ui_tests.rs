@@ -3544,6 +3544,7 @@ fn objects_stand_in_the_water_by_a_tick() {
     // New objects ask the same.
     h.state_mut().doc.as_mut().unwrap().selection.clear();
     key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
     h.run_steps(2);
     assert!(!h.state().objects.in_water);
     h.get_by_role_and_label(Role::CheckBox, IN_WATER).click();
@@ -4453,7 +4454,8 @@ fn the_look_and_clouds_are_set_on_the_global_page() {
     let look = |h: &Harness<App>| current_level(h).look;
     h.get_by_label("Global").click();
     h.run_steps(2);
-    for group in ["Look", "Bloom"] {
+    // Folding Levels away makes room for the rest.
+    for group in [crate::levels::LEVELS, "Look", "Bloom"] {
         fold(&mut h, group);
     }
     assert!(look(&h).is_default());
@@ -4780,4 +4782,227 @@ fn another_map_opened_mid_drag_is_left_alone() {
     let_go(&mut h, to, Modifiers::NONE);
     assert_eq!(objects_of(&h), kept);
     assert!(!h.state().is_dirty());
+}
+
+/// The levels' names down the list, and which is showing.
+fn level_names(h: &Harness<App>) -> (Vec<String>, usize) {
+    let app = h.state();
+    let levels = &app.doc.as_ref().unwrap().doc.levels;
+    (levels.iter().map(|l| l.name.clone()).collect(), app.level)
+}
+
+/// An empty map on the Global page.
+fn levels_app() -> Option<Harness<'static, App>> {
+    let mut h = bare_app()?;
+    h.state_mut().create(crate::new_map::NewMap::default());
+    h.state_mut().side_tab = crate::panels::SideTab::Global;
+    h.run_steps(3);
+    Some(h)
+}
+
+#[test]
+fn levels_can_be_added_named_ordered_and_deleted() {
+    let Some(mut h) = levels_app() else { return };
+    let undo = |h: &mut Harness<App>| key(h, Modifiers::COMMAND, Key::Z);
+    let names = |h: &Harness<App>| level_names(h).0.join(", ");
+    let elevation = |h: &Harness<App>| current_level(h).elevation;
+    assert_eq!(level_names(&h), (vec!["Ground".to_owned()], 0));
+
+    // Above and below, lit as the level they're beside.
+    let sun = current_level(&h).sun;
+    button(&mut h, &format!("{} Add above", crate::theme::icon::PLUS));
+    assert_eq!(names(&h), "Upper floor, Ground");
+    assert_eq!((h.state().level, elevation(&h)), (0, 2.5));
+    assert_eq!(current_level(&h).sun, sun);
+    key(&mut h, Modifiers::NONE, Key::PageDown);
+    assert_eq!(h.state().level, 1);
+    button(&mut h, &format!("{} Add below", crate::theme::icon::PLUS));
+    assert_eq!(names(&h), "Upper floor, Ground, Cellar");
+    assert_eq!((h.state().level, elevation(&h)), (2, -2.5));
+    shot(&mut h, "levels-1-list");
+
+    // Off either end of the list there's nowhere to go.
+    key(&mut h, Modifiers::NONE, Key::PageDown);
+    assert_eq!(h.state().level, 2);
+    key(&mut h, Modifiers::NONE, Key::PageUp);
+    key(&mut h, Modifiers::NONE, Key::PageUp);
+    key(&mut h, Modifiers::NONE, Key::PageUp);
+    assert_eq!(h.state().level, 0);
+
+    // A double-click on the name changes it.
+    let row = h.get_by_label_contains("Upper floor").rect().center();
+    double_click(&mut h, row);
+    h.run_steps(2);
+    key(&mut h, Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("Attic".into()));
+    h.run_steps(2);
+    shot(&mut h, "levels-2-renaming");
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(names(&h), "Attic, Ground, Cellar");
+    // Esc leaves it as it was.
+    let row = h.get_by_label_contains("Attic").rect().center();
+    double_click(&mut h, row);
+    h.run_steps(2);
+    h.event(Event::Text("Nope".into()));
+    h.run_steps(2);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(names(&h), "Attic, Ground, Cellar");
+    undo(&mut h);
+    assert_eq!(names(&h), "Upper floor, Ground, Cellar");
+
+    // The order is only the list's, and the same level stays on show.
+    button(&mut h, "Move level down");
+    assert_eq!(names(&h), "Ground, Upper floor, Cellar");
+    assert_eq!((h.state().level, elevation(&h)), (1, 2.5));
+    undo(&mut h);
+    assert_eq!(names(&h), "Upper floor, Ground, Cellar");
+    assert_eq!(h.state().level, 0);
+
+    button(&mut h, "Duplicate level");
+    assert_eq!(names(&h), "Upper floor copy, Upper floor, Ground, Cellar");
+    assert_eq!((h.state().level, elevation(&h)), (0, 2.5));
+    undo(&mut h);
+    assert_eq!(names(&h), "Upper floor, Ground, Cellar");
+    assert_eq!(h.state().level, 0);
+
+    // An empty level goes at once; one with ground on it asks first.
+    button(&mut h, "Delete level");
+    assert_eq!(names(&h), "Ground, Cellar");
+    h.run_steps(2);
+    button(&mut h, "Delete level");
+    assert!(h.state().deleting_level);
+    assert_eq!(names(&h), "Ground, Cellar", "not yet");
+    shot(&mut h, "levels-3-delete");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(!h.state().deleting_level);
+    h.state_mut().ask_to_delete_level();
+    h.run_steps(2);
+    // The dialog's button, over the list's of the same name.
+    let buttons = h.get_all_by_role_and_label(Role::Button, "Delete level");
+    let dialog = buttons.last().unwrap().rect().center();
+    click(&mut h, dialog, Modifiers::NONE);
+    assert_eq!(names(&h), "Cellar");
+    // The last one stays.
+    h.state_mut().ask_to_delete_level();
+    h.run_steps(2);
+    assert_eq!(names(&h), "Cellar");
+    undo(&mut h);
+    assert_eq!(names(&h), "Ground, Cellar");
+    assert_eq!(h.state().level, 0, "what came back is shown");
+    assert!(current_level(&h).terrain.is_some());
+    undo(&mut h);
+    assert_eq!(names(&h), "Upper floor, Ground, Cellar");
+    for _ in 0..2 {
+        undo(&mut h);
+    }
+    assert_eq!(names(&h), "Ground");
+    assert!(!h.state().is_dirty());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(names(&h), "Upper floor, Ground");
+}
+
+#[test]
+fn a_levels_height_drags_as_one_step_and_the_level_below_shows() {
+    let Some(mut h) = levels_app() else { return };
+    // Nothing is below the only level.
+    h.get_by_label("Show level below").click();
+    h.run_steps(2);
+    assert!(!h.state().settings.hide_below, "it can't be clicked");
+    button(&mut h, &format!("{} Add above", crate::theme::icon::PLUS));
+    let steps = |h: &Harness<App>| {
+        let label = h.state().doc.as_ref().unwrap().history.undo_label();
+        label.map(str::to_owned)
+    };
+    for (i, e) in [2.6, 3.0, 4.0].into_iter().enumerate() {
+        h.state_mut().set_elevation(e, i > 0);
+        h.step();
+    }
+    assert_eq!(current_level(&h).elevation, 4.0);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).elevation, 2.5);
+    assert_eq!(steps(&h).as_deref(), Some("Add level above"));
+
+    // The upper floor is empty, so the ground shows all over, faintly.
+    let middle = map_rect(&h).center();
+    let at = |h: &mut Harness<App>| {
+        let image = h.render().expect("render");
+        let [r, g, b, _] = image.get_pixel(middle.x as u32, middle.y as u32).0;
+        u32::from(r) + u32::from(g) + u32::from(b)
+    };
+    let shown = at(&mut h);
+    shot(&mut h, "levels-4-below");
+    button(&mut h, "Show level below");
+    assert!(h.state().settings.hide_below && !h.state().view.show_below);
+    let empty = at(&mut h);
+    assert_ne!(empty, shown);
+    // It can't be picked, and isn't in exports.
+    assert!(!h.state().export.view().show_below);
+    // On the ground there's none to show, until there's one again.
+    key(&mut h, Modifiers::NONE, Key::PageDown);
+    assert!(!h.state().has_below());
+    key(&mut h, Modifiers::NONE, Key::PageUp);
+    assert_eq!(at(&mut h), empty, "it stays off");
+    button(&mut h, "Show level below");
+    assert_eq!(at(&mut h), shown);
+}
+
+#[test]
+fn the_roof_tool_draws_roofs_and_openings() {
+    let Some(mut h) = levels_app() else { return };
+    key(&mut h, Modifiers::NONE, Key::U);
+    let (_, a) = around_middle(&h, Vec2::new(-3.0, -2.0));
+    let (_, b) = around_middle(&h, Vec2::new(3.0, 2.0));
+    drag(&mut h, a, b);
+    let roofs = |h: &Harness<App>| current_level(h).roofs;
+    assert_eq!(roofs(&h).len(), 1);
+    let porch = roofs(&h)[0].clone();
+    assert_eq!(porch.kind, mappie_doc::RoofKind::Roof);
+    assert_eq!(porch.height, mappie_doc::Height::Full);
+    let me = ElementRef {
+        kind: Kind::Roof,
+        id: porch.id,
+    };
+    assert_eq!(selection(&h), [me]);
+
+    // An opening in the middle of it.
+    h.state_mut().roofs.kind = mappie_doc::RoofKind::Opening;
+    let (_, c) = around_middle(&h, Vec2::new(-1.0, -1.0));
+    let (_, d) = around_middle(&h, Vec2::new(1.0, 1.0));
+    drag(&mut h, c, d);
+    assert_eq!(roofs(&h)[1].kind, mappie_doc::RoofKind::Opening);
+    shot(&mut h, "roofs-1-drawn");
+    {
+        let app = h.state();
+        let doc = &app.doc.as_ref().unwrap().doc;
+        let areas = mappie_doc::roofs::covered_areas(doc, app.level);
+        assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].1.len(), 1, "a hole in it");
+    }
+
+    // With the select tool it's picked by its outline.
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::NONE, Key::V);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(selection(&h).is_empty());
+    let (_, edge) = around_middle(&h, Vec2::new(-3.0, 0.3));
+    click(&mut h, edge, Modifiers::NONE);
+    assert_eq!(selection(&h), [me]);
+    shot(&mut h, "roofs-2-selected");
+
+    // It moves, and its kind changes, each undoable.
+    drag(&mut h, edge, edge + (b - a) * 0.25);
+    assert_ne!(roofs(&h)[0].outline, porch.outline);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(roofs(&h)[0].outline, porch.outline);
+    h.get_by_role_and_label(Role::Button, "Opening").click();
+    h.run_steps(2);
+    assert_eq!(roofs(&h)[0].kind, mappie_doc::RoofKind::Opening);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(roofs(&h)[0].kind, mappie_doc::RoofKind::Roof);
+    key(&mut h, Modifiers::COMMAND, Key::D);
+    assert_eq!(roofs(&h).len(), 3);
+    for _ in 0..3 {
+        key(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    assert!(roofs(&h).is_empty());
 }

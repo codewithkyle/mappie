@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 use glam::{Mat4, UVec2, Vec2};
 use mappie_assets::AssetLibrary;
 use mappie_doc::terrain::Region;
-use mappie_doc::{Document, Level, Look, Tiles, WaterEffects};
+use mappie_doc::{Document, Level, Look, Tiles, WaterEffects, levels, roofs, sun};
 use wgpu::util::DeviceExt;
 
 use bloom::{Bloom, BloomKey};
-use lighting::{Baked, LightBaker, LightGrid, WaterLight};
+use lighting::{Baked, LightBaker, LightGrid, OverheadMap, WaterLight};
 use mesh::{Batch, SceneMesh, Vertex};
 use path_shadows::{PathShadows, SHADE_FORMAT};
 use smoke::SmokeGpu;
@@ -107,6 +107,9 @@ pub struct ViewOptions {
     pub show_lighting: bool,
     /// Seconds, to move water's ripples and smoke; 0 holds them still.
     pub time: f32,
+    /// Whether the level below shows faintly where this one is empty, if
+    /// it's loaded ([`Renderer::load_below`]).
+    pub show_below: bool,
 }
 
 impl Default for ViewOptions {
@@ -115,6 +118,7 @@ impl Default for ViewOptions {
             show_grid: true,
             show_lighting: true,
             time: 0.0,
+            show_below: false,
         }
     }
 }
@@ -159,7 +163,8 @@ struct BlitParams {
     light_tint: [f32; 3],
     bloom_strength: f32,
     smoky: u32,
-    _pad: [u32; 3],
+    layered: u32,
+    _pad: [u32; 2],
 }
 
 /// How strongly the look's tints colour what they tint: a fully
@@ -297,14 +302,40 @@ impl LevelArt {
     }
 }
 
+/// Roofs, or levels above, for the lighting: filled in on the occluder
+/// mask, and drawn into an [`OverheadMap`] with their heights.
+struct Covering {
+    mesh: GpuMesh,
+    /// How high the highest of it is, in cells.
+    top: f32,
+    /// How high walls were, in cells, when it was made.
+    wall_height: f32,
+}
+
+impl Covering {
+    fn new(device: &wgpu::Device, made: mesh::Overhead, wall_height: f32) -> Self {
+        Self {
+            mesh: GpuMesh::new(device, made.mesh),
+            top: made.top,
+            wall_height,
+        }
+    }
+}
+
 struct Scene {
     /// The level being edited.
     art: LevelArt,
     /// What blocks light, for the lighting's occluder mask.
     occluders: GpuMesh,
-    /// Where the sky is covered, also for the occluder mask; made when the
-    /// sun first needs it after the level changes.
-    covered: Option<GpuMesh>,
+    /// What covers the level itself; made when the sun or the sky first
+    /// needs it after the level changes.
+    roofs: Option<Covering>,
+    /// What covers it on the levels above, likewise, or after they or
+    /// their heights change. Editing this level leaves it alone.
+    above: Option<(Vec<(i32, f32)>, Covering)>,
+    /// The level below, if it's to be shown, and the kind of shadows its
+    /// textures were loaded with.
+    below: Option<(LevelArt, TextureKind)>,
     map_size: Vec2,
     cell_size: f32,
     grid_color: [f32; 4],
@@ -336,6 +367,9 @@ pub struct Renderer {
     sprite_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     covered_pipeline: wgpu::RenderPipeline,
+    overhead_pipeline: wgpu::RenderPipeline,
+    /// Fades what's been drawn, for the level below.
+    ghost_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_layout: wgpu::BindGroupLayout,
     water_pipeline: wgpu::RenderPipeline,
@@ -369,6 +403,8 @@ pub struct Renderer {
     encode_srgb: bool,
     textures: TextureCache,
     terrain_layers: LayerCache,
+    /// The level below's, apart so neither makes the other's read again.
+    below_layers: LayerCache,
     baker: LightBaker,
     bloom: Bloom,
     /// How the lit map is finished: set by relighting, and by
@@ -492,6 +528,26 @@ impl Renderer {
             keep_most,
         );
 
+        // Their undersides are negated, so the lowest wins too.
+        let keep_both = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        };
+        let overhead_pipeline = pipeline(
+            device,
+            "overhead",
+            &[&globals_layout, &textures.layout],
+            &sprite_shader,
+            &vertex_layout,
+            ("vs_main", "fs_overhead"),
+            &[lighting::OVERHEAD_FORMAT],
+            Some(wgpu::BlendState {
+                color: keep_both,
+                alpha: keep_both,
+            }),
+        );
+
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -571,6 +627,16 @@ impl Renderer {
             label: Some("over the view"),
             entries: &[texture_entry(0)],
         });
+        let ghost_pipeline = pipeline(
+            device,
+            "level below",
+            &[&globals_layout, &over_view_layout],
+            &shader("ghost", include_str!("shaders/ghost.wgsl")),
+            &[],
+            ("vs_map", "fs_ghost"),
+            &MAP_TARGETS,
+            None,
+        );
         let far = [water::f16_bits(NOWHERE)];
         let far = water::distance_texture(device, queue, UVec2::ONE, &far);
         let nothing_standing = over_view_group(device, &over_view_layout, &far);
@@ -766,6 +832,8 @@ impl Renderer {
             sprite_pipeline,
             mask_pipeline,
             covered_pipeline,
+            overhead_pipeline,
+            ghost_pipeline,
             terrain_pipeline,
             terrain_layout,
             water_pipeline,
@@ -790,6 +858,7 @@ impl Renderer {
             encode_srgb: !target_format.is_srgb(),
             textures,
             terrain_layers: LayerCache::default(),
+            below_layers: LayerCache::default(),
             baker: LightBaker::new(device),
             bloom: Bloom::new(device),
             look: Look::default(),
@@ -817,6 +886,7 @@ impl Renderer {
         self.textures.clear();
         self.outlines.clear();
         self.terrain_layers.clear();
+        self.below_layers.clear();
         self.baker.forget_textures();
     }
 
@@ -838,21 +908,27 @@ impl Renderer {
         assets: &AssetLibrary,
     ) -> LoadReport {
         let start = Instant::now();
-        let Some(level) = doc.levels.get(level_index) else {
+        let Some(level) = roofs::as_lit(doc, level_index) else {
             self.scene = None;
             self.light = None;
             return LoadReport::default();
         };
+        let level = level.as_ref();
 
         let terrain_slots = terrain_slots(level).len();
-        let (terrain, mut failed) = self.load_terrain(device, queue, doc, level, assets);
+        let mut layers = std::mem::take(&mut self.terrain_layers);
+        let (terrain, mut failed) =
+            self.load_terrain(device, queue, doc, level, assets, &mut layers);
+        self.terrain_layers = layers;
 
         let grid = &doc.grid;
         let [r, g, b, a] = grid.color.to_f32();
         self.scene = Some(Scene {
             art: LevelArt::ground(device, terrain),
             occluders: GpuMesh::new(device, SceneMesh::default()),
-            covered: None,
+            roofs: None,
+            above: None,
+            below: None,
             map_size: grid.world_size(),
             cell_size: grid.cell_size,
             grid_color: [r, g, b, a],
@@ -879,9 +955,16 @@ impl Renderer {
         level_index: usize,
         assets: &AssetLibrary,
     ) -> Vec<(String, String)> {
-        match doc.levels.get(level_index) {
+        match roofs::as_lit(doc, level_index) {
             Some(level) if self.scene.is_some() => {
-                self.build_geometry(device, queue, doc, level, assets).1
+                let failed = self.build_geometry(device, queue, doc, &level, assets).1;
+                // The textures of its shadows go when their blur changes.
+                let shadows = mesh::shadow_kind(&doc.object_shadows);
+                let below = self.scene.as_ref().and_then(|s| s.below.as_ref());
+                if below.is_some_and(|(_, kind)| *kind != shadows) {
+                    self.load_below(device, queue, doc, level_index, assets);
+                }
+                failed
             }
             _ => {
                 self.load_level(device, queue, doc, level_index, assets)
@@ -903,11 +986,52 @@ impl Renderer {
         let Some(level) = doc.levels.get(level_index) else {
             return Vec::new();
         };
-        let (terrain, failed) = self.load_terrain(device, queue, doc, level, assets);
+        let mut layers = std::mem::take(&mut self.terrain_layers);
+        let (terrain, failed) = self.load_terrain(device, queue, doc, level, assets, &mut layers);
+        self.terrain_layers = layers;
         if let Some(scene) = &mut self.scene {
             scene.art.terrain = terrain;
         }
         failed
+    }
+
+    /// Loads the level below `doc`'s level `level_index`, the one that's
+    /// loaded, so [`ViewOptions::show_below`] can show it; lets go of it if
+    /// there's none. Loading another level lets go of it too. Returns
+    /// textures that failed to load.
+    pub fn load_below(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level_index: usize,
+        assets: &AssetLibrary,
+    ) -> Vec<(String, String)> {
+        self.unload_below();
+        let below = levels::below(doc, level_index).and_then(|i| doc.levels.get(i));
+        let (Some(level), true) = (below, self.scene.is_some()) else {
+            return Vec::new();
+        };
+        let mut layers = std::mem::take(&mut self.below_layers);
+        let (terrain, mut failed) =
+            self.load_terrain(device, queue, doc, level, assets, &mut layers);
+        self.below_layers = layers;
+        let mut art = LevelArt::ground(device, terrain);
+        let more = self
+            .build_art(device, queue, doc, level, assets, &mut art)
+            .1;
+        failed.extend(more);
+        if let Some(scene) = &mut self.scene {
+            scene.below = Some((art, mesh::shadow_kind(&doc.object_shadows)));
+        }
+        failed
+    }
+
+    /// Lets go of the level [`Renderer::load_below`] loaded.
+    pub fn unload_below(&mut self) {
+        if let Some(scene) = &mut self.scene {
+            scene.below = None;
+        }
     }
 
     /// Shows newly painted terrain weights in `region`.
@@ -953,22 +1077,21 @@ impl Renderer {
         }
     }
 
-    /// Loads a level's terrain textures and makes what draws it. Also
-    /// returns textures that failed to load.
+    /// Loads a level's terrain textures, keeping them in `cache`, and makes
+    /// what draws it. Also returns textures that failed to load.
     fn load_terrain(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         doc: &Document,
         level: &Level,
         assets: &AssetLibrary,
+        cache: &mut LayerCache,
     ) -> (Option<TerrainGpu>, Vec<(String, String)>) {
         let Some(terrain) = level.terrain.as_ref().filter(|t| t.enabled) else {
             return (None, Vec::new());
         };
-        let (layers, failed) = self
-            .terrain_layers
-            .build(device, queue, assets, &terrain.slots);
+        let (layers, failed) = cache.build(device, queue, assets, &terrain.slots);
         let gpu = self.terrain_gpu(device, queue, doc, terrain, &layers);
         (Some(gpu), failed)
     }
@@ -1000,7 +1123,7 @@ impl Renderer {
             occluders.append(cave.occluders.clone());
         }
         scene.occluders = GpuMesh::new(device, occluders);
-        scene.covered = None;
+        scene.roofs = None;
         self.scene = Some(scene);
         self.geometry_generation += 1;
         (sprites, failed)
@@ -1210,13 +1333,16 @@ impl Renderer {
                 smoke: None,
             });
         }
+        let below = self.scene.as_ref().and_then(|s| s.below.as_ref());
+        let below = below.filter(|_| options.show_below).map(|(art, _)| art);
         let wet = self.scene.as_ref().is_some_and(|s| s.art.water.is_some());
         let smoky = self.scene.as_ref().is_some_and(|s| s.art.smoke.is_some());
         let offscreen = self.offscreen.as_mut().unwrap();
         if smoky && offscreen.smoke.is_none() {
             offscreen.smoke = Some(map_target(device, viewport_px, "map smoke", SMOKE_FORMAT));
         }
-        if wet && offscreen.beneath.is_none() {
+        // The level below is faded through it as well.
+        if (wet || below.is_some()) && offscreen.beneath.is_none() {
             let target = |label, format| map_target(device, viewport_px, label, format);
             offscreen.beneath = Some([
                 target("under water", OFFSCREEN_FORMAT),
@@ -1232,11 +1358,10 @@ impl Renderer {
             let group = over_view_group(device, &self.over_view_layout, &view);
             offscreen.standing = Some((view, group));
         }
-        let shades = self
-            .scene
-            .as_ref()
-            .and_then(|s| s.art.path_shadows.as_ref());
-        for _ in offscreen.path_shadows.len()..shades.map_or(0, PathShadows::masks) {
+        let shades = self.scene.as_ref().map(|s| &s.art).into_iter().chain(below);
+        let shades = shades.filter_map(|art| art.path_shadows.as_ref());
+        let shades = shades.map(PathShadows::masks).max().unwrap_or(0);
+        for _ in offscreen.path_shadows.len()..shades {
             let view = map_target(device, viewport_px, "path shade", SHADE_FORMAT);
             let group = over_view_group(device, &self.over_view_layout, &view);
             offscreen.path_shadows.push((view, group));
@@ -1298,7 +1423,8 @@ impl Renderer {
             light_tint: tint(look.light_tint),
             bloom_strength: if bloom.is_some() { look.bloom } else { 0.0 },
             smoky: u32::from(smoky),
-            _pad: [0; 3],
+            layered: u32::from(below.is_some()),
+            _pad: [0; 2],
         };
         queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&params));
         let light_view = light.map_or(&self.textures.neutral.view, |l| &l.view);
@@ -1369,19 +1495,53 @@ impl Renderer {
             _ => &self.nothing_standing,
         };
         let shades = &offscreen.path_shadows;
+        let mut background = self.background;
+        let below = below.zip(offscreen.beneath.as_ref());
+        if let Some((art, [beneath, _])) = below {
+            self.draw_path_shade(encoder, &self.globals_bind_group, shades, art);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("level below"),
+                color_attachments: &[
+                    attachment(&offscreen.view, wgpu::LoadOp::Clear(background)),
+                    attachment(&offscreen.glow, clear),
+                ],
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            self.draw_ground(&mut pass, art, shades);
+            if let Some((_, water)) = &art.water {
+                self.draw_still_water(&mut pass, water, &self.nothing_standing);
+            }
+            self.draw_over(&mut pass, art, shades);
+            drop(pass);
+            encoder.copy_texture_to_texture(
+                offscreen.view.texture().as_image_copy(),
+                beneath.texture().as_image_copy(),
+                beneath.texture().size(),
+            );
+            // From here on the picture's alpha is how much of it is the
+            // level itself.
+            background.a = 0.0;
+        }
         if let Some(scene) = &self.scene {
             self.draw_path_shade(encoder, &self.globals_bind_group, shades, &scene.art);
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("map"),
             color_attachments: &[
-                attachment(&offscreen.view, wgpu::LoadOp::Clear(self.background)),
+                attachment(&offscreen.view, wgpu::LoadOp::Clear(background)),
                 attachment(&offscreen.glow, clear),
             ],
             ..Default::default()
         });
         let Some(scene) = &self.scene else { return };
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
+        if let Some((_, [beneath, _])) = below {
+            pass.set_pipeline(&self.ghost_pipeline);
+            let group = over_view_group(device, &self.over_view_layout, beneath);
+            pass.set_bind_group(1, &group, &[]);
+            pass.draw(0..6, 0..1);
+        }
         self.draw_ground(&mut pass, &scene.art, shades);
         if let (Some((_, water)), Some(beneath)) = (&scene.art.water, &offscreen.beneath) {
             // Water shows what's drawn so far bent, so it needs a copy.
@@ -1580,6 +1740,20 @@ impl Renderer {
         self.draw_mesh(pass, &art.under, shades);
     }
 
+    /// Draws water as it looks with no light playing on it, as what lies
+    /// under it is bent by nothing. `standing` is what stands in it.
+    fn draw_still_water(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        water: &WaterGpu,
+        standing: &wgpu::BindGroup,
+    ) {
+        pass.set_pipeline(&self.water_bake_pipeline);
+        pass.set_bind_group(1, &water.bind_group, &[]);
+        pass.set_bind_group(2, standing, &[]);
+        pass.draw(0..6, 0..1);
+    }
+
     /// Draws what's over a level's water, all but its smoke, which lies
     /// over whatever else is drawn and isn't what light bounces off.
     fn draw_over(
@@ -1650,15 +1824,15 @@ impl Renderer {
         covered: bool,
     ) {
         self.light = None;
-        let (Some(scene), Some(level)) = (&mut self.scene, doc.levels.get(level_index)) else {
+        let Some(level) = roofs::as_lit(doc, level_index).filter(|_| self.scene.is_some()) else {
             return;
         };
+        let level = level.as_ref();
         self.look = level.look;
         self.water_effects = doc.water_effects;
-        if mappie_doc::sun::needs_covered(level) && scene.covered.is_none() {
-            let covered = mappie_doc::sun::covered(level, &doc.grid);
-            let mesh = mesh::build_covered(&covered, doc.grid.cell_size);
-            scene.covered = Some(GpuMesh::new(device, mesh));
+        let outdoors = sun::needs_covered(level);
+        if outdoors {
+            self.cover(device, queue, doc, level_index, assets);
         }
         let Some(scene) = &self.scene else { return };
         let settings = &doc.lighting;
@@ -1685,6 +1859,13 @@ impl Renderer {
                 })
                 .create_view(&Default::default())
         };
+        // The level's own roofs come first, then what's above if anything is.
+        let coverings: Vec<&Covering> = (scene.roofs.iter())
+            .chain(scene.above.iter().map(|(_, c)| c).filter(|c| c.top > 0.0))
+            .filter(|_| outdoors)
+            .collect();
+        let drawn_roofs =
+            outdoors && (level.roofs.iter()).any(|r| r.kind == mappie_doc::RoofKind::Roof);
         let albedo = target("lighting albedo", lighting::ALBEDO_FORMAT);
         let glow = target("lighting glow", GLOW_FORMAT);
         let mask = target("occluder mask", lighting::MASK_FORMAT);
@@ -1698,15 +1879,6 @@ impl Renderer {
         let globals = self.globals_for(&camera, grid.size.as_vec2(), 0.0, true);
         queue.write_buffer(&self.bake_globals, 0, bytemuck::bytes_of(&globals));
         let mut encoder = device.create_command_encoder(&Default::default());
-        let clear = |view, color| wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(color),
-                store: wgpu::StoreOp::Store,
-            },
-        };
         let standing = scene.art.standing.as_ref().map(|_| {
             let view = target("standing in water for lighting", DISTANCE_FORMAT);
             self.draw_standing(
@@ -1739,11 +1911,8 @@ impl Renderer {
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
             self.draw_ground(&mut pass, &scene.art, &shades);
             if let Some((_, water)) = &scene.art.water {
-                pass.set_pipeline(&self.water_bake_pipeline);
-                pass.set_bind_group(1, &water.bind_group, &[]);
                 let standing = standing.as_ref().unwrap_or(&self.nothing_standing);
-                pass.set_bind_group(2, standing, &[]);
-                pass.draw(0..6, 0..1);
+                self.draw_still_water(&mut pass, water, standing);
             }
             self.draw_over(&mut pass, &scene.art, &shades);
         }
@@ -1756,15 +1925,37 @@ impl Renderer {
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
             pass.set_pipeline(&self.mask_pipeline);
             self.draw_mesh(&mut pass, &scene.occluders, &[]);
-            if let Some(mesh) = scene
-                .covered
-                .as_ref()
-                .filter(|_| mappie_doc::sun::needs_covered(level))
-            {
-                pass.set_pipeline(&self.covered_pipeline);
-                self.draw_mesh(&mut pass, mesh, &[]);
+            pass.set_pipeline(&self.covered_pipeline);
+            for c in &coverings {
+                self.draw_mesh(&mut pass, &c.mesh, &[]);
             }
         }
+        // Rooms' own roofs are all as high as their walls, so without any
+        // others the mask says enough.
+        let has_heights = drawn_roofs || coverings.len() > 1;
+        let overhead = has_heights.then(|| {
+            let texture = OverheadMap::texture(device, &grid);
+            let top = texture.create_view(&wgpu::TextureViewDescriptor {
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("overhead"),
+                color_attachments: &[Some(clear(&top, OverheadMap::NOTHING))],
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
+            pass.set_pipeline(&self.overhead_pipeline);
+            for c in &coverings {
+                self.draw_mesh(&mut pass, &c.mesh, &[]);
+            }
+            drop(pass);
+            let highest = coverings.iter().map(|c| c.top).fold(0.0, f32::max);
+            OverheadMap {
+                texture,
+                top: highest * doc.grid.cell_size / grid.texel,
+            }
+        });
         let shore = scene.art.water.as_ref();
         let Baked { light, water } = self.baker.bake(
             device,
@@ -1778,6 +1969,7 @@ impl Renderer {
             &albedo,
             &glow,
             &mask,
+            overhead.as_ref(),
             shore.map(|(_, w)| (&w.shore, w.samples_per_cell)),
             covered,
             self.geometry_generation,
@@ -1794,6 +1986,46 @@ impl Renderer {
             soft: None,
             water,
         });
+    }
+
+    /// Brings what covers the loaded level from the sky up to date.
+    fn cover(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        level_index: usize,
+        assets: &AssetLibrary,
+    ) {
+        let Some(scene) = &mut self.scene else { return };
+        let level = &doc.levels[level_index];
+        let (grid, wall_height) = (&doc.grid, doc.lighting.wall_height);
+        let texel = LightGrid::texel_for(scene.map_size);
+        let is_new = |c: &Covering| c.wall_height == wall_height;
+        if !scene.roofs.as_ref().is_some_and(is_new) {
+            let made = mesh::build_roofs(level, grid, texel, wall_height);
+            scene.roofs = Some(Covering::new(device, made, wall_height));
+        }
+        let above = levels::above(doc, level_index);
+        let key: Vec<(i32, f32)> = std::iter::once(level_index)
+            .chain(above.iter().copied())
+            .map(|i| (doc.levels[i].id, doc.levels[i].elevation))
+            .collect();
+        if (scene.above.as_ref()).is_some_and(|(k, c)| *k == key && is_new(c)) {
+            return;
+        }
+        let mut made = mesh::Overhead::default();
+        for &i in &above {
+            let higher = &doc.levels[i];
+            let textures: BTreeSet<&str> = mesh::blocking_textures(higher).collect();
+            // One that fails to load is taken as solid; it's reported when
+            // its own level is shown.
+            let _ = (self.textures).load_all(device, queue, assets, TextureKind::Color, textures);
+            let size = |p: &str| self.textures.size(TextureKind::Color, p);
+            let base = higher.elevation - level.elevation;
+            mesh::build_level_above(&mut made, higher, base, grid, texel, wall_height, size);
+        }
+        scene.above = Some((key, Covering::new(device, made, wall_height)));
     }
 
     /// Finishes the lit map with `look` from the next frame on, e.g. while
@@ -1827,6 +2059,19 @@ impl Renderer {
         pass.set_pipeline(&self.blit_pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+/// Drawing into `view`, starting from `color` all over.
+fn clear(view: &wgpu::TextureView, color: wgpu::Color) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(color),
+            store: wgpu::StoreOp::Store,
+        },
     }
 }
 
@@ -2019,6 +2264,10 @@ mod shader_tests {
             (
                 "path shadows",
                 format!("{common}\n{}", include_str!("shaders/path_shadows.wgsl")),
+            ),
+            (
+                "ghost",
+                format!("{common}\n{}", include_str!("shaders/ghost.wgsl")),
             ),
             (
                 "smoke",

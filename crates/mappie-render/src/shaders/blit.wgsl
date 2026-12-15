@@ -29,7 +29,9 @@ struct Params {
     bloom_strength: f32,
     /// 1 where `smoke` and `soft_light` hold something.
     smoky: u32,
-    _pad0: u32,
+    /// 1 when the level below shows through where `src` isn't opaque:
+    /// only as much as is opaque is lit.
+    layered: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -137,7 +139,8 @@ fn dither(p: vec2<i32>) -> f32 {
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     // The scene is blended in sRGB terms, like DD; light works in linear.
-    var rgb = srgb_to_linear(clamp(textureSample(src, samp, v.uv).rgb, vec3(0.0), vec3(1.0)));
+    let drawn = textureSample(src, samp, v.uv);
+    var rgb = srgb_to_linear(clamp(drawn.rgb, vec3(0.0), vec3(1.0)));
     var grain = 0.0;
     if params.lit == 1u {
         let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
@@ -150,7 +153,11 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             }
             let g = textureSampleLevel(glow, samp, v.uv, 0.0).rgb;
             let b = textureSampleLevel(bloom, light_sampler, at, 0.0).rgb;
+            let below = rgb;
             rgb = finish((rgb * l + g) * params.exposure + b * params.bloom_strength);
+            if params.layered == 1u {
+                rgb = mix(below, rgb, clamp(drawn.a, 0.0, 1.0));
+            }
             grain = dither(vec2<i32>(floor(world * params.zoom)));
         }
     }

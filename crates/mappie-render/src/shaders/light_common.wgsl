@@ -45,6 +45,10 @@ struct LightGrid {
     sky_on: u32,
     /// How many heights taller than the walls occluders come in.
     tall_count: u32,
+    /// How high the highest of what's overhead is, in texels; 0 when
+    /// nothing but rooms' own roofs is, which the mask's green tells of
+    /// (light_overhead.wgsl).
+    overhead_top: f32,
     /// sRGB-encoded, intensity included, like a light's.
     sky_color: vec3<f32>,
     /// The heights of the distance fields after the first (see

@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-15: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), a selection can be arranged and moved between layers (item 45), and the Properties panels keep the basics up front with the rest in groups that fold away (item 46), daylight comes into rooms through their openings (item 47), closed doors block light as thick as they're drawn (item 48), clouds can be moved and thinned out (item 49), smoke, fog and haze can be painted (item 50), water bends what's beneath it and glints and gathers light from the map's real lights (item 51), objects can stand in the water, with foam and ripples around them (item 52), and paths can throw a shadow for the look of height, without a shadow pack (item 53). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-15: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), a selection can be arranged and moved between layers (item 45), and the Properties panels keep the basics up front with the rest in groups that fold away (item 46), daylight comes into rooms through their openings (item 47), closed doors block light as thick as they're drawn (item 48), clouds can be moved and thinned out (item 49), smoke, fog and haze can be painted (item 50), water bends what's beneath it and glints and gathers light from the map's real lights (item 51), objects can stand in the water, with foam and ripples around them (item 52), and paths can throw a shadow for the look of height, without a shadow pack (item 53), and maps have levels that stack, with roofs and shadows from above (item 54). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
 
 ## What this is
 
@@ -40,6 +40,7 @@ crates/
 - **Maps:**
   - `Dune Reavers Outpost - 328.dungeondraft_map`: the main benchmark, with lights, walls, portals and terrain.
   - `Dune Reavers Hideout.dungeondraft_map`: has simple tiles and a white ambient light.
+  - `House with two floors.mappie`: made by us, with a cellar, porch, skylight and second floor (item 54).
 - **Packs:** FA Objects A/B, FA Textures A/B, BB-118 City, BB-63 Dwarven, BW Baileywiki Shadows.
 - **DD reference exports** (5120×2560, 128 px per cell):
   - `outpost-no-lighting.webp`: no grid, no lighting.
@@ -61,7 +62,7 @@ cargo run --release -p mappie -- "samples/Dune Reavers Outpost - 328.dungeondraf
 #   run from the repo, dd/Dungeondraft.pck and samples/ are used unless --dd / --packs say otherwise
 #   --settings <file> keeps settings somewhere other than ~/.config/mappie/settings.json (%APPDATA%\mappie\settings.json on Windows)
 cargo run --release -p ddtool -- render "samples/Dune Reavers Outpost - 328.dungeondraft_map" -o out.png --width 5120 --no-grid
-#   also: --cells x,y,w,h (crop in grid cells), --no-light, --light-size, --bounce, --bounce-reach, --brightness
+#   also: --cells x,y,w,h (crop in grid cells), --level N, --show-below, --no-light, --light-size, --bounce, --bounce-reach, --brightness
 cargo run -p ddtool -- texture <pack> <path> -o out.png   # -o is required
 cargo run --release -p ddtool -- bench "samples/Dune Reavers Outpost - 328.dungeondraft_map"
 #   best and median of the lighting bake (20 queued a run), geometry rebuild and a 1080p frame; --runs N, --no-textures,
@@ -382,7 +383,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Tests added:** doc `a_damaged_map_is_put_right_as_it_loads`, `a_map_with_no_size_isnt_opened`, `a_map_that_couldnt_be_read_back_isnt_saved`, history floor / folding / amend / retract, `geom::tests`; UI `alt_dragging_a_copy_is_one_step`, `another_map_opened_mid_drag_is_left_alone`.
 43. **Global tab, in groups that fold away** (2026-12-14, after v0.5.0; the user asked for it: the Map tab had become a wall of inputs). The side panel's second tab is **Global** (was Map; `SideTab::Global`, `panels.rs` `global_tab`). Its settings are in groups under `theme::fold(ui, title, note, starts_open, body)`: What's on this level, Lighting (the only one that starts open), Bounced light, Heights, Sun and moon, Clouds, Sky light, Look, Bloom, Object shadows. A group that's off says "off" beside its title (`panels::off`). Problems and Assets are plain sections as before.
    - A fold is named by its title (no two may share one) and keeps its state in egui's memory; `theme::take_fold_changes` hands the app what was clicked, `App::keep_groups` writes it to `Settings::groups` (title → open), and `theme::set_fold` puts it back at start-up. So a group stays as the user left it between runs.
-   - New groups (Levels, from spec 4) go in with `theme::fold` too.
+   - New groups go in with `theme::fold` too, as Levels did (item 54).
    - In UI tests, `fold(&mut h, "Bloom")` opens or closes a group (role `DisclosureTriangle`); a header scrolled off the panel can't be clicked, so open the lower groups first or close what's above. A group's title can match a row inside it ("Bloom", "Clouds"), so ask for rows by role.
    - Sun, sky, look and ambient light are per level though the tab says Global; worth a thought when the level picker arrives.
 44. **Room floors can be any pattern** (2026-12-14; the user wanted a carpeted room, found no carpet in the Room tool, and had to lay stone and cover it with a pattern). The Room tool's Floor list and a selected floor's Change artwork now show the same list as the Pattern tool: the packs' `textures/patterns/` art plus the simple tilesets (`App::fill_textures`, was `pattern_textures`; `LineAssets::fills`). FA's carpets are patterns (98 in FA Textures B), not tilesets.
@@ -466,6 +467,16 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Not done:** walls don't have it (DD's `wall_shadow` still isn't drawn); always black; the drawing preview doesn't show it until the path is finished; old shadow-pack paths aren't converted.
    - **Fixed along the way** (the user asked for it in this ticket): a path that crosses itself within a few points, smoothed or not, had the art of its loop squashed, as `trim_edge_loops` took the loop for a fold. `goes_round` tells them apart: a loop takes more than half a turn and its edges go round the way the line does; a fold's go backwards. Test `a_path_that_crosses_itself_isnt_trimmed`.
 
+54. **Levels, roofs and shadows from above** (ticket #7, 2026-12-15; `specs/04-levels-and-roofs.md`, all three parts, with its suggested answers to the open questions). Roofs change the lighting only; **no roof art** (the user agreed, 2026-12-14).
+   - **Levels in the app** (`mappie/src/levels.rs`): a Levels group on the Global page (list with heights, Add above/below, move, rename, duplicate, delete, "Height above ground"), the picker always in the top bar, Page Up/Page Down. All undoable: `mappie-doc/src/levels.rs` gives an `Edit` whose `LevelsChange` holds what isn't in the map at the time; `App::after_levels_change` picks what to show. The list's order means nothing; `Level::elevation` alone decides what's over what, and levels at the same height are alternates. Maps open on `levels::first_shown`.
+   - **The level below** shows faintly (button beside the picker, View > Level Below; on unless turned off: `Settings::hide_below`). `Renderer::load_below` builds a second `LevelArt`, `render` draws it first, fades a copy of it back in with alpha 0 (`ghost.wgsl`), and `blit.wgsl` lights only as much as the level itself covers. Never in exports or prefab pictures.
+   - **Roof tool** (U, after Water; `mappie/src/roofs.rs`): Roof (with a height) and Opening. Elements like any other (`Kind::Roof`). While the tool's out, everything covered is hatched, from `mappie_doc::roofs::covered_areas`. Select shows their outlines dashed; near its outline a roof is picked before anything but lights, inside it after everything.
+   - **What's covered** (`mappie-doc/src/roofs.rs`): `sun::closed_in` (walls and cave floor, what `sun::covered` was) and drawn roofs, minus openings, is the level's own; `standing` is what a level is to those beneath it. Openings don't go through floors above. `is_buried`: a level above with terrain covers everything, so `as_lit` gives the level without sun or sky; **use it for anything about the light a level really gets** (bake, drop shadows, tabletop file).
+   - **Lighting:** with a drawn roof or a higher level, `relight_with` draws an `OverheadMap` (lowest underside negated, highest top, in texels; Max blend; max-mips) and `light_overhead.wgsl`/`light_reach.wgsl` march it: 8 rays round the sun's rim, then 16 more only where those disagree (8 alone showed bands in soft edges). Several things over a spot count as one, from the lowest underside to the highest top. With neither, `overhead_top` is 0 and the old path runs: both sample maps are pixel-identical as they are, at sun 315/40 with sky, and at 270/10.
+   - **Cost** (ddtool bench, best of 15, sun at 45° / 10°): Outpost bake 14.4 before, 14.4–15.0 ms after. 200×200 map with 40 one-storey houses: 21.6 / 22.1 before, 21.4 / 22.4 after; with porches, skylights and 20 second floors 30.4 / 39.3. The goal scene 9–11 ms, against 5–6 for its ground floor alone in the old build. Frames no slower.
+   - **Goal scene:** `samples/House with two floors.mappie` (untracked). Tests: `levels.rs` and `roofs.rs` in mappie-doc, `mappie-render/tests/levels.rs` on the GPU, UI `levels_can_be_added_named_ordered_and_deleted`, `a_levels_height_drags_as_one_step_and_the_level_below_shows`, `the_roof_tool_draws_roofs_and_openings`.
+   - **Not done:** roof art; reading DD's roofs (no sample map has any); light going up through stairwells; point lights ignore levels above; doors and windows upstairs count as solid wall for shadows; one wall height for the whole map; tabletop files hold one level; new levels copy the sun and sky once, so changing them later is per level.
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers
@@ -524,7 +535,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - Portals cut gaps out of their walls (`subtract_gaps`). Patterns are triangulated with earcut.
 - **Drop shadows:** each object's alpha silhouette is baked into a padded, Gaussian-blurred white texture (max 256 px), drawn offset and tinted. Defaults: rgba(0,0,0,140), offset (12, 18), blur 48.
 - **Headless rendering:** `headless.rs` backs `ddtool render` and `ddtool bench` (`time_relights`, `time_rebuilds`).
-- **Scene:** `Scene { art: LevelArt, occluders, covered, .. }`. `LevelArt` is everything drawn of one level; see item 42 before adding a second level to the view.
+- **Scene:** `Scene { art: LevelArt, occluders, roofs, above, below, .. }`. `LevelArt` is everything drawn of one level; see item 42 before adding a second level to the view.
 
 ### Lighting (`lighting.rs` plus `shaders/light_*.wgsl`)
 
@@ -558,8 +569,8 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 ## Editing (`mappie-doc/src/edit.rs`, `mappie/src/{select,pick,inspector}.rs`)
 
 - **User decisions (2026-11-02):** first tool = select/move/rotate/scale. The DD selection bug they mean is **"hard to deselect"**. Controls are **our own scheme** (Figma/Inkscape-like), not DD's.
-- **Model:** `ElementRef { kind, id }` (ids are unique per document). `Kind` = Tiles, Pattern, Path, Object, Wall, Portal, Light. Wall-attached portals belong to their wall (`pick::selectable`) and follow it via `Target::selected()`.
-- **Levels and undo (for spec 4):** `Edit::level` is an index, which stays right only while every add, delete and reorder of levels is itself a step on the same history (strictly last-in-first-out). `Resize` snapshots the whole level list; see item 42 for what its undo leaves alone, and copy that if `Edit::levels` snapshots levels too.
+- **Model:** `ElementRef { kind, id }` (ids are unique per document). `Kind` = Tiles, Pattern, Path, Object, Wall, Portal, Light, Roof. Wall-attached portals belong to their wall (`pick::selectable`) and follow it via `Target::selected()`.
+- **Levels and undo:** `Edit::level` is an index, which stays right only while every add, delete and reorder of levels is itself a step on the same history (strictly last-in-first-out). `Resize` snapshots the whole level list; see item 42 for what its undo leaves alone. `LevelsChange` (item 54) holds whole levels only while they're out of the map.
 - **Undo:** an `Edit` is a list of element-level changes (add/remove/replace at an index) on one level, applied in order and undone in reverse. `EditBuilder` applies and records. Live drags write via `Level::replace`, then record with `modified_from(start)`. `History::push_merging` folds inspector drags into one step. `History::state()` is compared with `OpenDoc::saved_state` for dirty tracking; settings sliders set `settings_changed` (they aren't undoable).
 - **After undo/redo**, the touched elements become the selection, which shows what changed. The selection clears on level switch and document open, and is pruned each frame against the filter and existing ids.
 - **Picking (`pick.rs`):** sprites hit-test against a CPU alpha mask (`GpuTexture::alpha`, first mip ≤128 px, threshold 64), so transparent margins click through. Order = renderer draw order (layer, kind, index), with light icons on top. Box-select needs the whole element inside (lights: their icon). The filter defaults to everything (patterns were off until item 26). Dragging unselected ground (floors, patterns) box-selects, so it doesn't get in the way.
@@ -591,11 +602,10 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 
 **Specs for the next features are in `specs/`** (2026-12-13, ranked): tabletop export (Universal VTT), caves and water, copy/paste and prefabs. Each has open questions to settle with the user before building. Caves and water (spec 2) are built (items 27 and 29); reading DD's caves and water still needs sample maps that have them. Copy/paste and prefabs (spec 3) are built (item 28). Tabletop export (spec 1) is built (item 30). All three specs are done.
 
-**Spec 4, levels, roofs and shadows from above (`specs/04-levels-and-roofs.md`, written 2026-12-14, not built; to pick up later).** The user's goal scene: a house with a roofed porch, a skylight, and a second floor whose shadow shows on the grassy yard. Decisions:
+**Spec 4, levels, roofs and shadows from above (`specs/04-levels-and-roofs.md`), is built (item 54).** The user's goal scene: a house with a roofed porch, a skylight, and a second floor whose shadow shows on the grassy yard. Decisions:
 - Roofs affect lighting only for now; roof art comes later.
 - Each level has a height above ground (`Level::elevation`). A level affects only lower levels; levels at the same height are alternates and don't interact. Dungeondraft imports are all at 0.
 - This also covers the "roofed areas / open to the sky" exceptions brush (Roof and Opening shapes).
-- Parts: A = manage levels plus show the level below, B = Roof tool, C = shadows and cover from the levels above (the only lighting change; time it).
 
 The room tool (item 13), object tool (item 14), picker thumbnails (item 15), door tool (item 16), light tool (item 17), terrain tool (item 18), object scatter (item 19) and image export (item 20) are done. The UI pass (item 21) and New Map, recent maps and adding packs (item 22) are done too. Candidates (ask): "Blocks movement" (windows you can see through but not walk through, a later key in the tabletop file); scattering a mix of several assets at once. Select-tool follow-ups if wanted: layer up/down commands, selection lock/hide, per-layer filter.
 

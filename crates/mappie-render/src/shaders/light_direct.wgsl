@@ -7,7 +7,7 @@
 /// `direct_out` only inside occluders; see `main`.
 @group(0) @binding(6) var surface_out: texture_storage_2d<rgba16float, write>;
 /// How open the sky is, per 2x2 texels (light_sky.wgsl).
-@group(0) @binding(9) var sky_open: texture_2d<f32>;
+@group(0) @binding(10) var sky_open: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -46,7 +46,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         // Tops of walls see all the sky; their faces are left out of the
         // bounce, as inside a room they'd light it with sky.
         var open = 1.0;
-        if !inside {
+        if inside {
+            if grid.sun_covered <= 0.0 && wall_is_covered(p, full_top(p)) {
+                open = 0.0;
+            }
+        } else {
             let uv = p / vec2<f32>(grid.size);
             open = textureSampleLevel(sky_open, cookie_sampler, uv, 0.0).r;
             surface += grid.sky_color * open;

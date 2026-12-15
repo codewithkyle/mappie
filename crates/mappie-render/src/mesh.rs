@@ -460,24 +460,123 @@ impl HeightClasses {
 /// and sun and sky come in only through openings.
 pub const COVERED: Color = Color::rgba(0, 255, 0, 255);
 
-/// `covered` (from [`mappie_doc::sun::covered`]) as filled shapes for the
-/// occluder mask's green ([`COVERED`]).
-pub fn build_covered(covered: &mappie_doc::area::Mask, cell_size: f32) -> SceneMesh {
-    let mut mesh = SceneMesh::default();
-    let loops = covered.outlines(cell_size);
-    for (outer, holes) in nest(&loops) {
-        filled(
-            &mut mesh,
-            WHITE,
-            outer,
-            &holes,
-            Vec2::ONE,
-            Vec2::ZERO,
-            0.0,
-            COVERED,
-        );
+/// How thick a level's own roofs are, in lighting texels: enough that no
+/// ray steps over them, and under what rays from the tops of walls start
+/// above (`OVER_WALLS` in light_reach.wgsl).
+const ROOF_TEXELS: f32 = 1.0;
+/// How thick the floors and roofs of the levels above are, in cells, and at
+/// least in lighting texels: enough to cover the tops of walls they lie on.
+const FLOOR_CELLS: f32 = 0.25;
+const FLOOR_TEXELS: f32 = 3.0;
+
+/// What covers a level from the sky, for the lighting. Each part's
+/// `Vertex::rule` holds how high its underside and its top are over the
+/// level's floor, in cells (`fs_overhead` in sprite.wgsl); its colour is
+/// the occluder mask's green ([`COVERED`]).
+#[derive(Debug, Default, Clone)]
+pub struct Overhead {
+    pub mesh: SceneMesh,
+    /// How high the highest of it is, in cells.
+    pub top: f32,
+}
+
+impl Overhead {
+    /// Adds what `draw` draws as reaching from `bottom` to `top`, in cells.
+    fn add(&mut self, bottom: f32, top: f32, draw: impl FnOnce(&mut SceneMesh)) {
+        let from = self.mesh.vertices.len();
+        draw(&mut self.mesh);
+        let added = &mut self.mesh.vertices[from..];
+        if !added.is_empty() {
+            self.top = self.top.max(top);
+        }
+        for v in added {
+            v.rule = [bottom, top, 0.0, 0.0];
+        }
     }
-    mesh
+
+    fn fill(&mut self, bottom: f32, top: f32, loops: &[Vec<Vec2>]) {
+        self.add(bottom, top, |mesh| {
+            for (outer, holes) in nest(loops) {
+                let (one, zero) = (Vec2::ONE, Vec2::ZERO);
+                filled(mesh, WHITE, outer, &holes, one, zero, 0.0, COVERED);
+            }
+        });
+    }
+}
+
+/// What covers `level` itself ([`mappie_doc::roofs::of`]). `texel` is the
+/// lighting's and `cell` the grid's, in world units; `wall_height` is in
+/// cells.
+pub fn build_roofs(
+    level: &Level,
+    grid: &mappie_doc::Grid,
+    texel: f32,
+    wall_height: f32,
+) -> Overhead {
+    let mut out = Overhead::default();
+    let thick = ROOF_TEXELS * texel / grid.cell_size;
+    for c in mappie_doc::roofs::of(level, grid) {
+        let height = c.height.cells_with(wall_height);
+        out.fill(height, height + thick, &c.loops);
+    }
+    out
+}
+
+/// What of `above`, a level whose floor is `base` cells higher than the one
+/// being lit, stands over it: its floors and roofs, its rooms as solid
+/// blocks, and its walls and whatever else there blocks light. Added to
+/// `out`. `texture_size` as for [`build_occluders`].
+pub fn build_level_above(
+    out: &mut Overhead,
+    above: &Level,
+    base: f32,
+    grid: &mappie_doc::Grid,
+    texel: f32,
+    wall_height: f32,
+    texture_size: impl Fn(&str) -> Option<UVec2>,
+) {
+    let thick = FLOOR_CELLS.max(FLOOR_TEXELS * texel / grid.cell_size);
+    let standing = mappie_doc::roofs::standing(above, grid);
+    out.fill(base, base + thick, &standing.floors);
+    out.fill(base, base + wall_height, &standing.rooms);
+    for c in &standing.roofs {
+        let height = base + c.height.cells_with(wall_height);
+        out.fill(height, height + thick, &c.loops);
+    }
+    let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
+    for w in above.walls.iter().filter(|w| w.blocks.light()) {
+        // Doors and windows are left out: what little light they'd let
+        // through up there isn't worth the detail.
+        out.add(base, base + wall_height, |mesh| {
+            wall(mesh, w, &[], size(&w.texture), COVERED);
+        });
+    }
+    for p in above.paths.iter().filter(|p| p.blocks.light()) {
+        let top = base + p.height.cells_with(wall_height);
+        out.add(base, top, |mesh| {
+            path(mesh, p, size(&p.texture), COVERED);
+        });
+    }
+    for o in above.objects.iter().filter(|o| o.blocks.light()) {
+        let top = base + o.height.cells_with(wall_height);
+        let half = size(&o.texture) * 0.5;
+        out.add(base, top, |mesh| {
+            let kind = TextureKind::Color;
+            mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, COVERED);
+        });
+    }
+}
+
+/// The textures [`build_level_above`] needs loaded, for their sizes and
+/// shapes.
+pub fn blocking_textures(level: &Level) -> impl Iterator<Item = &str> {
+    let walls = level.walls.iter().filter(|w| w.blocks.light());
+    let paths = level.paths.iter().filter(|p| p.blocks.light());
+    let objects = level.objects.iter().filter(|o| o.blocks.light());
+    (walls.map(|w| w.texture.as_str()))
+        .chain(paths.map(|p| p.texture.as_str()))
+        .chain(objects.map(|o| o.texture.as_str()))
+        .filter(|t| !t.is_empty())
 }
 
 /// Walls and paths that stop light one way, as lines in world space whose
@@ -724,6 +823,25 @@ fn nest(loops: &[Vec<Vec2>]) -> Vec<(&[Vec2], Vec<&[Vec2]>)> {
     outers
 }
 
+/// Triangles that fill `outer` but for `holes`: their corners, and three
+/// indices into those for each.
+pub fn triangles(outer: &[Vec2], holes: &[&[Vec2]]) -> (Vec<Vec2>, Vec<u32>) {
+    let points: Vec<Vec2> = outer
+        .iter()
+        .chain(holes.iter().copied().flatten())
+        .copied()
+        .collect();
+    let mut starts = Vec::new();
+    let mut at = outer.len() as u32;
+    for h in holes {
+        starts.push(at);
+        at += h.len() as u32;
+    }
+    let mut tris: Vec<u32> = Vec::new();
+    earcut::Earcut::new().earcut(points.iter().map(|v| [v.x, v.y]), &starts, &mut tris);
+    (points, tris)
+}
+
 /// A polygon with holes filled with `texture`, one texel per world unit,
 /// laid from `origin` and turned by `rotation`: areas that share both line
 /// up, and moving them moves what's drawn in an area with it.
@@ -741,19 +859,7 @@ fn filled(
     if outer.len() < 3 {
         return;
     }
-    let points: Vec<Vec2> = outer
-        .iter()
-        .chain(holes.iter().copied().flatten())
-        .copied()
-        .collect();
-    let mut starts = Vec::new();
-    let mut at = outer.len() as u32;
-    for h in holes {
-        starts.push(at);
-        at += h.len() as u32;
-    }
-    let mut tris: Vec<u32> = Vec::new();
-    earcut::Earcut::new().earcut(points.iter().map(|v| [v.x, v.y]), &starts, &mut tris);
+    let (points, tris) = triangles(outer, holes);
     if tris.is_empty() {
         return;
     }

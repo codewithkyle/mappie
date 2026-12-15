@@ -11,7 +11,7 @@ use mappie_assets::AssetLibrary;
 use mappie_doc::arrange::{self, Arrange};
 use mappie_doc::edit::{History, Kind};
 use mappie_doc::resize::Margins;
-use mappie_doc::{Document, PackRef};
+use mappie_doc::{Document, PackRef, levels, roofs};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
@@ -20,6 +20,7 @@ use crate::caves::CaveTool;
 use crate::doors::DoorTool;
 use crate::export;
 use crate::help;
+use crate::levels::Renaming;
 use crate::lights::LightTool;
 use crate::new_map::NewMap;
 use crate::objects::{Catalog, ObjectTool};
@@ -30,6 +31,7 @@ use crate::patterns::PatternTool;
 use crate::pick::Sprite;
 use crate::place::{self, PasteMode, Pasting};
 use crate::prefabs::{self, PrefabTool, SaveDialog};
+use crate::roofs::RoofTool;
 use crate::room::{Asset, RoomTool};
 use crate::select::{Changed, SelectTool, Selection, Target};
 use crate::settings::{self, Settings};
@@ -88,6 +90,7 @@ pub struct App {
     pub(crate) caves: CaveTool,
     pub(crate) water: WaterTool,
     pub(crate) smoke: SmokeTool,
+    pub(crate) roofs: RoofTool,
     pub(crate) prefabs: PrefabTool,
     /// The prefabs in the library folder, once read.
     pub(crate) prefab_library: Option<prefabs::Library>,
@@ -138,6 +141,10 @@ pub struct App {
     pub(crate) new_map: NewMap,
     /// What the resize dialog says, while it's showing.
     pub(crate) resize: Option<Margins>,
+    /// A level is being named in the list of them.
+    pub(crate) renaming: Option<Renaming>,
+    /// Asking whether to delete the level that's showing.
+    pub(crate) deleting_level: bool,
     /// The export dialog is showing.
     export_open: bool,
     /// The keyboard shortcuts window is showing.
@@ -209,6 +216,7 @@ pub(crate) enum Tool {
     Terrain,
     Cave,
     Water,
+    Roof,
     Smoke,
     Prefab,
 }
@@ -238,7 +246,7 @@ const fn info(
     }
 }
 
-pub(crate) const TOOLS: [ToolInfo; 13] = [
+pub(crate) const TOOLS: [ToolInfo; 14] = [
     info(
         Tool::Select,
         "Select",
@@ -318,6 +326,13 @@ pub(crate) const TOOLS: [ToolInfo; 13] = [
         "Paint water: deep in the middle, shallow at the shore",
     ),
     info(
+        Tool::Roof,
+        "Roof",
+        "U",
+        icon::UMBRELLA_SIMPLE,
+        "Cover a porch from the sun and sky, or cut a skylight into a roof",
+    ),
+    info(
         Tool::Smoke,
         "Smoke",
         "S",
@@ -329,7 +344,7 @@ pub(crate) const TOOLS: [ToolInfo; 13] = [
 impl Tool {
     /// Whether the tool places things chosen from the asset column.
     fn has_assets(self) -> bool {
-        self != Tool::Select
+        !matches!(self, Tool::Select | Tool::Roof)
     }
 }
 
@@ -451,6 +466,7 @@ impl App {
             caves: CaveTool::default(),
             water: WaterTool::default(),
             smoke: SmokeTool::default(),
+            roofs: RoofTool::default(),
             prefabs: PrefabTool::default(),
             prefab_library: None,
             prefab_job: None,
@@ -479,6 +495,8 @@ impl App {
             new_map_open: false,
             new_map: NewMap::default(),
             resize: None,
+            renaming: None,
+            deleting_level: false,
             export_open: false,
             shortcuts_open: false,
             side_tab: SideTab::default(),
@@ -543,7 +561,8 @@ impl App {
             let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
             r.forget_textures();
         }
-        self.load_level(0);
+        let first = self.doc.as_ref().map_or(0, |o| levels::first_shown(&o.doc));
+        self.load_level(first);
         self.viewport.fit_pending = true;
         self.error = None;
         self.ask_about_map_packs();
@@ -593,12 +612,15 @@ impl App {
         self.caves.cancel();
         self.water.cancel();
         self.smoke.cancel();
+        self.roofs.cancel();
     }
 
     pub(crate) fn load_level(&mut self, index: usize) {
         self.cancel_drawing();
         self.terrain.forget();
         self.objects.forget();
+        self.roofs.forget();
+        self.renaming = None;
         // Its drag holds places in the level that was showing.
         self.select.forget();
         let Some(open) = &mut self.doc else { return };
@@ -610,6 +632,8 @@ impl App {
         let mut renderer = rs.renderer.write();
         let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
         open.report = r.load_level(&rs.device, &rs.queue, &open.doc, index, &self.assets);
+        drop(renderer);
+        self.load_below();
     }
 
     /// Recomputes lighting after lights or lighting settings change.
@@ -744,6 +768,7 @@ impl App {
             return;
         }
         let Some(open) = &mut self.doc else { return };
+        let was = open.doc.levels[self.level].id;
         let edit = if redo {
             open.history.redo(&mut open.doc)
         } else {
@@ -752,6 +777,11 @@ impl App {
         let Some(edit) = edit else { return };
         // Select what the step touched, so it's visible what changed.
         let (level, touched, terrain) = (edit.level, edit.touched(redo), edit.changes_terrain());
+        if edit.changes_levels() {
+            let brought = edit.brought_level();
+            self.after_levels_change(was, level, brought);
+            return;
+        }
         if edit.resizes_map() {
             self.load_level(self.level);
             self.viewport.fit_pending = true;
@@ -791,6 +821,7 @@ impl App {
             || self.art_was_open
             || self.new_map_open
             || self.resize.is_some()
+            || self.deleting_level
             || self.export_open
             || self.packs_open
             || !self.map_packs.is_empty()
@@ -893,9 +924,11 @@ impl App {
         let Some(r) = renderer.callback_resources.get::<Renderer>() else {
             return false;
         };
-        let level = &open.doc.levels[self.level];
+        let Some(level) = roofs::as_lit(&open.doc, self.level) else {
+            return false;
+        };
         let out = mappie_render::vtt::build(
-            level,
+            &level,
             &open.doc.grid,
             &open.doc.lighting,
             &open.doc.object_shadows,
@@ -1006,9 +1039,10 @@ impl App {
         // The walls, doors and lights, traced from what's loaded.
         let tabletop = (format == export::Format::Vtt).then(|| {
             let options = settings.vtt_options();
-            let level = &open.doc.levels[self.level];
+            let level = roofs::as_lit(&open.doc, self.level)
+                .unwrap_or(std::borrow::Cow::Borrowed(&open.doc.levels[self.level]));
             let file = mappie_render::vtt::build(
-                level,
+                &level,
                 grid,
                 &open.doc.lighting,
                 &open.doc.object_shadows,
@@ -1411,6 +1445,7 @@ impl eframe::App for App {
                     Tool::Terrain => self.terrain.ui(ui, &response, &view, panning, &mut target),
                     Tool::Cave => self.caves.ui(ui, &response, &view, panning, &mut target),
                     Tool::Water => self.water.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Roof => self.roofs.ui(ui, &response, &view, panning, &mut target),
                     Tool::Smoke => self.smoke.ui(ui, &response, &view, panning, &mut target),
                     Tool::Prefab => self.prefabs.ui(
                         ui,
@@ -1470,6 +1505,7 @@ impl eframe::App for App {
         self.confirm_dialog(&ctx);
         self.new_map_dialog(&ctx);
         self.resize_dialog(&ctx);
+        self.delete_level_dialog(&ctx);
         self.export_dialog(&ctx);
         self.packs_dialog(&ctx);
         self.map_packs_dialog(&ctx);
@@ -1541,6 +1577,11 @@ impl App {
         }
         if key(Modifiers::NONE, Key::Home) {
             self.viewport.fit_pending = true;
+        }
+        for (k, up) in [(Key::PageUp, true), (Key::PageDown, false)] {
+            if key(Modifiers::NONE, k) {
+                self.step_level(up);
+            }
         }
         if key(Modifiers::NONE, Key::G) {
             self.view.show_grid ^= true;

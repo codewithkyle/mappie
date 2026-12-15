@@ -25,7 +25,7 @@ pub struct Vertex {
 pub fn editable(kind: Kind) -> bool {
     // Spelt out kind by kind, here and below, so a new kind has to say.
     match kind {
-        Kind::Tiles | Kind::Pattern | Kind::Wall | Kind::Path => true,
+        Kind::Tiles | Kind::Pattern | Kind::Wall | Kind::Path | Kind::Roof => true,
         Kind::Object | Kind::Portal | Kind::Light => false,
     }
 }
@@ -36,6 +36,10 @@ pub fn rings(e: &Element) -> Vec<(Vec<Vec2>, bool)> {
     match e {
         Element::Tiles(t) => std::iter::once(&t.outline)
             .chain(&t.holes)
+            .map(|r| (r.clone(), true))
+            .collect(),
+        Element::Roof(r) => std::iter::once(&r.outline)
+            .chain(&r.holes)
             .map(|r| (r.clone(), true))
             .collect(),
         Element::Pattern(p) => vec![(p.outline(), true)],
@@ -49,6 +53,9 @@ fn rings_mut(e: &mut Element) -> Vec<&mut Vec<Vec2>> {
     match e {
         Element::Tiles(t) => std::iter::once(&mut t.outline)
             .chain(t.holes.iter_mut())
+            .collect(),
+        Element::Roof(r) => std::iter::once(&mut r.outline)
+            .chain(r.holes.iter_mut())
             .collect(),
         Element::Pattern(p) => vec![&mut p.points],
         Element::Wall(w) => vec![&mut w.points],

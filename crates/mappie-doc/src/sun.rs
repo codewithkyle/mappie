@@ -154,7 +154,7 @@ impl Sky {
 }
 
 /// Whether lighting `level` needs to know where the sky is covered
-/// ([`covered`]): when the sun or the sky lights it.
+/// ([`crate::roofs::of`]): when the sun or the sky lights it.
 pub fn needs_covered(level: &Level) -> bool {
     level.sun.enabled || level.sky.is_on()
 }
@@ -242,10 +242,11 @@ impl TimeOfDay {
 /// from the sky: rooms often have openings without a door.
 pub const CLOSED_GAP: f32 = 1.5;
 
-/// Where `level` is covered from the sky: what its light-blocking walls
-/// close off from the map's edge (bridging gaps up to [`CLOSED_GAP`]),
-/// and its cave floor. Full samples are covered, empty ones open.
-pub fn covered(level: &Level, grid: &Grid) -> Mask {
+/// Where `level` is covered from the sky without anyone drawing a roof: what
+/// its light-blocking walls close off from the map's edge (bridging gaps up
+/// to [`CLOSED_GAP`]), and its cave floor. Full samples are covered, empty
+/// ones open. [`crate::roofs`] adds what's drawn.
+pub fn closed_in(level: &Level, grid: &Grid) -> Mask {
     // Finer than the lighting would show is wasted: at most 4 samples a
     // cell, and about 1536 across the map (as the lighting's grid), but at
     // least one a cell.
@@ -353,7 +354,7 @@ pub fn covered(level: &Level, grid: &Grid) -> Mask {
     mask
 }
 
-/// About how many samples across the map [`covered`] takes.
+/// About how many samples across the map [`closed_in`] takes.
 const COVERED_SAMPLES: u32 = 1536;
 
 /// Marks the samples whose centres lie within a sample of segment `a`–`b`
@@ -499,7 +500,7 @@ mod tests {
             texture: None,
         };
         let covered_at = |level: &Level, x: f32, y: f32| {
-            covered(level, &grid).contains(Vec2::new(x, y) * 256.0, 256.0)
+            closed_in(level, &grid).contains(Vec2::new(x, y) * 256.0, 256.0)
         };
         // A room of two walls meeting end to end, with a one-cell gap.
         let level = Level {

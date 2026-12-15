@@ -1,5 +1,5 @@
 // How much of each light and the sun reaches a spot, with soft shadows, for
-// light_direct.wgsl and light_water.wgsl (bindings 5, 6 and up from 9 are
+// light_direct.wgsl and light_water.wgsl (bindings 5, 6 and up from 10 are
 // theirs): every light
 // is a disk, and a texel sees the fraction of it not hidden by occluders.
 // Occluders lower than the walls stop only rays that pass below their
@@ -29,6 +29,8 @@ struct Light {
 /// (`mesh::COVERED`): roofed as high as the walls, so the sun only comes in
 /// through doorways and windows.
 @group(0) @binding(8) var occluder_mask: texture_2d<f32>;
+/// What's over the level (light_overhead.wgsl).
+@group(0) @binding(9) var overhead: texture_2d<f32>;
 
 /// How deep into an occluder a texel can be and still count as lit from
 /// above: walls and pillars are lit on top, so rays start where they leave
@@ -188,6 +190,82 @@ fn roof_visibility(p: vec2<f32>, t_roof: f32) -> f32 {
     return smoothstep(0.0, 1.0, open / f32(ROOF_SAMPLES));
 }
 
+/// How many rays `overhead_visibility` sends where a shadow's edge is,
+/// spread over the sun, and how many of those, round its rim, it sends
+/// first to find out whether one is.
+const OVERHEAD_RAYS: i32 = 24;
+const OVERHEAD_RIM: i32 = 8;
+/// The most steps each takes. Few need many: where nothing's near they go
+/// by the coarsest mip.
+const OVERHEAD_STEPS: i32 = 96;
+/// Turning each point of a spiral this far from the last spreads them
+/// evenly over a disk.
+const GOLDEN_ANGLE: f32 = 2.39996323;
+
+/// Whether a ray from `p`, `z` texels up, that goes along unit `dir` and
+/// climbs `slope` a texel gets past everything overhead. It goes from one
+/// square of the mips to the next, into finer ones where it meets
+/// something and back to coarser ones where it doesn't.
+fn past_overhead(p: vec2<f32>, z: f32, dir: vec2<f32>, slope: f32) -> bool {
+    let coarsest = textureNumLevels(overhead) - 1u;
+    // Along an axis the ray hardly moves on, the next square is far off.
+    let inverse = 1.0 / select(dir, vec2(1e-6), abs(dir) < vec2(1e-6));
+    let ahead = step(vec2(0.0), dir);
+    var mip = 0u;
+    var t = 0.0;
+    for (var i = 0; i < OVERHEAD_STEPS; i++) {
+        let here = z + slope * t;
+        let at = p + dir * t;
+        if here >= grid.overhead_top || !in_grid(at) {
+            return true;
+        }
+        let side = f32(1u << mip);
+        let square = floor(at / side);
+        let out = ((square + ahead) * side - p) * inverse;
+        // A little into the next square, or it would never leave this one.
+        let next = max(min(out.x, out.y), t) + 0.01;
+        let o = overhead_mip(vec2<i32>(square), mip);
+        if z + slope * next >= o.bottom && here < o.top {
+            if mip == 0u {
+                return false;
+            }
+            mip -= 1u;
+            continue;
+        }
+        t = next;
+        mip = min(mip + 1u, coarsest);
+    }
+    return true;
+}
+
+/// How much of the sun `p` sees past what's overhead, from `z` texels up:
+/// the share of rays to points all over the sun's disk that get past.
+fn overhead_visibility(p: vec2<f32>, z: f32) -> f32 {
+    let sun = normalize(vec3(grid.sun_dir, grid.sun_slope));
+    let side = vec3(-grid.sun_dir.y, grid.sun_dir.x, 0.0);
+    let up = vec3(-grid.sun_dir * sun.z, length(sun.xy));
+    var open = 0;
+    // From the rim in.
+    for (var i = 0; i < OVERHEAD_RAYS; i++) {
+        // Where the whole rim sees the sun or none of it does, so does the
+        // rest.
+        if i == OVERHEAD_RIM && (open == 0 || open == OVERHEAD_RIM) {
+            return f32(open / OVERHEAD_RIM);
+        }
+        let r = sqrt((f32(OVERHEAD_RAYS - i) - 0.5) / f32(OVERHEAD_RAYS));
+        let a = f32(i) * GOLDEN_ANGLE;
+        let q = vec2(cos(a), sin(a)) * r;
+        let ray = sun + (side * q.x + up * q.y) * grid.sun_soft;
+        let across = max(length(ray.xy), 1e-4);
+        // From all over the texel too, so a small sun's shadows aren't
+        // jagged.
+        if past_overhead(p + q * 0.5, z, ray.xy / across, max(ray.z / across, 0.02)) {
+            open += 1;
+        }
+    }
+    return smoothstep(0.0, 1.0, f32(open) / f32(OVERHEAD_RAYS));
+}
+
 fn cloud_hash(x: u32) -> u32 {
     let v = x * 747796405u + 2891336453u;
     let w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
@@ -261,15 +339,19 @@ fn cloud_light(p: vec2<f32>) -> f32 {
 /// Fraction of the sun's disk visible from `p`. Under a roof only what
 /// comes in through doorways and windows reaches; for a tabletop picture,
 /// with no roofs, all of it (`grid.sun_covered`). Tops of walls get all of
-/// it, unless `max_skip` is too short to leave the wall, as for the light a
+/// it that gets past the levels above, unless `max_skip` is too short to leave the wall, as for the light a
 /// wall's faces reflect: then only the face towards the sun is lit.
 fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
     let dir = grid.sun_dir;
+    let over = grid.overhead_top > 0.0;
     var t = 0.0;
     var start = 0.0;
     if blocked(p) {
         if max_skip >= MAX_SKIP {
-            return 1.0;
+            if !over || (grid.sun_covered > 0.0 && covered_at(p)) {
+                return 1.0;
+            }
+            return overhead_visibility(p, full_top(p) + OVER_WALLS);
         }
         while blocked(p + dir * t) {
             t += 1.0;
@@ -288,6 +370,9 @@ fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
     // Past the tallest occluder's height, nothing is in the way.
     let top = tallest();
     if start >= top {
+        if over {
+            return overhead_visibility(p, start);
+        }
         return 1.0;
     }
     let end = t + (top - start) / grid.sun_slope;
@@ -299,7 +384,12 @@ fn sun_visibility(p: vec2<f32>, max_skip: f32) -> f32 {
         }
     }
     var vis = 1.0;
-    if grid.sun_covered <= 0.0 && start < grid.wall_height {
+    if over {
+        vis = overhead_visibility(p + dir * t, start + grid.sun_slope * t);
+        if vis < 0.005 {
+            return 0.0;
+        }
+    } else if grid.sun_covered <= 0.0 && start < grid.wall_height {
         vis = roof_visibility(p, (grid.wall_height - start) / grid.sun_slope);
         if vis < 0.005 {
             return 0.0;

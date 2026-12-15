@@ -133,6 +133,11 @@ impl Margins {
             .iter()
             .filter(|l| !area.holds(l.position))
             .map(|l| at(Kind::Light, l.id));
+        let roofs = level
+            .roofs
+            .iter()
+            .filter(|r| !area.overlaps(&r.outline))
+            .map(|r| at(Kind::Roof, r.id));
         tiles
             .chain(patterns)
             .chain(paths)
@@ -140,6 +145,7 @@ impl Margins {
             .chain(walls.iter().map(|&id| at(Kind::Wall, id)))
             .chain(portals)
             .chain(lights)
+            .chain(roofs)
             .collect()
     }
 }
@@ -185,6 +191,7 @@ fn remove(level: &mut Level, gone: &HashSet<ElementRef>) {
             Kind::Wall => level.walls.retain(|e| kept(kind, e.id)),
             Kind::Portal => level.portals.retain(|e| kept(kind, e.id)),
             Kind::Light => level.lights.retain(|e| kept(kind, e.id)),
+            Kind::Roof => level.roofs.retain(|e| kept(kind, e.id)),
         }
     }
     for t in &mut level.tiles {
@@ -225,6 +232,13 @@ fn shift(level: &mut Level, by: Vec2) {
                 .iter_mut()
                 .for_each(|p| p.transform.position += by),
             Kind::Light => level.lights.iter_mut().for_each(|l| l.position += by),
+            Kind::Roof => {
+                for r in &mut level.roofs {
+                    for p in r.outline.iter_mut().chain(r.holes.iter_mut().flatten()) {
+                        *p += by;
+                    }
+                }
+            }
         }
     }
 }
@@ -259,6 +273,7 @@ impl Resize {
             *level = Level {
                 id: now.id,
                 name: now.name,
+                elevation: now.elevation,
                 ambient_light: now.ambient_light,
                 layers: now.layers,
                 sun: now.sun,
@@ -609,7 +624,7 @@ mod tests {
             top: 1,
             ..Margins::default()
         };
-        let edit = margins.resize_map(&mut doc, 0);
+        let mut edit = margins.resize_map(&mut doc, 0);
         let moved = doc.levels[0].smoke.as_ref().unwrap();
         assert!(moved.area.fits(&doc.grid));
         assert!(moved.area.contains(Vec2::new(3.5, 2.5) * CELL, CELL));

@@ -62,6 +62,13 @@ enum Command {
         packs: PathBuf,
         #[arg(long)]
         no_grid: bool,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        /// Show the level below faintly where this one is empty, as the
+        /// editor can.
+        #[arg(long)]
+        show_below: bool,
         #[command(flatten)]
         lighting: LightingArgs,
     },
@@ -174,6 +181,8 @@ fn main() -> Result<()> {
             dd,
             packs,
             no_grid,
+            level,
+            show_below,
             lighting,
         } => render(
             &map,
@@ -183,6 +192,8 @@ fn main() -> Result<()> {
             &dd,
             &packs,
             !no_grid,
+            level,
+            show_below,
             &lighting,
         )?,
         Command::ExportVtt {
@@ -410,7 +421,7 @@ fn bench(
     let view = mappie_render::ViewOptions {
         show_grid: true,
         show_lighting: true,
-        time: 0.0,
+        ..Default::default()
     };
     let size = glam::UVec2::new(1920, 1080);
     headless.render(&camera, size, &view);
@@ -674,7 +685,7 @@ fn export_vtt(
     use mappie_render::vtt;
     let mut doc = load_doc(map)?;
     lighting.apply(&mut doc).map_err(|e| anyhow::anyhow!(e))?;
-    let Some(lvl) = doc.levels.get(level) else {
+    let Some(lvl) = mappie_doc::roofs::as_lit(&doc, level) else {
         anyhow::bail!("the map has {} level(s)", doc.levels.len());
     };
     let assets = open_assets(dd, packs)?;
@@ -695,7 +706,7 @@ fn export_vtt(
         sealed,
         gaps,
     } = vtt::build(
-        lvl,
+        &lvl,
         &doc.grid,
         &doc.lighting,
         &doc.object_shadows,
@@ -714,7 +725,7 @@ fn export_vtt(
     let view = mappie_render::ViewOptions {
         show_grid: grid,
         show_lighting: lit.is_some(),
-        time: 0.0,
+        ..Default::default()
     };
     let picture = headless.render(&camera, size, &view);
     file.set_picture(&vtt::encode_webp(&picture).map_err(anyhow::Error::msg)?);
@@ -762,6 +773,8 @@ fn render(
     dd: &Path,
     packs: &Path,
     grid: bool,
+    level: usize,
+    show_below: bool,
     lighting: &LightingArgs,
 ) -> Result<()> {
     use glam::Vec2;
@@ -782,7 +795,13 @@ fn render(
     };
 
     let mut headless = mappie_render::headless::Headless::new().map_err(anyhow::Error::msg)?;
-    let report = headless.load_level(&doc, 0, &assets);
+    if level >= doc.levels.len() {
+        anyhow::bail!("the map has {} level(s)", doc.levels.len());
+    }
+    let report = headless.load_level(&doc, level, &assets);
+    if show_below {
+        headless.load_below(&doc, level, &assets);
+    }
     println!(
         "{} textures ({} failed) loaded in {:.2?}",
         report.textures,
@@ -793,6 +812,7 @@ fn render(
         show_grid: grid,
         show_lighting: true,
         time: 0.0,
+        show_below,
     };
     let img = headless.render(&camera, px, &options);
     img.save(out)

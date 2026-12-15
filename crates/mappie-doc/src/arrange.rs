@@ -46,7 +46,7 @@ impl Arrange {
 /// Whether the order of `kind`'s elements shows. Lights have no order:
 /// their light adds up the same whichever comes first.
 pub fn has_order(kind: Kind) -> bool {
-    kind != Kind::Light
+    !matches!(kind, Kind::Light | Kind::Roof)
 }
 
 /// The opposite corners of the box around an element.
@@ -73,6 +73,7 @@ fn slots(level: &Level, kind: Kind, selected: &dyn Fn(ElementRef) -> bool) -> Ve
         Kind::Wall => level.walls.iter().map(|e| slot(e.id, 0)).collect(),
         Kind::Portal => level.portals.iter().map(|e| slot(e.id, 0)).collect(),
         Kind::Light => level.lights.iter().map(|e| slot(e.id, 0)).collect(),
+        Kind::Roof => level.roofs.iter().map(|e| slot(e.id, 0)).collect(),
     }
 }
 

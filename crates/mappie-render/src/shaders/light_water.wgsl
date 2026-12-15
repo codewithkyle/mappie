@@ -9,9 +9,9 @@
 @group(0) @binding(6) var rest_out: texture_storage_2d<rgba16float, write>;
 /// How water must slope to mirror each light straight up (`mirror_slope`):
 /// the strongest's in xy, the others' on average in zw.
-@group(0) @binding(9) var slopes_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(10) var slopes_out: texture_storage_2d<rgba16float, write>;
 /// Signed distance to the shore in cells, `grid.pass_arg` samples a cell.
-@group(0) @binding(10) var shore: texture_2d<f32>;
+@group(0) @binding(11) var shore: texture_2d<f32>;
 
 /// How far from the water light is still worked out, in cells, for
 /// blending between texels at the shore.

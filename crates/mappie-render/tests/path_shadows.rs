@@ -76,6 +76,7 @@ fn draw(gpu: &mut Headless, doc: &Document) -> RgbaImage {
         show_grid: false,
         show_lighting: false,
         time: 0.0,
+        ..ViewOptions::default()
     };
     gpu.render(&camera, (size * PX / CELL).round().as_uvec2(), &options)
 }

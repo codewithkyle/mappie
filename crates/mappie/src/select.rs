@@ -363,7 +363,8 @@ impl Target<'_> {
     /// tiles or patterns are copied, so the copies' tiles stay on the grid.
     pub fn duplicate_offset(&self) -> Vec2 {
         let cell = self.doc.grid.cell_size;
-        let floors = self.selected().iter().any(|(_, e)| is_ground(e.kind()));
+        let tiled = |e: &Element| matches!(e.kind(), Kind::Tiles | Kind::Pattern);
+        let floors = self.selected().iter().any(|(_, e)| tiled(e));
         Vec2::splat(if floors { cell } else { cell * 0.5 })
     }
 
@@ -438,7 +439,7 @@ fn rotation(e: &Element) -> f32 {
         Element::Pattern(p) => p.shape_rotation,
         Element::Path(p) => p.transform.rotation,
         Element::Object(o) => o.transform.rotation,
-        Element::Wall(_) => 0.0,
+        Element::Wall(_) | Element::Roof(_) => 0.0,
         Element::Portal(p) => p.direction.map_or(p.transform.rotation, |d| d.y.atan2(d.x)),
         Element::Light(l) => l.rotation,
     }
@@ -597,6 +598,7 @@ impl SelectTool {
                     Kind::Wall => "Walls",
                     Kind::Portal => "Portals",
                     Kind::Light => "Lights",
+                    Kind::Roof => "Roofs",
                 };
                 let r = ui.toggle_value(&mut on, label);
                 let r = match kind {
@@ -610,6 +612,10 @@ impl SelectTool {
                     Kind::Pattern => r.on_hover_text(
                         "Shapes filled with floor tiles, drawn with the Pattern tool or brought \
                          in from Dungeondraft.",
+                    ),
+                    Kind::Roof => r.on_hover_text(
+                        "Roofs and openings drawn with the Roof tool. Only their outlines \
+                         show, as dashed lines.",
                     ),
                     _ => r,
                 };
@@ -1101,6 +1107,9 @@ impl SelectTool {
             }
         };
 
+        if self.filter.allows(Kind::Roof) {
+            crate::roofs::paint_outlines(painter, view, Some(level));
+        }
         if let Some(e) = hover.and_then(|r| level.element(r)) {
             outline(&e, Stroke::new(1.0, ACCENT.gamma_multiply(0.6)));
         }
@@ -1334,7 +1343,7 @@ pub(crate) fn paint_light_icons(
 /// Ground cover that a drag only moves once it's selected; otherwise the
 /// drag box-selects what's on it, as over empty map.
 fn is_ground(kind: Kind) -> bool {
-    matches!(kind, Kind::Tiles | Kind::Pattern)
+    matches!(kind, Kind::Tiles | Kind::Pattern | Kind::Roof)
 }
 
 /// Picks what a drag starting at `press` grabs, updating the selection.

@@ -177,6 +177,7 @@ impl Settings {
             },
             // Water and smoke hold still in pictures.
             time: 0.0,
+            show_below: false,
         }
     }
 

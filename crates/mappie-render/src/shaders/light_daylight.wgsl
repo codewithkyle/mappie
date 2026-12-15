@@ -21,6 +21,8 @@
 /// (light_sky.wgsl); for `finish`, what's written is the same with the
 /// covered spots filled in.
 @group(0) @binding(6) var sky_open: texture_2d<f32>;
+/// What's over the level (light_overhead.wgsl).
+@group(0) @binding(7) var overhead: texture_2d<f32>;
 
 /// The share of a covered spot's surroundings that openings take up at
 /// which it's lit half as well as the ground outside them.
@@ -40,6 +42,16 @@ fn covered_at(p: vec2<f32>) -> bool {
 fn open_at(p: vec2<f32>) -> f32 {
     let q = min(vec2<u32>(max(p, vec2(0.0))) / 2u, textureDimensions(sky_open) - 1u);
     return textureLoad(sky_open, q, 0).r;
+}
+
+/// How high an opening is for a ray along `dir` that comes out from under a
+/// roof at `p`: up to that roof's edge, or to `first`, the roof over where
+/// the ray came from, if that's lower.
+fn edge_height(p: vec2<f32>, dir: vec2<f32>, first: f32) -> f32 {
+    if grid.overhead_top <= 0.0 {
+        return grid.wall_height;
+    }
+    return min(overhead_at(p - dir * OUTSIDE).bottom, first);
 }
 
 /// Whether nothing blocks light between `a` and `b`. Daylight is made
@@ -73,6 +85,10 @@ fn trace(origin: vec2<f32>, dir: vec2<f32>, start: f32, end: f32) -> vec4<f32> {
         return vec4(0.0);
     }
     var t = start;
+    var roof = overhead_at(origin).bottom;
+    if roof >= NOTHING {
+        roof = grid.wall_height;
+    }
     for (var i = 0; i < MAX_STEPS && t < stop; i++) {
         let p = origin + dir * t;
         if !in_grid(p) {
@@ -83,7 +99,8 @@ fn trace(origin: vec2<f32>, dir: vec2<f32>, start: f32, end: f32) -> vec4<f32> {
             return vec4(0.0);
         }
         if !covered_at(p) {
-            let reaches = grid.wall_height / length(vec2(grid.wall_height, t));
+            let height = edge_height(p, dir, roof);
+            let reaches = height / length(vec2(height, t));
             return vec4(open_at(p + dir * OUTSIDE) * reaches, reaches, 0.0, 0.0);
         }
         // Never step past the nearest occluder, so thin walls aren't skipped.

@@ -310,6 +310,8 @@ impl Importer {
 
         Level {
             id,
+            elevation: 0.0,
+            roofs: Vec::new(),
             name: l.label.clone(),
             ambient_light: l
                 .environment

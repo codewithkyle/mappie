@@ -220,6 +220,14 @@ impl App {
             if item(ui, has_doc, "Fit Map", "Home") {
                 self.viewport.fit_pending = true;
             }
+            let levels = self.doc.as_ref().map_or(0, |o| o.doc.levels.len());
+            if item(ui, has_doc && self.level > 0, "Next Level Up", "Page Up") {
+                self.step_level(true);
+            }
+            let more = self.level + 1 < levels;
+            if item(ui, more, "Next Level Down", "Page Down") {
+                self.step_level(false);
+            }
             if ui
                 .add_enabled(
                     has_doc,
@@ -228,6 +236,18 @@ impl App {
                 .clicked()
             {
                 self.view.show_grid ^= true;
+            }
+            if ui
+                .add_enabled(
+                    self.has_below(),
+                    egui::Button::selectable(
+                        !self.settings.hide_below && self.has_below(),
+                        "Level Below",
+                    ),
+                )
+                .clicked()
+            {
+                self.toggle_below();
             }
             if ui
                 .add(egui::Button::selectable(
@@ -326,30 +346,6 @@ impl App {
         }
     }
 
-    fn level_picker(&mut self, ui: &mut egui::Ui) {
-        let Some(open) = &self.doc else { return };
-        let levels = &open.doc.levels;
-        if levels.len() < 2 {
-            return;
-        }
-        ui.separator();
-        let mut switch_to = None;
-        egui::ComboBox::from_id_salt("level")
-            .selected_text(format!("{} {}", icon::STACK, levels[self.level].name))
-            .show_ui(ui, |ui| {
-                for (i, level) in levels.iter().enumerate() {
-                    if ui.selectable_label(i == self.level, &level.name).clicked()
-                        && i != self.level
-                    {
-                        switch_to = Some(i);
-                    }
-                }
-            });
-        if let Some(i) = switch_to {
-            self.load_level(i);
-        }
-    }
-
     pub(crate) fn tool_rail(&mut self, ui: &mut egui::Ui) {
         // In a short window the last tools are a scroll away, with no bar:
         // there's no room for one beside them.
@@ -376,7 +372,7 @@ impl App {
     /// The assets the current tool places, filling the column.
     pub(crate) fn asset_column(&mut self, ui: &mut egui::Ui) {
         match self.tool {
-            Tool::Select => {}
+            Tool::Select | Tool::Roof => {}
             Tool::Room => {
                 self.room.assets_ui(
                     ui,
@@ -556,6 +552,12 @@ impl App {
                     self.edit(|t| t.set_water(water, label, merge));
                 }
             }
+            Tool::Roof => {
+                let Some(open) = &self.doc else { return };
+                let wall_height = open.doc.lighting.wall_height;
+                self.roofs
+                    .options_ui(ui, wall_height, &open.doc.levels[self.level]);
+            }
             Tool::Smoke => {
                 let Some(open) = &self.doc else { return };
                 let smoke = open.doc.levels[self.level].smoke.as_ref();
@@ -630,13 +632,15 @@ impl App {
         let mut to_points = false;
         let layers = &open.doc.levels[self.level].layers;
         let water = open.doc.levels[self.level].water.is_some();
+        let wall_height = open.doc.lighting.wall_height;
         let edited = match selected.as_slice() {
             [] => {
                 ui.weak("Nothing yet. Click something on the map.");
                 None
             }
             [one] => inspector::ui(ui, one, open.doc.grid.cell_size, layers, water)
-                .map(|(e, label, merge)| (vec![e], label, merge)),
+                .map(|(e, label, merge)| (vec![e], label, merge))
+                .or_else(|| inspector::roof_rows(ui, &selected, wall_height)),
             many => {
                 let mut counts = BTreeMap::new();
                 for e in many {
@@ -644,6 +648,7 @@ impl App {
                 }
                 ui.label(crate::resize::counted(&counts));
                 inspector::group_ui(ui, many, layers, water)
+                    .or_else(|| inspector::roof_rows(ui, many, wall_height))
             }
         };
         // What's over what, among the same kind of thing on the same layer.
@@ -746,6 +751,7 @@ impl App {
     /// once they're set.
     fn global_tab(&mut self, ui: &mut egui::Ui) {
         self.about_section(ui);
+        self.levels_section(ui);
         self.lighting_section(ui);
         self.sun_section(ui);
         self.look_section(ui);
@@ -789,6 +795,7 @@ impl App {
                     ("Patterns", level.patterns.len()),
                     ("Floors", level.tiles.len()),
                     ("Lights", level.lights.len()),
+                    ("Roofs", level.roofs.len()),
                 ] {
                     ui.label(name);
                     ui.label(n.to_string());
@@ -1615,6 +1622,13 @@ impl App {
                      Choose a look on the left"
                 }
             },
+            Tool::Roof if self.roofs.is_busy() => {
+                "Click the next corner  ·  Finish on the first corner, double-click or Enter  ·  \
+                 Backspace undoes a corner"
+            }
+            Tool::Roof => {
+                "Drag for a rectangle  ·  Click corners for any shape  ·  Hatched parts are covered"
+            }
             Tool::Smoke => match self.smoke.mode {
                 crate::smoke::Mode::Shape => {
                     "Drag for a rectangle  ·  Click corners for any shape  ·  Alt when finishing \

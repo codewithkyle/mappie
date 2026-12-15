@@ -32,6 +32,9 @@ const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// ([`LightGrid`]-sized, `LIGHT_FORMAT`) and its occluder mask.
 pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const ALBEDO_FORMAT: wgpu::TextureFormat = LIGHT_FORMAT;
+/// Format of [`OverheadMap`]s. Two channels would do, but the passes that
+/// make mips write this one.
+pub const OVERHEAD_FORMAT: wgpu::TextureFormat = LIGHT_FORMAT;
 
 /// Placement of the lighting grid: texel (0, 0) starts at world (0, 0).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,7 +111,7 @@ struct GridUniform {
     sun_covered: f32,
     sky_on: u32,
     tall_count: u32,
-    _pad: u32,
+    overhead_top: f32,
     sky_color: [f32; 3],
     _pad2: u32,
     /// After the walls' field, the heights of the others, in texels
@@ -335,7 +338,9 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 10] {
     let trace = include_str!("shaders/light_trace.wgsl");
     let one_way = include_str!("shaders/light_one_way.wgsl");
     let gather = include_str!("shaders/light_gather.wgsl");
+    let overhead = include_str!("shaders/light_overhead.wgsl");
     let reach = include_str!("shaders/light_reach.wgsl");
+    let reach = format!("{overhead}\n{reach}");
     [
         (
             "light_sdf",
@@ -344,7 +349,7 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 10] {
         (
             "light_sky",
             format!(
-                "{common}\n{trace}\n{}",
+                "{common}\n{trace}\n{overhead}\n{}",
                 include_str!("shaders/light_sky.wgsl")
             ),
         ),
@@ -383,7 +388,7 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 10] {
         (
             "light_daylight",
             format!(
-                "{common}\n{trace}\n{one_way}\n{gather}\n{}",
+                "{common}\n{trace}\n{one_way}\n{gather}\n{overhead}\n{}",
                 include_str!("shaders/light_daylight.wgsl")
             ),
         ),
@@ -430,6 +435,8 @@ pub struct LightBaker {
     resolve: Pass,
     combine: Pass,
     sampler: wgpu::Sampler,
+    /// Stands in for an [`OverheadMap`] when there's none; it's never read.
+    nothing_overhead: wgpu::TextureView,
     /// Light textures resampled to `COOKIE_SIZE`, by asset path.
     cookies: HashMap<String, RgbaImage>,
     /// The array last made of them and the paths in it, layer by layer:
@@ -448,7 +455,62 @@ struct SkyKey {
     size: UVec2,
     texel: f32,
     wall_height: f32,
+    overhead_top: f32,
     covered: bool,
+}
+
+/// What's over the level being lit: its own drawn roofs, and the levels
+/// above it.
+pub struct OverheadMap {
+    /// How high the underside (negated) and the top of it are, in texels
+    /// (light_overhead.wgsl), drawn over the lighting grid in
+    /// [`OVERHEAD_FORMAT`] ([`OverheadMap::texture`]). The bake fills in
+    /// the mips.
+    pub texture: wgpu::Texture,
+    /// How high the highest of it is, in texels.
+    pub top: f32,
+}
+
+impl OverheadMap {
+    /// A texture to draw it into, cleared to [`OverheadMap::NOTHING`].
+    pub fn texture(device: &wgpu::Device, grid: &LightGrid) -> wgpu::Texture {
+        // Each mip's texels must cover whole ones of the last.
+        let mips = grid
+            .size
+            .x
+            .trailing_zeros()
+            .min(grid.size.y.trailing_zeros())
+            + 1;
+        Self::texture_of(device, grid.size, mips)
+    }
+
+    fn texture_of(device: &wgpu::Device, size: UVec2, mips: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("overhead"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OVERHEAD_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    }
+
+    /// What it holds where nothing's overhead. Must match `NOTHING` in
+    /// light_overhead.wgsl.
+    pub const NOTHING: wgpu::Color = wgpu::Color {
+        r: -30000.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
 }
 
 impl LightBaker {
@@ -480,7 +542,7 @@ impl LightBaker {
                 device,
                 sky.0,
                 &sky.1,
-                &[Uniform, ro, Texture, StorageTexture],
+                &[Uniform, ro, Texture, StorageTexture, Texture, Texture],
                 &["heights"],
             ),
             sky: Pass::new(
@@ -505,6 +567,7 @@ impl LightBaker {
                     ro,
                     Texture,
                     Texture,
+                    Texture,
                 ],
                 &["main"],
             ),
@@ -521,6 +584,7 @@ impl LightBaker {
                     StorageTexture,
                     StorageTexture,
                     ro,
+                    Texture,
                     Texture,
                     StorageTexture,
                     Texture,
@@ -563,7 +627,16 @@ impl LightBaker {
                 device,
                 daylight.0,
                 &daylight.1,
-                &[Uniform, ro, Texture, StorageTexture, ro, Texture, Texture],
+                &[
+                    Uniform,
+                    ro,
+                    Texture,
+                    StorageTexture,
+                    ro,
+                    Texture,
+                    Texture,
+                    Texture,
+                ],
                 &["main", "finish"],
             ),
             resolve: Pass::new(
@@ -587,6 +660,8 @@ impl LightBaker {
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }),
+            nothing_overhead: OverheadMap::texture_of(device, UVec2::ONE, 1)
+                .create_view(&Default::default()),
             cookies: HashMap::new(),
             cookie_array: None,
             sky_cache: None,
@@ -674,7 +749,9 @@ impl LightBaker {
     /// Encodes the passes that light `level`. `albedo` is the map's colors,
     /// `glow` what glows there (linear light), and `mask` its occluders (red > 0.5) and where the sky is covered
     /// (green > 0.5), both rendered over `grid`. Covered, there's no sun,
-    /// or all of it unless `covered`. `shore` is how far everything is from
+    /// or all of it unless `covered`. `overhead` is what's over the level,
+    /// if there's more than the mask's green tells (rooms' own roofs, all
+    /// as high as their walls). `shore` is how far everything is from
     /// the level's water, and its samples a cell. `geometry` changes whenever what blocks light might
     /// have (anything but lights and lighting settings), so what doesn't
     /// depend on lights is only worked out again then.
@@ -692,6 +769,7 @@ impl LightBaker {
         albedo: &wgpu::TextureView,
         glow: &wgpu::TextureView,
         mask: &wgpu::TextureView,
+        overhead: Option<&OverheadMap>,
         shore: Option<(&wgpu::TextureView, u32)>,
         covered: bool,
         geometry: u64,
@@ -749,7 +827,7 @@ impl LightBaker {
             sun_covered: if covered { 0.0 } else { 1.0 },
             sky_on: u32::from(sky.is_on()),
             tall_count: classes.tall.len() as u32,
-            _pad: 0,
+            overhead_top: overhead.map_or(0.0, |o| o.top),
             sky_color: [kr, kg, kb].map(|c| c * sky.intensity),
             _pad2: 0,
             class_heights: class_heights(&classes, cell_size / grid.texel),
@@ -823,6 +901,27 @@ impl LightBaker {
         });
         let groups = |s: UVec2| (s.x.div_ceil(8), s.y.div_ceil(8), 1);
         let (gx, gy, gz) = groups(size);
+
+        let overhead_view = match overhead {
+            None => self.nothing_overhead.clone(),
+            Some(o) => {
+                pass.set_pipeline(&self.mip.pipelines[1]);
+                for level in 1..o.texture.mip_level_count() {
+                    let [from, to] = [level - 1, level].map(|l| mip_view(&o.texture, l));
+                    let group = self.mip.bind(
+                        device,
+                        &[
+                            wgpu::BindingResource::TextureView(&from),
+                            wgpu::BindingResource::TextureView(&to),
+                        ],
+                    );
+                    pass.set_bind_group(0, &group, &[]);
+                    let (x, y, z) = groups((size >> level).max(UVec2::ONE));
+                    pass.dispatch_workgroups(x, y, z);
+                }
+                view(&o.texture)
+            }
+        };
 
         // Occluder distance fields: the walls', and one per other height.
         let fields = 1 + base.low_count + base.tall_count;
@@ -911,6 +1010,7 @@ impl LightBaker {
             size,
             texel: grid.texel,
             wall_height: base.wall_height,
+            overhead_top: base.overhead_top,
             covered,
         };
         let cached = match &self.sky_cache {
@@ -943,6 +1043,9 @@ impl LightBaker {
                         sdf.as_entire_binding(),
                         wgpu::BindingResource::TextureView(mask),
                         wgpu::BindingResource::TextureView(&mip_view(&heights, 0)),
+                        // Where the shader has what the next pass reads.
+                        wgpu::BindingResource::TextureView(&overhead_view),
+                        wgpu::BindingResource::TextureView(&overhead_view),
                     ],
                 ),
                 &[],
@@ -1001,6 +1104,7 @@ impl LightBaker {
                             one_way_buf.as_entire_binding(),
                             wgpu::BindingResource::TextureView(mask),
                             wgpu::BindingResource::TextureView(&outdoors_view),
+                            wgpu::BindingResource::TextureView(&overhead_view),
                         ],
                     )
                 };
@@ -1046,6 +1150,7 @@ impl LightBaker {
                     wgpu::BindingResource::TextureView(&view(&surface)),
                     one_way_buf.as_entire_binding(),
                     wgpu::BindingResource::TextureView(mask),
+                    wgpu::BindingResource::TextureView(&overhead_view),
                     wgpu::BindingResource::TextureView(&view(&sky_open)),
                 ],
             ),
@@ -1073,6 +1178,7 @@ impl LightBaker {
                     wgpu::BindingResource::TextureView(&out.rest),
                     one_way_buf.as_entire_binding(),
                     wgpu::BindingResource::TextureView(mask),
+                    wgpu::BindingResource::TextureView(&overhead_view),
                     wgpu::BindingResource::TextureView(&out.slopes),
                     wgpu::BindingResource::TextureView(shore),
                 ],

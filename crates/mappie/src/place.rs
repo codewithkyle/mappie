@@ -183,6 +183,10 @@ pub fn paint(
                 ring(&t.outline);
                 t.holes.iter().for_each(|h| ring(h));
             }
+            Element::Roof(r) => {
+                ring(&r.outline);
+                r.holes.iter().for_each(|h| ring(h));
+            }
             Element::Pattern(p) => ring(&p.outline()),
             Element::Wall(w) => {
                 let stroke = Stroke::new(3.0, ACCENT);

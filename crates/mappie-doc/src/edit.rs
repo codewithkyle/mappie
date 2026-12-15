@@ -7,11 +7,14 @@
 use glam::Vec2;
 
 use crate::cave::CaveChange;
+use crate::levels::LevelsChange;
 use crate::resize::Resize;
 use crate::smoke::SmokeChange;
 use crate::terrain::TerrainChange;
 use crate::water::WaterChange;
-use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Tiles, Wall};
+use crate::{
+    Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Roof, Tiles, Wall,
+};
 
 /// The element types that can be selected and edited as a unit. Ordered
 /// bottom to top within a layer.
@@ -24,10 +27,11 @@ pub enum Kind {
     Wall,
     Portal,
     Light,
+    Roof,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Tiles,
         Kind::Pattern,
         Kind::Path,
@@ -35,6 +39,7 @@ impl Kind {
         Kind::Wall,
         Kind::Portal,
         Kind::Light,
+        Kind::Roof,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,6 +51,7 @@ impl Kind {
             Kind::Wall => "wall",
             Kind::Portal => "portal",
             Kind::Light => "light",
+            Kind::Roof => "roof",
         }
     }
 }
@@ -67,6 +73,7 @@ pub enum Element {
     Wall(Wall),
     Portal(Portal),
     Light(Light),
+    Roof(Roof),
 }
 
 /// A move, rotation and uniform scale about `pivot`:
@@ -116,6 +123,7 @@ impl Element {
             Element::Wall(_) => Kind::Wall,
             Element::Portal(_) => Kind::Portal,
             Element::Light(_) => Kind::Light,
+            Element::Roof(_) => Kind::Roof,
         }
     }
 
@@ -128,6 +136,7 @@ impl Element {
             Element::Wall(e) => e.id,
             Element::Portal(e) => e.id,
             Element::Light(e) => e.id,
+            Element::Roof(e) => e.id,
         }
     }
 
@@ -147,6 +156,7 @@ impl Element {
             Element::Wall(e) => e.id = id,
             Element::Portal(e) => e.id = id,
             Element::Light(e) => e.id = id,
+            Element::Roof(e) => e.id = id,
         }
     }
 
@@ -161,6 +171,7 @@ impl Element {
             Element::Wall(e) => e.points.first().copied().unwrap_or_default(),
             Element::Portal(e) => e.transform.position,
             Element::Light(e) => e.position,
+            Element::Roof(e) => e.outline.first().copied().unwrap_or_default(),
         }
     }
 
@@ -215,6 +226,11 @@ impl Element {
                 l.rotation += s.rotation;
                 l.range *= s.scale;
             }
+            Element::Roof(r) => {
+                for p in r.outline.iter_mut().chain(r.holes.iter_mut().flatten()) {
+                    *p = s.apply(*p);
+                }
+            }
         }
         e
     }
@@ -231,6 +247,7 @@ impl Level {
             Kind::Wall => self.walls.iter().position(|e| e.id == r.id),
             Kind::Portal => self.portals.iter().position(|e| e.id == r.id),
             Kind::Light => self.lights.iter().position(|e| e.id == r.id),
+            Kind::Roof => self.roofs.iter().position(|e| e.id == r.id),
         }
     }
 
@@ -244,6 +261,7 @@ impl Level {
             Kind::Wall => self.walls.iter().map(|e| e.id).max(),
             Kind::Portal => self.portals.iter().map(|e| e.id).max(),
             Kind::Light => self.lights.iter().map(|e| e.id).max(),
+            Kind::Roof => self.roofs.iter().map(|e| e.id).max(),
         };
         Kind::ALL.into_iter().filter_map(highest).max().unwrap_or(0)
     }
@@ -257,6 +275,7 @@ impl Level {
             Kind::Wall => self.walls.len(),
             Kind::Portal => self.portals.len(),
             Kind::Light => self.lights.len(),
+            Kind::Roof => self.roofs.len(),
         }
     }
 
@@ -269,6 +288,7 @@ impl Level {
             Kind::Wall => Element::Wall(self.walls.get(index)?.clone()),
             Kind::Portal => Element::Portal(self.portals.get(index)?.clone()),
             Kind::Light => Element::Light(self.lights.get(index)?.clone()),
+            Kind::Roof => Element::Roof(self.roofs.get(index)?.clone()),
         })
     }
 
@@ -304,6 +324,7 @@ impl Level {
                 Kind::Wall => pick!(self.walls, kind, Element::Wall),
                 Kind::Portal => pick!(self.portals, kind, Element::Portal),
                 Kind::Light => pick!(self.lights, kind, Element::Light),
+                Kind::Roof => pick!(self.roofs, kind, Element::Roof),
             }
         }
         out.sort_by_key(|(_, e)| e.reference());
@@ -346,6 +367,7 @@ impl Level {
             Element::Wall(v) => put!(self.walls, v),
             Element::Portal(v) => put!(self.portals, v),
             Element::Light(v) => put!(self.lights, v),
+            Element::Roof(v) => put!(self.roofs, v),
         }
     }
 
@@ -366,6 +388,7 @@ impl Level {
             Kind::Wall => take!(self.walls),
             Kind::Portal => take!(self.portals),
             Kind::Light => take!(self.lights),
+            Kind::Roof => take!(self.roofs),
         }
     }
 }
@@ -401,81 +424,87 @@ pub struct Edit {
     water: Option<WaterChange>,
     smoke: Option<SmokeChange>,
     resize: Option<Resize>,
+    levels: Option<LevelsChange>,
 }
 
 impl Edit {
-    /// A step that changed only the terrain, which has already been applied.
-    pub fn terrain(label: impl Into<String>, level: usize, change: TerrainChange) -> Self {
+    /// A step with nothing in it yet.
+    fn empty(label: impl Into<String>, level: usize) -> Self {
         Self {
             label: label.into(),
             level,
             changes: Vec::new(),
-            terrain: Some(change),
+            terrain: None,
             cave: None,
             water: None,
             smoke: None,
             resize: None,
+            levels: None,
+        }
+    }
+
+    /// A step that changed only the terrain, which has already been applied.
+    pub fn terrain(label: impl Into<String>, level: usize, change: TerrainChange) -> Self {
+        Self {
+            terrain: Some(change),
+            ..Self::empty(label, level)
         }
     }
 
     /// A step that changed only the cave, which has already been applied.
     pub fn cave(label: impl Into<String>, level: usize, change: CaveChange) -> Self {
         Self {
-            label: label.into(),
-            level,
-            changes: Vec::new(),
-            terrain: None,
             cave: Some(change),
-            water: None,
-            smoke: None,
-            resize: None,
+            ..Self::empty(label, level)
         }
     }
 
     /// A step that changed only the water, which has already been applied.
     pub fn water(label: impl Into<String>, level: usize, change: WaterChange) -> Self {
         Self {
-            label: label.into(),
-            level,
-            changes: Vec::new(),
-            terrain: None,
-            cave: None,
             water: Some(change),
-            smoke: None,
-            resize: None,
+            ..Self::empty(label, level)
         }
     }
 
     /// A step that changed only the smoke, which has already been applied.
     pub fn smoke(label: impl Into<String>, level: usize, change: SmokeChange) -> Self {
         Self {
-            label: label.into(),
-            level,
-            changes: Vec::new(),
-            terrain: None,
-            cave: None,
-            water: None,
             smoke: Some(change),
-            resize: None,
+            ..Self::empty(label, level)
         }
     }
 
     /// A step that resized the map, which has already been applied.
     pub(crate) fn resize(label: impl Into<String>, level: usize, change: Resize) -> Self {
         Self {
-            label: label.into(),
-            level,
-            changes: Vec::new(),
-            terrain: None,
-            cave: None,
-            water: None,
-            smoke: None,
             resize: Some(change),
+            ..Self::empty(label, level)
+        }
+    }
+
+    /// A step that added, took away or rearranged levels, or changed one's
+    /// name or height, which has already been applied.
+    pub(crate) fn levels(label: impl Into<String>, level: usize, change: LevelsChange) -> Self {
+        Self {
+            levels: Some(change),
+            ..Self::empty(label, level)
         }
     }
 
     pub fn resizes_map(&self) -> bool {
         self.resize.is_some()
+    }
+
+    /// Whether it's about the levels themselves rather than what's on one.
+    pub fn changes_levels(&self) -> bool {
+        self.levels.is_some()
+    }
+
+    /// The index of the level it has just brought into `doc`, by being made
+    /// or taken back, if it did.
+    pub fn brought_level(&self) -> Option<usize> {
+        self.levels.as_ref()?.brought()
     }
 
     pub fn changes_terrain(&self) -> bool {
@@ -501,11 +530,15 @@ impl Edit {
             && self.water.is_none()
             && self.smoke.is_none()
             && self.resize.is_none()
+            && self.levels.is_none()
     }
 
-    fn redo(&self, doc: &mut Document) {
+    fn redo(&mut self, doc: &mut Document) {
         if let Some(r) = &self.resize {
             return r.redo(doc);
+        }
+        if let Some(l) = &mut self.levels {
+            return l.apply(doc, false);
         }
         let Some(level) = doc.levels.get_mut(self.level) else {
             debug_assert!(false, "an edit to a level that isn't there");
@@ -530,9 +563,12 @@ impl Edit {
 
     /// Takes the edit back without going through a history, for one that
     /// was never recorded.
-    pub fn undo(&self, doc: &mut Document) {
+    pub fn undo(&mut self, doc: &mut Document) {
         if let Some(r) = &self.resize {
             return r.undo(doc);
+        }
+        if let Some(l) = &mut self.levels {
+            return l.apply(doc, true);
         }
         let Some(level) = doc.levels.get_mut(self.level) else {
             debug_assert!(false, "an edit to a level that isn't there");
@@ -586,6 +622,11 @@ impl Edit {
             && pair(&self.smoke, &later.smoke, |c| {
                 matches!(c, SmokeChange::Replaced { .. })
             })
+            && match (&self.levels, &later.levels) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.folds(b),
+                _ => false,
+            }
     }
 
     /// Elements that exist after the edit (`after = true`) or before it.
@@ -612,16 +653,7 @@ impl<'a> EditBuilder<'a> {
     pub fn new(doc: &'a mut Document, level: usize, label: impl Into<String>) -> Self {
         Self {
             doc,
-            edit: Edit {
-                label: label.into(),
-                level,
-                changes: Vec::new(),
-                terrain: None,
-                cave: None,
-                water: None,
-                smoke: None,
-                resize: None,
-            },
+            edit: Edit::empty(label, level),
         }
     }
 
@@ -769,6 +801,7 @@ impl History {
             && last.touched(true) == edit.touched(true)
             && last.folds(&edit)
         {
+            // A folded rename or height already knows what to go back to.
             last.changes.extend(edit.changes);
             if let (
                 Some(CaveChange::Replaced { after, .. }),
@@ -825,20 +858,20 @@ impl History {
     /// Takes the last step back for good, as if it had never been made:
     /// it can't be redone. For a tool abandoning what it has just recorded.
     pub fn retract(&mut self, doc: &mut Document) {
-        if let Some((_, edit)) = self.undo.pop() {
+        if let Some((_, mut edit)) = self.undo.pop() {
             edit.undo(doc);
         }
     }
 
     pub fn undo(&mut self, doc: &mut Document) -> Option<&Edit> {
-        let entry = self.undo.pop()?;
+        let mut entry = self.undo.pop()?;
         entry.1.undo(doc);
         self.redo.push(entry);
         self.redo.last().map(|e| &e.1)
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> Option<&Edit> {
-        let entry = self.redo.pop()?;
+        let mut entry = self.redo.pop()?;
         entry.1.redo(doc);
         self.undo.push(entry);
         self.undo.last().map(|e| &e.1)

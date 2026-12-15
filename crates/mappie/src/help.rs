@@ -13,7 +13,7 @@ const COLUMNS: [&[Group]; 3] = [
         (
             "Everywhere",
             &[
-                ("V B A W D P O K L T C H", "Switch tools"),
+                ("V B A W D P O K L T C H U S", "Switch tools"),
                 ("Ctrl+N", "New map"),
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
@@ -34,6 +34,7 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Middle-drag, Space+drag", "Pan"),
                 ("Home", "Fit the map"),
                 ("G", "Show or hide the grid"),
+                ("Page Up / Page Down", "Next level up / down the list"),
             ],
         ),
         (
@@ -85,7 +86,7 @@ const COLUMNS: [&[Group]; 3] = [
             ],
         ),
         (
-            "Room and Pattern",
+            "Room, Pattern and Roof",
             &[
                 ("Drag", "Draw a rectangle"),
                 ("Click corners", "Draw any shape"),

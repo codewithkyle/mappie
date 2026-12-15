@@ -130,8 +130,21 @@ fn fs_mask(v: VsOut) -> @location(0) vec4<f32> {
 /// (`mesh::COVERED`), kept where it overlaps occluders.
 @fragment
 fn fs_covered(v: VsOut) -> @location(0) vec4<f32> {
-    if v.color.a < 0.5 {
+    if textureSample(tex, samp, v.uv).a * v.color.a < 0.5 {
         discard;
     }
     return vec4(0.0, v.color.g / v.color.a, 0.0, 1.0);
+}
+
+/// What's overhead, for the sun and the sky: how high its underside
+/// (negated) and its top are (`mesh::Overhead`), in texels, as light_reach
+/// reads them. The pipeline keeps the largest of each, so what overlaps
+/// reaches from the lowest underside to the highest top.
+@fragment
+fn fs_overhead(v: VsOut) -> @location(0) vec4<f32> {
+    if textureSample(tex, samp, v.uv).a * v.color.a < 0.5 {
+        discard;
+    }
+    let cell = globals.cell_size * globals.zoom;
+    return vec4(-v.rule.x * cell, v.rule.y * cell, 0.0, 1.0);
 }

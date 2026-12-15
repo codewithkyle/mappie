@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::edit::{Edit, EditBuilder, Element, ElementRef, Kind, Similarity};
 use crate::portals::{self, Search};
 use crate::{
-    Document, ElementId, Layer, Level, Light, Object, PackRef, PathElement, Pattern, Portal, Tiles,
-    Wall,
+    Document, ElementId, Layer, Level, Light, Object, PackRef, PathElement, Pattern, Portal, Roof,
+    Tiles, Wall,
 };
 
 /// The clip format's version, saved in `mappie_clip`.
@@ -55,6 +55,8 @@ pub struct Elements {
     pub paths: Vec<PathElement>,
     pub objects: Vec<Object>,
     pub lights: Vec<Light>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub roofs: Vec<Roof>,
 }
 
 impl Elements {
@@ -67,6 +69,7 @@ impl Elements {
             Element::Wall(v) => self.walls.push(v),
             Element::Portal(v) => self.portals.push(v),
             Element::Light(v) => self.lights.push(v),
+            Element::Roof(v) => self.roofs.push(v),
         }
     }
 
@@ -89,6 +92,7 @@ impl Elements {
             Kind::Wall => out.extend(self.walls.iter().cloned().map(Element::Wall)),
             Kind::Portal => out.extend(self.portals.iter().cloned().map(Element::Portal)),
             Kind::Light => out.extend(self.lights.iter().cloned().map(Element::Light)),
+            Kind::Roof => out.extend(self.roofs.iter().cloned().map(Element::Roof)),
         }
     }
 
@@ -109,6 +113,7 @@ impl Elements {
             Kind::Wall => self.walls.len(),
             Kind::Portal => self.portals.len(),
             Kind::Light => self.lights.len(),
+            Kind::Roof => self.roofs.len(),
         }
     }
 
@@ -315,7 +320,7 @@ impl Clip {
         for kind in Kind::ALL {
             match kind {
                 Kind::Wall | Kind::Portal | Kind::Tiles => {}
-                Kind::Pattern | Kind::Path | Kind::Object | Kind::Light => {
+                Kind::Pattern | Kind::Path | Kind::Object | Kind::Light | Kind::Roof => {
                     self.elements.extend_with(kind, &mut rest);
                 }
             }
@@ -395,6 +400,7 @@ fn add_layers(level: &mut Level, layers: &[Layer]) {
 fn extent(e: &Element) -> Vec<Vec2> {
     match e {
         Element::Tiles(t) => t.outline.clone(),
+        Element::Roof(r) => r.outline.clone(),
         Element::Pattern(p) => p.outline(),
         Element::Wall(w) => w.points.clone(),
         Element::Path(p) => p.transform.apply_all(&p.points),
@@ -558,7 +564,7 @@ mod tests {
         assert_eq!(clip.anchor, Vec2::new(1024.0, 512.0));
 
         let place = clip.placement(256.0, Vec2::new(1024.0, 2048.0), 0.0, 1.0);
-        let edit = clip.paste(&mut d, 0, &place, "Paste");
+        let mut edit = clip.paste(&mut d, 0, &place, "Paste");
         let level = &d.levels[0];
         assert_eq!(level.walls.len(), 2);
         let new_wall = &level.walls[1];

@@ -100,7 +100,8 @@ pub struct Export {
 /// `level` as a tabletop file, without its picture yet
 /// ([`Uvtt::set_picture`]). `lighting` and `shadows` are the map's.
 /// `sprite` gives what's loaded of a texture, for tracing objects'
-/// outlines.
+/// outlines. Give a cellar as [`mappie_doc::roofs::as_lit`] has it, as no sun
+/// gets in.
 ///
 /// With the map's lighting off, it's shown fully lit, so the file has white
 /// ambient light, no lights and no lighting settings.
@@ -276,14 +277,15 @@ pub fn picture_lighting<'a>(
     options: &Options,
 ) -> Option<Cow<'a, Document>> {
     let lit = doc.lighting.enabled;
-    let l = doc.levels.get(level)?;
     if !lit {
         return None;
     }
     if options.baked_lighting {
         return Some(Cow::Borrowed(doc));
     }
-    if !outdoor_light(l) {
+    // In a cellar the sun and sky it's set to never get in.
+    let as_lit = mappie_doc::roofs::as_lit(doc, level)?;
+    if !outdoor_light(&as_lit) {
         return None;
     }
     let mut doc = doc.clone();

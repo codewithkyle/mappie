@@ -5,7 +5,7 @@
 
 use glam::Vec2;
 use mappie_doc::edit::{Element, ElementRef, Kind};
-use mappie_doc::{Level, Transform, geom};
+use mappie_doc::{Level, Roof, Transform, geom};
 use mappie_render::AlphaMask;
 use mappie_render::mesh::{WALL_LAYER, path_centerline};
 
@@ -131,6 +131,12 @@ impl Shape<'_> {
                     .cloned()
                     .collect(),
             ),
+            Element::Roof(r) => Shape::Polygon(
+                std::iter::once(&r.outline)
+                    .chain(&r.holes)
+                    .cloned()
+                    .collect(),
+            ),
             Element::Pattern(p) => Shape::Polygon(vec![p.outline()]),
             Element::Path(p) => Shape::Line {
                 points: path_centerline(p),
@@ -219,6 +225,9 @@ fn order(level: &Level, kind: Kind, index: usize) -> (i32, u8, usize) {
     let layer = match kind {
         // Tiles are painted on the ground, under every layer.
         Kind::Tiles => i32::MIN,
+        // They aren't seen, so whatever is under one is picked first, but
+        // for at their outlines ([`hits`]).
+        Kind::Roof => i32::MIN,
         Kind::Pattern => level.patterns[index].layer,
         Kind::Path => level.paths[index].layer,
         Kind::Object => level.objects[index].layer,
@@ -226,8 +235,8 @@ fn order(level: &Level, kind: Kind, index: usize) -> (i32, u8, usize) {
         Kind::Light => i32::MAX,
     };
     let kind_order = match kind {
-        Kind::Tiles | Kind::Pattern => 0,
-        Kind::Path => 1,
+        Kind::Pattern | Kind::Roof => 0,
+        Kind::Path | Kind::Tiles => 1,
         Kind::Object => 3,
         Kind::Wall => 4,
         Kind::Portal => 5,
@@ -259,11 +268,29 @@ pub fn hits(
     slop: f32,
 ) -> Vec<ElementRef> {
     let mut found: Vec<_> = candidates(level, filter)
-        .filter(|(_, e)| Shape::of(e, cell_size, sprites).hit(p, slop))
-        .map(|(order, e)| (order, e.reference()))
+        .filter_map(|(order, e)| {
+            // A roof's outline is all that's drawn of it, so it's over
+            // everything but lights.
+            if let Element::Roof(r) = &e
+                && near_outline(r, p, slop)
+            {
+                return Some(((i32::MAX, 0, order.2), e.reference()));
+            }
+            let hit = Shape::of(&e, cell_size, sprites).hit(p, slop);
+            hit.then(|| (order, e.reference()))
+        })
         .collect();
     found.sort_by_key(|&(order, _)| std::cmp::Reverse(order));
     found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Whether `p` is within `slop` of the outline of `r` or of a hole in it.
+fn near_outline(r: &Roof, p: Vec2, slop: f32) -> bool {
+    std::iter::once(&r.outline).chain(&r.holes).any(|ring| {
+        let ends = ring.iter().zip(ring.iter().cycle().skip(1));
+        ends.into_iter()
+            .any(|(&a, &b)| geom::distance_to_segment(p, a, b) <= slop)
+    })
 }
 
 /// Elements fully inside the box from `a` to `b`.

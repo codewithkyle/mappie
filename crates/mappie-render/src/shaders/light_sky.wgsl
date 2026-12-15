@@ -21,6 +21,8 @@
 @group(0) @binding(3) var out_tex: texture_storage_2d<rgba16float, write>;
 /// The heights and their max-mips (light_mip.wgsl's `max_main`).
 @group(0) @binding(4) var height_mips: texture_2d<f32>;
+/// What's over the level (light_overhead.wgsl).
+@group(0) @binding(5) var overhead: texture_2d<f32>;
 
 const TAU: f32 = 6.28318530718;
 const DIRECTIONS: u32 = 16u;
@@ -47,6 +49,7 @@ fn heights(@builtin(global_invocation_id) id: vec3<u32>) {
     } else if grid.low_count > 0u {
         h = low_top(p);
     }
+    h = max(h, overhead_at(p).top);
     textureStore(out_tex, id.xy, vec4(h, 0.0, 0.0, 1.0));
 }
 
@@ -89,7 +92,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // One spot per 2x2 texels, at their middle.
     let p = vec2<f32>(id.xy * 2u) + 1.0;
     var z = 0.0;
-    let top = tallest();
+    let top = max(tallest(), grid.overhead_top);
     if grid.low_count > 0u {
         z = low_top(p);
     }

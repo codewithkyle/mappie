@@ -5,11 +5,12 @@ use eframe::egui;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Element, Kind};
 use mappie_doc::{
-    BlockedSide, Blocks, Color, Glow, Height, Layer, Lighting, PathShadow, PortalKind, ShadowSide,
-    Transform,
+    BlockedSide, Blocks, Color, Glow, Height, Layer, Lighting, PathShadow, PortalKind, Roof,
+    RoofKind, ShadowSide, Transform,
 };
 
 use crate::objects::layer_ui;
+use crate::roofs;
 use crate::theme;
 
 /// An edited copy of the element, the undo label, and whether it continues
@@ -62,10 +63,14 @@ pub fn ui(
     layers: &[Layer],
     water: bool,
 ) -> Option<Edited> {
+    // Its rows are the same for one as for several ([`roof_rows`]).
+    if e.kind() == Kind::Roof {
+        return None;
+    }
     let mut out = e.clone();
     let mut n = Notes::default();
 
-    let texture = match e {
+    let texture: &str = match e {
         Element::Tiles(t) => &t.tileset,
         Element::Pattern(p) => &p.texture,
         Element::Path(p) => &p.texture,
@@ -73,6 +78,7 @@ pub fn ui(
         Element::Wall(w) => &w.texture,
         Element::Portal(p) => &p.texture,
         Element::Light(l) => &l.texture,
+        Element::Roof(r) => r.kind.name(),
     };
     let file = texture.rsplit('/').next().unwrap_or(texture);
     let name = file
@@ -147,7 +153,7 @@ pub fn ui(
                 ui.end_row();
             }
             // What a wall blocks is with the rest that folds away.
-            Element::Wall(_) => {}
+            Element::Wall(_) | Element::Roof(_) => {}
             Element::Portal(p) => {
                 // Ones in walls go where their wall says; drag to slide them.
                 if p.wall.is_none() {
@@ -298,6 +304,32 @@ pub fn height_ui(
     wall_height: f32,
     label: egui::Id,
 ) -> Option<(Height, bool)> {
+    let about = format!(
+        "How tall it is. Full is as tall as the walls ({wall_height} \
+         cells, Map › Lighting) and blocks light completely, as \
+         walls do. Lower, its shadows end, shorter the lower it is \
+         and the higher the light, and bounced light passes over \
+         it. Taller, it stands over the walls, in the way of the sun \
+         and of lights hung above the walls."
+    );
+    let off = "Only for what blocks light both ways: set Blocks to Light \
+               and vision, and Direction to Both ways.";
+    height_row(ui, id, current, usable, wall_height, label, &about, off)
+}
+
+/// [`height_ui`] saying `about` when it's pointed at, or `off` when it
+/// isn't usable.
+#[allow(clippy::too_many_arguments)]
+pub fn height_row(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: Option<Height>,
+    usable: bool,
+    wall_height: f32,
+    label: egui::Id,
+    about: &str,
+    off: &str,
+) -> Option<(Height, bool)> {
     let mut chosen = None;
     ui.add_enabled_ui(usable, |ui| {
         ui.horizontal(|ui| {
@@ -314,18 +346,8 @@ pub fn height_ui(
                 let r = ui
                     .add(drag)
                     .labelled_by(label)
-                    .on_hover_text(format!(
-                        "How tall it is. Full is as tall as the walls ({wall_height} \
-                         cells, Map › Lighting) and blocks light completely, as \
-                         walls do. Lower, its shadows end, shorter the lower it is \
-                         and the higher the light, and bounced light passes over \
-                         it. Taller, it stands over the walls, in the way of the sun \
-                         and of lights hung above the walls."
-                    ))
-                    .on_disabled_hover_text(
-                        "Only for what blocks light both ways: set Blocks to Light \
-                         and vision, and Direction to Both ways.",
-                    );
+                    .on_hover_text(about)
+                    .on_disabled_hover_text(off);
                 if r.changed() {
                     chosen = Some((Height::cells_tall(value), r.dragged() && !r.drag_started()));
                 }
@@ -344,6 +366,47 @@ pub fn height_ui(
         });
     });
     chosen
+}
+
+/// What roofs and openings have to set, for `group`, if it's only those.
+/// What they don't agree on shows as mixed, and changing it sets it for
+/// all. Returns the edited copies, the undo label and whether to fold it
+/// into the last step.
+pub fn roof_rows(
+    ui: &mut egui::Ui,
+    group: &[Element],
+    wall_height: f32,
+) -> Option<(Vec<Element>, &'static str, bool)> {
+    let mut roofs: Vec<Roof> = group
+        .iter()
+        .map(|e| match e {
+            Element::Roof(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let first = roofs.first()?.clone();
+    let mut edit = None;
+    theme::form(ui, "roof inspector", |ui| {
+        ui.label("Kind");
+        let same = roofs.iter().all(|r| r.kind == first.kind);
+        if let Some(kind) = roofs::kind_ui(ui, same.then_some(first.kind)) {
+            roofs.iter_mut().for_each(|r| r.kind = kind);
+            edit = Some((roofs::UNDO_KIND, false));
+        }
+        ui.end_row();
+        let label = ui.label("Height");
+        let same = roofs.iter().all(|r| r.height == first.height);
+        let usable = roofs.iter().any(|r| r.kind == RoofKind::Roof);
+        let height = same.then_some(first.height);
+        let chosen = roofs::height_ui(ui, "height", height, usable, wall_height, label.id);
+        if let Some((height, merge)) = chosen {
+            roofs.iter_mut().for_each(|r| r.height = height);
+            edit = Some((roofs::UNDO_HEIGHT, merge));
+        }
+        ui.end_row();
+    });
+    let (label, merge) = edit?;
+    Some((roofs.into_iter().map(Element::Roof).collect(), label, merge))
 }
 
 /// The undo label for changing how high a light hangs.
@@ -519,7 +582,7 @@ impl Toggle {
         match kind {
             Kind::Object => &[Toggle::Flipped, Toggle::Shadow, Toggle::InWater],
             Kind::Portal => &[Toggle::Closed],
-            Kind::Path | Kind::Wall | Kind::Tiles | Kind::Pattern | Kind::Light => &[],
+            Kind::Path | Kind::Wall | Kind::Tiles | Kind::Pattern | Kind::Light | Kind::Roof => &[],
         }
     }
 

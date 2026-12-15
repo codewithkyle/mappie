@@ -21,7 +21,7 @@ use crate::points::{angle, segment};
 use crate::tiles::{Contour, area, contour, point};
 use crate::{AssetPath, Blocks, Color, ElementId, Level, Portal, Tiles, Wall, WallAttachment};
 
-type Shapes = Vec<Vec<Contour>>;
+pub(crate) type Shapes = Vec<Vec<Contour>>;
 
 /// Overlaps smaller than this (in square world units) don't count.
 const MIN_AREA: f64 = 1.0;
@@ -345,8 +345,13 @@ fn rings(shapes: &Shapes) -> impl Iterator<Item = Vec<Vec2>> {
 }
 
 fn tiles_shape(t: &Tiles) -> Shapes {
-    let rings = std::iter::once(&t.outline).chain(&t.holes);
-    simplify(rings.map(|r| contour(r)).collect(), FillRule::EvenOdd)
+    holed(&t.outline, &t.holes)
+}
+
+/// The area inside `outline` but outside `holes`.
+pub(crate) fn holed(outline: &[Vec2], holes: &[Vec<Vec2>]) -> Shapes {
+    let rings = std::iter::once(outline).chain(holes.iter().map(Vec::as_slice));
+    simplify(rings.map(contour).collect(), FillRule::EvenOdd)
 }
 
 /// The area a closed wall goes around; nothing for wall lines.
@@ -359,15 +364,15 @@ fn wall_shape(w: &Wall) -> Shapes {
 
 /// Cleans up self-crossings and puts contours in the overlay's winding,
 /// so later operations can combine shapes with the non-zero rule.
-fn simplify(contours: Vec<Contour>, rule: FillRule) -> Shapes {
+pub(crate) fn simplify(contours: Vec<Contour>, rule: FillRule) -> Shapes {
     contours.simplify_shape(rule)
 }
 
-fn union(a: &Shapes, b: &Shapes) -> Shapes {
+pub(crate) fn union(a: &Shapes, b: &Shapes) -> Shapes {
     a.overlay(b, OverlayRule::Union, FillRule::NonZero)
 }
 
-fn difference(a: &Shapes, b: &Shapes) -> Shapes {
+pub(crate) fn difference(a: &Shapes, b: &Shapes) -> Shapes {
     a.overlay(b, OverlayRule::Difference, FillRule::NonZero)
 }
 

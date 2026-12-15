@@ -15,10 +15,12 @@ mod color;
 pub mod edit;
 pub mod geom;
 mod import;
+pub mod levels;
 pub mod look;
 pub mod points;
 pub mod portals;
 pub mod resize;
+pub mod roofs;
 pub mod rooms;
 pub mod smoke;
 pub mod sun;
@@ -206,6 +208,12 @@ pub struct PackRef {
 pub struct Level {
     pub id: i32,
     pub name: String,
+    /// How high its floor is above the ground, in cells; below 0 for a
+    /// cellar. A level covers and shades only the ones lower than it, and
+    /// levels at the same height never affect each other: they're
+    /// alternates, like a map by day and by night ([`levels`]).
+    #[serde(skip_serializing_if = "levels::on_ground")]
+    pub elevation: f32,
     pub ambient_light: Color,
     pub layers: Vec<Layer>,
     pub terrain: Option<Terrain>,
@@ -224,6 +232,9 @@ pub struct Level {
     pub paths: Vec<PathElement>,
     pub objects: Vec<Object>,
     pub lights: Vec<Light>,
+    /// Roofs and openings drawn by hand. They only change the lighting.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub roofs: Vec<Roof>,
     /// Sunlight on this level.
     #[serde(skip_serializing_if = "Sun::is_default")]
     pub sun: Sun,
@@ -465,6 +476,46 @@ pub struct Wall {
     /// Which side its blocking stops.
     #[serde(default, skip_serializing_if = "BlockedSide::is_both")]
     pub blocked_side: BlockedSide,
+}
+
+/// A drawn area that covers what's under it from the sky, or uncovers it.
+/// What walls close in and cave floors are covered without one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Roof {
+    pub id: ElementId,
+    /// World-space polygon.
+    pub outline: Vec<Vec2>,
+    /// World-space polygons cut out of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<Vec2>>,
+    #[serde(default)]
+    pub kind: RoofKind,
+    /// How high a roof is over the level's floor. Openings go through the
+    /// level's roof however high it is.
+    #[serde(default, skip_serializing_if = "Height::is_full")]
+    pub height: Height,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoofKind {
+    /// Covers what's under it: a porch, a carport, a market stall.
+    #[default]
+    Roof,
+    /// Leaves what's under it open to the sky: a skylight, a courtyard, a
+    /// stairwell. It wins over everything else that covers its own level.
+    Opening,
+}
+
+impl RoofKind {
+    pub const ALL: [RoofKind; 2] = [RoofKind::Roof, RoofKind::Opening];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Roof => "Roof",
+            Self::Opening => "Opening",
+        }
+    }
 }
 
 /// What a wall, path, object or cave stops. Mappie's lighting only knows
@@ -1006,7 +1057,13 @@ impl Document {
             notes.push("The map had no levels, so it was given an empty one.".to_owned());
         }
         let grid = &self.grid;
+        let mut ids = BTreeSet::new();
         for level in &mut self.levels {
+            // What's showing is followed by its id as levels come and go.
+            while !ids.insert(level.id) {
+                level.id = ids.last().map_or(0, |&id: &i32| id.wrapping_add(1));
+            }
+            level.elevation = levels::within_reach(level.elevation);
             let name = &level.name;
             if let Some(t) = &mut level.terrain
                 && !t.fits(grid)

@@ -27,6 +27,8 @@ pub struct Settings {
     /// Water's ripples move and smoke drifts. Off, the map is only redrawn when something
     /// changes.
     pub moving_water: bool,
+    /// The level below the one being edited doesn't show faintly.
+    pub hide_below: bool,
     /// The export dialog's choices last time.
     pub export: crate::export::Settings,
     /// How big the asset browsers' cells are, if they've been resized.
@@ -149,6 +151,7 @@ mod tests {
             recent: vec!["/maps/a.mappie".into()],
             prefab_folder: Some("/prefabs".into()),
             moving_water: true,
+            hide_below: true,
             export: crate::export::Settings {
                 pixels_per_cell: 70,
                 format: crate::export::Format::Vtt,

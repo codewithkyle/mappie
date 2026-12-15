@@ -735,7 +735,7 @@ impl ObjectTool {
 
     /// Takes back everything the drag has scattered.
     fn abandon(&mut self, t: &mut Target) -> Changed {
-        let Some(edit) = self.stroke.take().and_then(|s| s.edit) else {
+        let Some(mut edit) = self.stroke.take().and_then(|s| s.edit) else {
             return Changed::default();
         };
         edit.undo(t.doc);

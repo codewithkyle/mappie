@@ -52,6 +52,17 @@ impl Headless {
             .load_level(&self.device, &self.queue, doc, level, assets)
     }
 
+    /// [`Renderer::load_below`]
+    pub fn load_below(
+        &mut self,
+        doc: &Document,
+        level: usize,
+        assets: &AssetLibrary,
+    ) -> Vec<(String, String)> {
+        self.renderer
+            .load_below(&self.device, &self.queue, doc, level, assets)
+    }
+
     /// Relights the loaded level and waits for the GPU to finish, e.g. to
     /// time it.
     pub fn relight(&mut self, doc: &Document, level: usize, assets: &AssetLibrary) {
