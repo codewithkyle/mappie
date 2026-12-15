@@ -32,19 +32,20 @@ pub struct Asset {
 
 /// The textures the loaded packs provide for each tool, by name.
 pub struct LineAssets {
+    /// The floor tilesets alone: what the tools start with, and cave floors.
     pub tilesets: Vec<Asset>,
     pub walls: Vec<Asset>,
     pub paths: Vec<Asset>,
-    /// What the pattern tool fills with: the packs' patterns and the floor
-    /// tilesets together.
-    pub patterns: Vec<Asset>,
+    /// What a room's floor or a pattern is filled with: the packs' patterns
+    /// and the floor tilesets together.
+    pub fills: Vec<Asset>,
 }
 
 /// The floor tilesets, wall textures, path textures and patterns the loaded
 /// packs provide, by name.
 pub fn line_assets(lib: &AssetLibrary) -> LineAssets {
     let (mut tilesets, mut walls, mut paths) = (Vec::new(), Vec::new(), Vec::new());
-    let mut patterns = Vec::new();
+    let mut fills = Vec::new();
     for (path, pack) in lib.textures() {
         let pack = &lib.packs()[pack];
         let file = path.rsplit('/').next().unwrap_or(path);
@@ -62,22 +63,22 @@ pub fn line_assets(lib: &AssetLibrary) -> LineAssets {
         } else if path.contains("/textures/paths/") {
             paths.push(asset());
         } else if path.contains("/textures/patterns/") {
-            patterns.push(asset());
+            fills.push(asset());
         }
     }
-    patterns.extend(tilesets.iter().map(|a| Asset {
+    fills.extend(tilesets.iter().map(|a| Asset {
         path: a.path.clone(),
         name: a.name.clone(),
         pack: a.pack.clone(),
     }));
-    for list in [&mut tilesets, &mut walls, &mut paths, &mut patterns] {
+    for list in [&mut tilesets, &mut walls, &mut paths, &mut fills] {
         list.sort_by(|a, b| (&a.name, &a.pack).cmp(&(&b.name, &b.pack)));
     }
     LineAssets {
         tilesets,
         walls,
         paths,
-        patterns,
+        fills,
     }
 }
 
@@ -133,7 +134,7 @@ impl RoomTool {
     }
 
     /// Picks what to build with when nothing's chosen yet: more of the
-    /// level's last room, or else the first of each.
+    /// level's last room, or else the first floor tiles and the first wall.
     pub fn choose_defaults(&mut self, level: &Level, tilesets: &[Asset], walls: &[Asset]) {
         let last = rooms::last_style(level);
         if self.tileset.is_empty() {
@@ -167,7 +168,7 @@ impl RoomTool {
     pub fn assets_ui(
         &mut self,
         ui: &mut egui::Ui,
-        tilesets: &[Asset],
+        floors: &[Asset],
         walls: &[Asset],
         thumbs: &mut Thumbnails,
     ) {
@@ -177,7 +178,7 @@ impl RoomTool {
             ui,
             "tilesets",
             &mut self.tileset_query,
-            tilesets,
+            floors,
             &mut self.tileset,
             Form::Thumb,
             thumbs,

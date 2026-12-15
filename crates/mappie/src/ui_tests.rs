@@ -2870,7 +2870,7 @@ fn only_floors_walls_or_paths_offer_a_change_of_art() {
 #[test]
 fn the_pattern_tool_offers_the_packs_patterns() {
     let Some(mut h) = harness() else { return };
-    let offered = &h.state().pattern_textures;
+    let offered = &h.state().fill_textures;
     let cobble = offered
         .iter()
         .find(|a| {
@@ -2913,7 +2913,7 @@ fn the_pattern_tool_offers_the_packs_patterns() {
     // Its artwork can be swapped for another pattern.
     let (name, other) = h
         .state()
-        .pattern_textures
+        .fill_textures
         .iter()
         .find(|a| a.path.ends_with("/Cobblestone_A_Slate.webp"))
         .map(|a| (a.name.clone(), a.path.clone()))
@@ -2925,6 +2925,58 @@ fn the_pattern_tool_offers_the_packs_patterns() {
     h.run_steps(3);
     assert_eq!(current_level(&h).patterns[before].texture, other);
     no_art_failed(&h);
+}
+
+#[test]
+fn the_room_tool_offers_the_packs_patterns_as_floors() {
+    let Some(mut h) = harness() else { return };
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    let carpet = h
+        .state()
+        .fill_textures
+        .iter()
+        .find(|a| a.path.contains("/textures/patterns/") && a.name.contains("Carpet"))
+        .map(|a| (a.name.clone(), a.path.clone()))
+        .expect("a pack's carpet pattern is offered");
+
+    key(&mut h, Modifiers::NONE, Key::B);
+    h.run_steps(2);
+    let start = h.state().room.tileset.clone();
+    assert!(
+        start.contains("/tilesets/simple/"),
+        "the tool still starts with floor tiles, not {start}"
+    );
+    h.state_mut().room.set_queries(&carpet.0, "");
+    h.run_steps(3);
+    h.get_by_label(&carpet.0).click();
+    h.run_steps(3);
+    assert_eq!(h.state().room.tileset, carpet.1);
+
+    let (_, at_a) = around_middle(&h, Vec2::new(-3.0, -2.0));
+    let (_, at_b) = around_middle(&h, Vec2::new(3.0, 2.0));
+    drag(&mut h, at_a, at_b);
+    let level = current_level(&h);
+    assert_eq!(level.tiles.len(), 1);
+    assert_eq!(level.tiles[0].tileset, carpet.1);
+    assert!(level.tiles[0].wall.is_some(), "with its wall");
+    h.state_mut().room.set_queries("", "");
+    h.state_mut().viewport.zoom_by(3.0);
+    h.run_steps(30);
+    shot(&mut h, "room-carpet");
+    no_art_failed(&h);
+
+    // A floor's artwork can be swapped for a pattern too, and back to tiles.
+    let stone = &h.state().tilesets[0];
+    let stone = (stone.name.clone(), stone.path.clone());
+    select_kind(&mut h, Kind::Tiles);
+    open_art_menu(&mut h);
+    h.state_mut().art_query = stone.0.clone();
+    h.run_steps(3);
+    h.get_by_label(&stone.0).click();
+    h.run_steps(3);
+    assert_eq!(current_level(&h).tiles[0].tileset, stone.1);
 }
 
 #[test]

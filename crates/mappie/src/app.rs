@@ -101,12 +101,15 @@ pub struct App {
     /// What was last copied, for the Edit menu's Paste (egui can't read the
     /// system clipboard when asked).
     pub(crate) clip_text: Option<String>,
-    /// Floor tilesets, wall textures, path textures and patterns the tools
-    /// offer.
+    /// The floor tilesets alone, which the room and pattern tools start
+    /// with.
     pub(crate) tilesets: Vec<Asset>,
+    /// Wall and path textures the tools offer.
     pub(crate) wall_textures: Vec<Asset>,
     pub(crate) path_textures: Vec<Asset>,
-    pub(crate) pattern_textures: Vec<Asset>,
+    /// What floors and patterns are filled with: the packs' patterns and
+    /// the floor tilesets, in one list.
+    pub(crate) fill_textures: Vec<Asset>,
     /// Cave floors and walls the cave tool offers.
     pub(crate) cave_floors: Vec<Asset>,
     pub(crate) cave_walls: Vec<Asset>,
@@ -394,7 +397,7 @@ impl App {
             tilesets,
             walls: wall_textures,
             paths: path_textures,
-            patterns: pattern_textures,
+            fills: fill_textures,
             cave_floors,
             cave_walls,
         } = packs::load(&wanted);
@@ -447,7 +450,7 @@ impl App {
             tilesets,
             wall_textures,
             path_textures,
-            pattern_textures,
+            fill_textures,
             cave_floors,
             cave_walls,
             art_query: String::new(),
@@ -1119,7 +1122,7 @@ impl App {
         self.tilesets = library.tilesets;
         self.wall_textures = library.walls;
         self.path_textures = library.paths;
-        self.pattern_textures = library.patterns;
+        self.fill_textures = library.fills;
         self.cave_floors = library.cave_floors;
         self.cave_walls = library.cave_walls;
         self.thumbs = Thumbnails::new(self.assets.clone(), ctx.clone());
@@ -1255,7 +1258,7 @@ impl eframe::App for App {
                 if self.tool == Tool::Pattern {
                     let level = &open.doc.levels[self.level];
                     self.patterns
-                        .choose_defaults(level, &self.pattern_textures, &self.tilesets);
+                        .choose_defaults(level, &self.fill_textures, &self.tilesets);
                 }
                 if self.tool == Tool::Cave {
                     self.caves

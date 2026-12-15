@@ -331,12 +331,16 @@ impl App {
         match self.tool {
             Tool::Select => {}
             Tool::Room => {
-                self.room
-                    .assets_ui(ui, &self.tilesets, &self.wall_textures, &mut self.thumbs);
+                self.room.assets_ui(
+                    ui,
+                    &self.fill_textures,
+                    &self.wall_textures,
+                    &mut self.thumbs,
+                );
             }
             Tool::Pattern => {
                 self.patterns
-                    .assets_ui(ui, &self.pattern_textures, &mut self.thumbs);
+                    .assets_ui(ui, &self.fill_textures, &mut self.thumbs);
             }
             Tool::Wall => {
                 self.walls
@@ -535,8 +539,7 @@ impl App {
         // Floors, patterns, walls or paths, all of one kind, can have their art
         // swapped.
         let art_list = match selected.first().map(Element::kind) {
-            Some(Kind::Tiles) => Some((&self.tilesets, Form::Thumb)),
-            Some(Kind::Pattern) => Some((&self.pattern_textures, Form::Thumb)),
+            Some(Kind::Tiles | Kind::Pattern) => Some((&self.fill_textures, Form::Thumb)),
             Some(Kind::Wall) => Some((&self.wall_textures, Form::Strip)),
             Some(Kind::Path) => Some((&self.path_textures, Form::Strip)),
             _ => None,
