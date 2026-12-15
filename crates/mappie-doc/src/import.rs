@@ -375,6 +375,7 @@ impl Importer {
                 .objects
                 .iter()
                 .map(|o| Object {
+                    in_water: false,
                     glow: Default::default(),
                     id: self.id(&o.node_id),
                     transform: transform(o.position, o.rotation, o.scale),

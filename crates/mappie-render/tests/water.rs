@@ -62,6 +62,7 @@ fn map() -> Document {
 
 fn object(id: u64, at: Vec2, layer: i32) -> Object {
     Object {
+        in_water: false,
         glow: Default::default(),
         id,
         transform: Transform {
@@ -432,4 +433,88 @@ fn pieces_of_a_big_picture_match_where_water_bends_across_them() {
         }
     }
     assert!(most <= 12.0, "{most}");
+}
+
+#[test]
+fn water_stops_at_what_stands_in_it_and_foams_around_it() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut doc = map();
+    doc.water_effects = NO_EFFECTS;
+    let level = &mut doc.levels[0];
+    level.water.as_mut().unwrap().wet_edge = false;
+    // A sunken crate half a cell wide, one over the water, and one ashore.
+    level.objects.push(object(2, cells(4.0, 4.0), -100));
+    level.objects.push(object(3, cells(8.0, 4.0), 100));
+    level.objects.push(object(4, cells(6.0, 7.2), 100));
+    let without = render(&mut gpu, &doc, false, "standing-without");
+    for o in &mut doc.levels[0].objects {
+        o.in_water = true;
+    }
+    let with = render(&mut gpu, &doc, false, "standing");
+
+    // The sunken crate now stands clear of the water: in its middle it
+    // looks as it would on dry ground.
+    let mut dry = doc.clone();
+    dry.levels[0].water = None;
+    let dry = render(&mut gpu, &dry, false, "standing-dry");
+    let crate_at = |img: &RgbaImage| color(img, cells(4.0, 4.0));
+    let (tinted, clear, plain) = (crate_at(&without), crate_at(&with), crate_at(&dry));
+    assert!(difference(tinted, plain) > 30.0, "{tinted:?} {plain:?}");
+    assert!(difference(clear, plain) < 3.0, "{clear:?} {plain:?}");
+
+    // Beside each there's foam, so it's brighter than the water was.
+    let beside = |img: &RgbaImage, x: f32| {
+        let around = [(-0.3, 0.0), (0.3, 0.0), (0.0, -0.3), (0.0, 0.3)];
+        let sum: f32 = around
+            .iter()
+            .map(|(dx, dy)| brightness(color(img, cells(x + dx, 4.0 + dy))))
+            .sum();
+        sum / 4.0
+    };
+    for x in [4.0, 8.0] {
+        let (before, after) = (beside(&without, x), beside(&with, x));
+        assert!(after > before + 10.0, "{x}: {before} {after}");
+    }
+
+    // Further off nothing changes, not even where the distances kept
+    // around each of them end; nor does anything ashore.
+    for (min, max) in [
+        (Vec2::new(0.0, 0.0), Vec2::new(2.7, 8.0)),
+        (Vec2::new(5.3, 0.0), Vec2::new(6.7, 8.0)),
+        (Vec2::new(9.3, 0.0), Vec2::new(12.0, 8.0)),
+        (Vec2::new(0.0, 0.0), Vec2::new(12.0, 2.7)),
+        (Vec2::new(0.0, 5.3), Vec2::new(12.0, 8.0)),
+    ] {
+        let (most, _) = differences(&without, &with, min, max);
+        assert!(most <= 1.0, "{min} {max}: {most}");
+    }
+}
+
+#[test]
+fn foam_and_rings_follow_the_water_and_its_settings() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut doc = map();
+    doc.water_effects = NO_EFFECTS;
+    doc.levels[0].objects.push(object(3, cells(6.0, 4.0), 100));
+    let around = (Vec2::new(4.6, 2.6), Vec2::new(7.4, 5.4));
+    let mut change = |doc: &Document, name: &str| {
+        let mut doc = doc.clone();
+        let without = render(&mut gpu, &doc, false, &format!("{name}-without"));
+        doc.levels[0].objects[0].in_water = true;
+        let with = render(&mut gpu, &doc, false, name);
+        differences(&without, &with, around.0, around.1).1
+    };
+    let both = change(&doc, "standing-both");
+    doc.levels[0].water.as_mut().unwrap().foam = false;
+    let rings = change(&doc, "standing-rings");
+    doc.levels[0].water.as_mut().unwrap().ripples = 0.0;
+    let shallows = change(&doc, "standing-shallows");
+    assert!(
+        both > rings && rings > shallows,
+        "{both} {rings} {shallows}"
+    );
+    assert!(shallows > 0.0);
+    // Without water there's nothing to stand in.
+    doc.levels[0].water = None;
+    assert_eq!(change(&doc, "standing-nowhere"), 0.0);
 }

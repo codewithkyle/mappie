@@ -99,26 +99,8 @@ impl WaterGpu {
             .into_iter()
             .map(|d| f16_bits(d / spc))
             .collect();
-        let texture = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("water shore"),
-                size: wgpu::Extent3d {
-                    width: mask.width.max(1),
-                    height: mask.height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&distances),
-        );
-        let view = texture.create_view(&Default::default());
+        let size = glam::UVec2::new(mask.width, mask.height).max(glam::UVec2::ONE);
+        let view = distance_texture(device, queue, size, &distances);
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("water params"),
             contents: bytemuck::bytes_of(&Params::new(water)),
@@ -148,6 +130,39 @@ impl WaterGpu {
             samples_per_cell: mask.samples_per_cell.max(1),
         }
     }
+}
+
+/// What distances are kept in, on the GPU.
+pub(crate) const DISTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+
+/// A texture of distances, as half-precision floats ([`f16_bits`]).
+pub(crate) fn distance_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: glam::UVec2,
+    distances: &[u16],
+) -> wgpu::TextureView {
+    device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("distances"),
+                size: wgpu::Extent3d {
+                    width: size.x,
+                    height: size.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DISTANCE_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(distances),
+        )
+        .create_view(&Default::default())
 }
 
 /// `x` as a half-precision float, for values well within its range

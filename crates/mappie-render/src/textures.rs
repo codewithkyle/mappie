@@ -272,6 +272,10 @@ impl TextureCache {
 /// `f` of each item, on every core, in order. Nothing to do starts no
 /// threads, so asking for what's already loaded costs next to nothing.
 pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    // Even asking how many cores there are takes a while.
+    if items.is_empty() {
+        return Vec::new();
+    }
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(items.len()));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());

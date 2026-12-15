@@ -10,6 +10,7 @@ pub mod headless;
 pub mod lighting;
 pub mod mesh;
 mod smoke;
+mod standing;
 pub mod terrain;
 pub mod textures;
 pub mod vtt;
@@ -28,10 +29,11 @@ use bloom::{Bloom, BloomKey};
 use lighting::{Baked, LightBaker, LightGrid, WaterLight};
 use mesh::{Batch, SceneMesh, Vertex};
 use smoke::SmokeGpu;
+use standing::{NOWHERE, Outlines, Standing};
 use terrain::LayerCache;
 pub use textures::AlphaMask;
 use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
-use water::{EffectParams, WaterGpu};
+use water::{DISTANCE_FORMAT, EffectParams, WaterGpu};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// What glows, drawn alongside the map (`MapOut` in common.wgsl).
@@ -259,6 +261,8 @@ struct LevelArt {
     /// is from the shore takes long enough to notice on a big map, and
     /// most rebuilds (an object being dragged, say) leave the water alone.
     water: Option<(mappie_doc::Water, WaterGpu)>,
+    /// The objects standing in the water, if any.
+    standing: Option<Standing>,
     /// Everything over the water.
     mesh: GpuMesh,
     /// Smoke, over all of that.
@@ -281,6 +285,7 @@ impl LevelArt {
             cave: None,
             under: GpuMesh::new(device, SceneMesh::default()),
             water: None,
+            standing: None,
             mesh: GpuMesh::new(device, SceneMesh::default()),
             smoke: None,
         }
@@ -308,6 +313,9 @@ struct Offscreen {
     /// What's drawn under the level's water, and what glows there, for the
     /// water to show bent. Made when there's some.
     beneath: Option<[wgpu::TextureView; 2]>,
+    /// How far everything is from the objects standing in the water, and
+    /// what water reads it through. Made when there are some.
+    standing: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     /// How much of it is smoke ([`SMOKE_FORMAT`]). Made when there's some.
     smoke: Option<wgpu::TextureView>,
 }
@@ -331,6 +339,12 @@ pub struct Renderer {
     /// lights it.
     effects_layout: wgpu::BindGroupLayout,
     effects_params: wgpu::Buffer,
+    /// Draws how far everything is from what stands in the water.
+    standing_pipeline: wgpu::RenderPipeline,
+    standing_layout: wgpu::BindGroupLayout,
+    /// For water that nothing stands in.
+    nothing_standing: wgpu::BindGroup,
+    outlines: Outlines,
     /// Binds the same things as `water_layout`.
     smoke_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -541,10 +555,40 @@ impl Renderer {
             ],
         });
         let water_shader = shader("water", include_str!("shaders/water.wgsl"));
+        let standing_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("distance from what stands in water"),
+            entries: &[texture_entry(0)],
+        });
+        let far = [water::f16_bits(NOWHERE)];
+        let far = water::distance_texture(device, queue, UVec2::ONE, &far);
+        let nothing_standing = standing_group(device, &standing_layout, &far);
+        // The nearest of them wins.
+        let keep_least = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Min,
+        };
+        let standing_pipeline = pipeline(
+            device,
+            "distance from what stands in water",
+            &[&globals_layout, &textures.layout],
+            &shader("standing", include_str!("shaders/standing.wgsl")),
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<standing::Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &standing::Vertex::ATTRIBUTES,
+            })],
+            ("vs_standing", "fs_standing"),
+            &[DISTANCE_FORMAT],
+            Some(wgpu::BlendState {
+                color: keep_least,
+                alpha: keep_least,
+            }),
+        );
         let water_bake_pipeline = pipeline(
             device,
             "water for bouncing light",
-            &[&globals_layout, &water_layout],
+            &[&globals_layout, &water_layout, &standing_layout],
             &water_shader,
             &[],
             ("vs_map", "fs_bake"),
@@ -575,7 +619,12 @@ impl Renderer {
         let water_pipeline = pipeline(
             device,
             "water",
-            &[&globals_layout, &water_layout, &effects_layout],
+            &[
+                &globals_layout,
+                &water_layout,
+                &standing_layout,
+                &effects_layout,
+            ],
             &water_shader,
             &[],
             ("vs_map", "fs_water"),
@@ -678,6 +727,10 @@ impl Renderer {
             water_layout,
             effects_layout,
             effects_params,
+            standing_pipeline,
+            standing_layout,
+            nothing_standing,
+            outlines: Outlines::default(),
             smoke_pipeline,
             grid_pipeline,
             blit_pipeline,
@@ -714,6 +767,7 @@ impl Renderer {
     /// afterwards.
     pub fn forget_textures(&mut self) {
         self.textures.clear();
+        self.outlines.clear();
         self.terrain_layers.clear();
         self.baker.forget_textures();
     }
@@ -968,6 +1022,10 @@ impl Renderer {
                 (w.clone(), gpu)
             });
         }
+        art.standing = water.and_then(|w| {
+            let (outlines, textures) = (&mut self.outlines, &self.textures);
+            outlines.standing(device, queue, textures, &level.objects, w, cell)
+        });
         let smoke = level
             .smoke
             .as_ref()
@@ -1089,6 +1147,7 @@ impl Renderer {
                 view: target("map offscreen", OFFSCREEN_FORMAT),
                 glow: target("map glow", GLOW_FORMAT),
                 beneath: None,
+                standing: None,
                 smoke: None,
             });
         }
@@ -1104,6 +1163,15 @@ impl Renderer {
                 target("under water", OFFSCREEN_FORMAT),
                 target("glow under water", GLOW_FORMAT),
             ]);
+        }
+        let stands = self
+            .scene
+            .as_ref()
+            .is_some_and(|s| s.art.standing.is_some());
+        if stands && offscreen.standing.is_none() {
+            let view = map_target(device, viewport_px, "standing in water", DISTANCE_FORMAT);
+            let group = standing_group(device, &self.standing_layout, &view);
+            offscreen.standing = Some((view, group));
         }
         let offscreen = self.offscreen.as_ref().unwrap();
 
@@ -1225,6 +1293,13 @@ impl Renderer {
             })
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let standing = match (&self.scene, &offscreen.standing) {
+            (Some(scene), Some((view, group))) if scene.art.standing.is_some() => {
+                self.draw_standing(encoder, &self.globals_bind_group, view, &scene.art);
+                group
+            }
+            _ => &self.nothing_standing,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("map"),
             color_attachments: &[
@@ -1260,7 +1335,8 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
             pass.set_pipeline(&self.water_pipeline);
             pass.set_bind_group(1, &water.bind_group, &[]);
-            pass.set_bind_group(2, &group, &[]);
+            pass.set_bind_group(2, standing, &[]);
+            pass.set_bind_group(3, &group, &[]);
             pass.draw(0..6, 0..1);
         }
         self.draw_over(&mut pass, &scene.art);
@@ -1344,6 +1420,42 @@ impl Renderer {
                 },
             ],
         })
+    }
+
+    /// Draws how far everything is from what stands in the water into
+    /// `view`, as `globals` see it.
+    fn draw_standing(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        globals: &wgpu::BindGroup,
+        view: &wgpu::TextureView,
+        art: &LevelArt,
+    ) {
+        let Some(standing) = &art.standing else {
+            return;
+        };
+        let far = f64::from(NOWHERE);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("standing in water"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: far,
+                        g: far,
+                        b: far,
+                        a: far,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.standing_pipeline);
+        pass.set_bind_group(0, globals, &[]);
+        standing.draw(&mut pass);
     }
 
     /// Draws a level's ground and what else lies under its water. The
@@ -1465,6 +1577,16 @@ impl Renderer {
                 store: wgpu::StoreOp::Store,
             },
         };
+        let standing = scene.art.standing.as_ref().map(|_| {
+            let view = target("standing in water for lighting", DISTANCE_FORMAT);
+            self.draw_standing(
+                &mut encoder,
+                &self.bake_globals_bind_group,
+                &view,
+                &scene.art,
+            );
+            standing_group(device, &self.standing_layout, &view)
+        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting albedo"),
@@ -1479,6 +1601,8 @@ impl Renderer {
             if let Some((_, water)) = &scene.art.water {
                 pass.set_pipeline(&self.water_bake_pipeline);
                 pass.set_bind_group(1, &water.bind_group, &[]);
+                let standing = standing.as_ref().unwrap_or(&self.nothing_standing);
+                pass.set_bind_group(2, standing, &[]);
                 pass.draw(0..6, 0..1);
             }
             self.draw_over(&mut pass, &scene.art);
@@ -1564,6 +1688,22 @@ impl Renderer {
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// What water reads the distances in `view` from what stands in it through.
+fn standing_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("distance from what stands in water"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        }],
+    })
 }
 
 /// A texture over the view, to draw a part of the map's picture into.
@@ -1731,6 +1871,10 @@ mod shader_tests {
             (
                 "water",
                 format!("{common}\n{}", include_str!("shaders/water.wgsl")),
+            ),
+            (
+                "standing",
+                format!("{common}\n{}", include_str!("shaders/standing.wgsl")),
             ),
             (
                 "smoke",

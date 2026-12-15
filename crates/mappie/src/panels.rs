@@ -629,12 +629,13 @@ impl App {
         });
         let mut to_points = false;
         let layers = &open.doc.levels[self.level].layers;
+        let water = open.doc.levels[self.level].water.is_some();
         let edited = match selected.as_slice() {
             [] => {
                 ui.weak("Nothing yet. Click something on the map.");
                 None
             }
-            [one] => inspector::ui(ui, one, open.doc.grid.cell_size, layers)
+            [one] => inspector::ui(ui, one, open.doc.grid.cell_size, layers, water)
                 .map(|(e, label, merge)| (vec![e], label, merge)),
             many => {
                 let mut counts = BTreeMap::new();
@@ -642,7 +643,7 @@ impl App {
                     *counts.entry(e.kind()).or_insert(0) += 1;
                 }
                 ui.label(crate::resize::counted(&counts));
-                inspector::group_ui(ui, many, layers)
+                inspector::group_ui(ui, many, layers, water)
             }
         };
         // What's over what, among the same kind of thing on the same layer.

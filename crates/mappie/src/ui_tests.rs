@@ -2005,6 +2005,7 @@ fn the_map_grows_and_shrinks_on_any_side() {
     h.state_mut().create(crate::new_map::NewMap::default());
     h.run_steps(3);
     let object = |x: f32| mappie_doc::Object {
+        in_water: false,
         glow: Default::default(),
         id: x as u64 + 1000,
         transform: mappie_doc::Transform {
@@ -2945,6 +2946,7 @@ fn a_selection_is_arranged_and_moved_between_layers() {
     // Three things piled on one spot and a fourth far off, all on the
     // usual layer.
     let object = |id: u64, cell: f32, texture: String| mappie_doc::Object {
+        in_water: false,
         glow: Default::default(),
         id,
         transform: mappie_doc::Transform {
@@ -3437,6 +3439,56 @@ fn water_tool_paints_changes_its_look_and_undoes() {
     assert_eq!(water_of(&h).unwrap().area, water.area);
 }
 
+#[test]
+fn objects_stand_in_the_water_by_a_tick() {
+    use crate::inspector::{IN_WATER, IN_WATER_UNDO};
+    let Some(mut h) = harness() else { return };
+    let standing = |h: &Harness<App>| objects_of(h).iter().filter(|o| o.in_water).count();
+    let (object, at) = clickable_object(&h);
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [object]);
+    // Nothing to stand in, so nothing to ask.
+    assert!(h.query_by_label("Shadow").is_some());
+    assert!(h.query_by_label(IN_WATER).is_none());
+
+    key(&mut h, Modifiers::NONE, Key::H);
+    drag(&mut h, Pos2::new(560.0, 330.0), Pos2::new(820.0, 420.0));
+    key(&mut h, Modifiers::NONE, Key::V);
+    let one: Vec<ElementRef> = vec![object];
+    h.state_mut().doc.as_mut().unwrap().selection = one.into_iter().collect();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, IN_WATER).click();
+    h.run_steps(3);
+    assert_eq!(standing(&h), 1);
+    assert_eq!(undo_label(&h).as_deref(), Some(IN_WATER_UNDO));
+    shot(&mut h, "in-water");
+
+    // With many selected, one tick stands them all in it, as one step.
+    let all = select_kind(&mut h, Kind::Object);
+    h.get_by_role_and_label(Role::CheckBox, IN_WATER).click();
+    h.run_steps(3);
+    assert_eq!(standing(&h), all.len());
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(standing(&h), 1);
+
+    // New objects ask the same.
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    key(&mut h, Modifiers::NONE, Key::O);
+    h.run_steps(2);
+    assert!(!h.state().objects.in_water);
+    h.get_by_role_and_label(Role::CheckBox, IN_WATER).click();
+    h.run_steps(2);
+    assert!(h.state().objects.in_water);
+    let texture = objects_of(&h)[0].texture.clone();
+    h.state_mut().objects.chosen = Some(texture);
+    h.run_steps(2);
+    let before = objects_of(&h).len();
+    click(&mut h, Pos2::new(690.0, 375.0), Modifiers::NONE);
+    let objects = objects_of(&h);
+    assert_eq!(objects.len(), before + 1);
+    assert!(objects.last().unwrap().in_water);
+}
+
 fn smoke_of(h: &Harness<App>) -> Option<mappie_doc::Smoke> {
     current_level(h).smoke
 }
@@ -3682,6 +3734,7 @@ fn a_paste_asks_for_the_packs_it_needs() {
     h.run_steps(2);
 
     let object = |pack: &str| mappie_doc::Object {
+        in_water: false,
         glow: Default::default(),
         id: 1,
         transform: mappie_doc::Transform {
@@ -3988,6 +4041,7 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     ));
     level.ambient_light = mappie_doc::Color::rgba(40, 40, 50, 255);
     level.objects.push(mappie_doc::Object {
+        in_water: false,
         glow: Default::default(),
         id: object,
         transform: mappie_doc::Transform {
@@ -4177,6 +4231,7 @@ fn the_sun_is_set_on_the_global_page() {
     level.portals.clear();
     for (i, x) in [9.5_f32, 11.0].into_iter().enumerate() {
         level.objects.push(mappie_doc::Object {
+            in_water: false,
             glow: Default::default(),
             id: 2 + i as u64,
             transform: mappie_doc::Transform {
@@ -4417,6 +4472,7 @@ fn glow_is_set_on_objects_and_terrain_textures() {
     ));
     level.ambient_light = mappie_doc::Color::rgba(20, 20, 28, 255);
     level.objects.push(mappie_doc::Object {
+        in_water: false,
         id: 1,
         transform: mappie_doc::Transform {
             position: Vec2::new(5.0, 4.0) * cell,

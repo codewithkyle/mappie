@@ -12,6 +12,7 @@ use mappie_doc::{AssetPath, Layer, Level, Object, Transform};
 use mappie_render::mesh::WALL_LAYER;
 
 use crate::browser::{self, GAP};
+use crate::inspector::{IN_WATER, IN_WATER_HINT};
 use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
@@ -355,6 +356,8 @@ pub struct ObjectTool {
     pub mirror: bool,
     pub layer: i32,
     pub shadow: bool,
+    /// Whether it stands in the water, on levels that have some.
+    pub in_water: bool,
     /// Snap to half cells. Ctrl inverts it.
     pub snap: bool,
     pub variation: Variation,
@@ -386,6 +389,7 @@ impl Default for ObjectTool {
             mirror: false,
             layer: DEFAULT_LAYER,
             shadow: true,
+            in_water: false,
             snap: false,
             variation: Variation::default(),
             spacing: 1.0,
@@ -450,6 +454,10 @@ impl ObjectTool {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.shadow, "Shadow");
             ui.checkbox(&mut self.mirror, "Flipped");
+            if level.water.is_some() {
+                ui.checkbox(&mut self.in_water, IN_WATER)
+                    .on_hover_text(IN_WATER_HINT);
+            }
             ui.checkbox(&mut self.snap, "Snap")
                 .on_hover_text("Snap to half grid cells. Hold Ctrl to invert.");
         });
@@ -656,10 +664,12 @@ impl ObjectTool {
         self.variation.apply(base, self.roll)
     }
 
-    /// The next object, at `position`.
-    fn object(&self, texture: AssetPath, position: Vec2) -> Object {
+    /// The next object, at `position` on `level`.
+    fn object(&self, level: &Level, texture: AssetPath, position: Vec2) -> Object {
         let look = self.look();
         Object {
+            // Without water the choice isn't shown, so it doesn't count.
+            in_water: self.in_water && level.water.is_some(),
             glow: Default::default(),
             id: 0,
             transform: Transform {
@@ -692,7 +702,8 @@ impl ObjectTool {
             let on_map = p.cmpge(Vec2::ZERO).all() && p.cmple(map).all();
             let crowded = stroke.placed.iter().any(|(_, q)| q.distance(p) < gap);
             if on_map && !crowded {
-                let r = b.add(Element::Object(self.object(texture.clone(), p)));
+                let object = self.object(b.level(), texture.clone(), p);
+                let r = b.add(Element::Object(object));
                 stroke.placed.push((r, p));
                 self.roll = Roll::new();
             }
@@ -745,7 +756,8 @@ impl ObjectTool {
 
     fn place(&mut self, t: &mut Target, texture: AssetPath, position: Vec2) -> Changed {
         let mut b = EditBuilder::new(t.doc, t.level, "Place object");
-        let placed = b.add(Element::Object(self.object(texture, position)));
+        let object = self.object(b.level(), texture, position);
+        let placed = b.add(Element::Object(object));
         let edit = b.finish();
         self.roll = Roll::new();
         *t.selection = [placed].into_iter().collect();

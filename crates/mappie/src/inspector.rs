@@ -52,7 +52,15 @@ pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>
 /// which layer it's on. The rest folds away under them ([`more_ui`]).
 /// Positions and ranges are in grid cells; `layers` are its level's named
 /// layers.
-pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, layers: &[Layer]) -> Option<Edited> {
+///
+/// `water` is whether the level has any, for objects to stand in.
+pub fn ui(
+    ui: &mut egui::Ui,
+    e: &Element,
+    cell: f32,
+    layers: &[Layer],
+    water: bool,
+) -> Option<Edited> {
     let mut out = e.clone();
     let mut n = Notes::default();
 
@@ -119,6 +127,16 @@ pub fn ui(ui: &mut egui::Ui, e: &Element, cell: f32, layers: &[Layer]) -> Option
                 ui.label("Shadow");
                 n.note(ui.checkbox(&mut o.shadow, ""), "Edit shadow");
                 ui.end_row();
+                if water || o.in_water {
+                    let label = ui.label(IN_WATER).on_hover_text(IN_WATER_HINT);
+                    n.note(
+                        ui.checkbox(&mut o.in_water, "")
+                            .labelled_by(label.id)
+                            .on_hover_text(IN_WATER_HINT),
+                        IN_WATER_UNDO,
+                    );
+                    ui.end_row();
+                }
             }
             Element::Tiles(t) => {
                 ui.label("Tint");
@@ -474,11 +492,18 @@ fn blocks_of(e: &mut Element) -> Option<&mut Blocks> {
     }
 }
 
+/// The tick that stands objects in the level's water.
+pub const IN_WATER: &str = "In water";
+pub const IN_WATER_HINT: &str = "The water stops at its outline, with foam and ripples around it, \
+                                 as for a rock or a post. Leave it off for bridges and the like.";
+pub const IN_WATER_UNDO: &str = "Edit in water";
+
 /// An on/off setting that a group of elements can share.
 #[derive(Clone, Copy)]
 enum Toggle {
     Flipped,
     Shadow,
+    InWater,
     Closed,
 }
 
@@ -486,7 +511,7 @@ impl Toggle {
     /// The toggles elements of `kind` have, in inspector order.
     fn of(kind: Kind) -> &'static [Toggle] {
         match kind {
-            Kind::Object => &[Toggle::Flipped, Toggle::Shadow],
+            Kind::Object => &[Toggle::Flipped, Toggle::Shadow, Toggle::InWater],
             Kind::Portal => &[Toggle::Closed],
             Kind::Path | Kind::Wall | Kind::Tiles | Kind::Pattern | Kind::Light => &[],
         }
@@ -496,6 +521,7 @@ impl Toggle {
         match self {
             Toggle::Flipped => "Flipped",
             Toggle::Shadow => "Shadow",
+            Toggle::InWater => IN_WATER,
             Toggle::Closed => "Closed",
         }
     }
@@ -504,7 +530,15 @@ impl Toggle {
         match self {
             Toggle::Flipped => "Flip",
             Toggle::Shadow => "Edit shadow",
+            Toggle::InWater => IN_WATER_UNDO,
             Toggle::Closed => "Edit closed",
+        }
+    }
+
+    fn hint(self) -> Option<&'static str> {
+        match self {
+            Toggle::InWater => Some(IN_WATER_HINT),
+            Toggle::Flipped | Toggle::Shadow | Toggle::Closed => None,
         }
     }
 
@@ -512,6 +546,7 @@ impl Toggle {
         match (self, e) {
             (Toggle::Flipped, Element::Object(o)) => Some(&mut o.mirror),
             (Toggle::Shadow, Element::Object(o)) => Some(&mut o.shadow),
+            (Toggle::InWater, Element::Object(o)) => Some(&mut o.in_water),
             (Toggle::Closed, Element::Portal(p)) => Some(&mut p.closed),
             _ => None,
         }
@@ -521,12 +556,13 @@ impl Toggle {
 /// Shows the layer a group of elements is on (one of `layers`, or a
 /// number) and, if they're all of one kind, the toggles they share. A
 /// setting only some of them have shows as mixed; changing it sets it for
-/// all. The rest folds away under these ([`more_ui`]). Returns the edited
-/// copies and the undo label.
+/// all. The rest folds away under these ([`more_ui`]). `water` is as for
+/// [`ui`]. Returns the edited copies and the undo label.
 pub fn group_ui(
     ui: &mut egui::Ui,
     group: &[Element],
     layers: &[Layer],
+    water: bool,
 ) -> Option<(Vec<Element>, &'static str, bool)> {
     let kind = group.first()?.kind();
     let mut edited = None;
@@ -557,12 +593,19 @@ pub fn group_ui(
                 .filter_map(|e| toggle.field(e))
                 .filter(|v| **v)
                 .count();
+            if matches!(toggle, Toggle::InWater) && !water && on == 0 {
+                continue;
+            }
             let mut all = on == copies.len();
-            let label = ui.label(toggle.label());
+            let mut label = ui.label(toggle.label());
             let mixed = on > 0 && !all;
-            let r = ui
+            let mut r = ui
                 .add(egui::Checkbox::without_text(&mut all).indeterminate(mixed))
                 .labelled_by(label.id);
+            if let Some(hint) = toggle.hint() {
+                label = label.on_hover_text(hint);
+                r = r.on_hover_text(hint);
+            }
             if r.changed() {
                 for e in &mut copies {
                     if let Some(v) = toggle.field(e) {
@@ -1077,7 +1120,7 @@ mod tests {
     fn one_element_chooses_what_it_blocks() {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                assert!(super::ui(ui, e, 256.0, &[]).is_none());
+                assert!(super::ui(ui, e, 256.0, &[], false).is_none());
                 let (one, lighting) = (std::slice::from_ref(e), Lighting::default());
                 if let Some((mut edited, label, _)) = more_ui(ui, one, &lighting, &|_| Color::WHITE)
                 {
@@ -1116,7 +1159,7 @@ mod tests {
         });
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &[]) {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &[], false) {
                     assert_eq!(label, "Edit kind");
                     *e = edited;
                 }
@@ -1137,6 +1180,7 @@ mod tests {
 
     fn object(id: u64, layer: i32) -> Element {
         Element::Object(mappie_doc::Object {
+            in_water: false,
             glow: Default::default(),
             id,
             transform: Transform::default(),
@@ -1170,7 +1214,7 @@ mod tests {
         let group = vec![wall(1, Blocks::None), object(2, 100), object(3, 250)];
         let mut h = Harness::new_ui_state(
             |ui, group: &mut Vec<Element>| {
-                if let Some((edited, label, _)) = group_ui(ui, group, &layers()) {
+                if let Some((edited, label, _)) = group_ui(ui, group, &layers(), false) {
                     assert_eq!(label, LAYER_UNDO);
                     *group = edited;
                 }
@@ -1198,7 +1242,7 @@ mod tests {
     fn a_layer_between_the_named_ones_can_be_typed() {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
-                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &layers()) {
+                if let Some((edited, label, _)) = super::ui(ui, e, 256.0, &layers(), false) {
                     assert_eq!(label, LAYER_UNDO);
                     *e = edited;
                 }

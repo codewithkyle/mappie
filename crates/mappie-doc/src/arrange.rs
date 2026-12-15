@@ -189,6 +189,7 @@ mod tests {
     /// A 10-unit square object with its corner at `x`, 0.
     fn object(id: ElementId, x: f32, layer: i32) -> Object {
         Object {
+            in_water: false,
             glow: Default::default(),
             id,
             transform: Transform {

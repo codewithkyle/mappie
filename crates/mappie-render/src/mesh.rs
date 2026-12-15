@@ -51,7 +51,7 @@ pub struct SceneMesh {
 }
 
 /// Size used for textures that couldn't be loaded, so they still show up.
-const MISSING_SIZE: UVec2 = UVec2::new(256, 256);
+pub(crate) const MISSING_SIZE: UVec2 = UVec2::new(256, 256);
 
 /// Draw-order layer for walls and portals. Dungeondraft's "Above Walls"
 /// layer is 700 and user layers top out at 400, so walls sit in between.
@@ -768,7 +768,7 @@ fn rotate(v: Vec2, angle: f32) -> Vec2 {
     Vec2::from_angle(angle).rotate(v)
 }
 
-fn apply(t: &Transform, local: Vec2) -> Vec2 {
+pub(crate) fn apply(t: &Transform, local: Vec2) -> Vec2 {
     t.position + rotate(local * t.scale, t.rotation)
 }
 
@@ -1355,6 +1355,7 @@ mod tests {
 
     fn object(texture: &str, layer: i32, x: f32) -> Object {
         Object {
+            in_water: false,
             glow: Default::default(),
             id: 0,
             transform: Transform {

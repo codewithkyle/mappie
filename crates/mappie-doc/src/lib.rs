@@ -823,6 +823,10 @@ pub struct Object {
     /// How it glows, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<Glow>,
+    /// Whether it stands in the level's water, which then stops at its
+    /// outline, rippling and foaming around it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_water: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1116,6 +1120,7 @@ mod tests {
 
     fn object(texture: &str) -> Object {
         Object {
+            in_water: false,
             glow: Default::default(),
             id: 1,
             transform: Transform::default(),
@@ -1156,6 +1161,17 @@ mod tests {
         let level = &doc.levels[0];
         assert!(level.terrain.as_ref().unwrap().fits(&doc.grid));
         assert!(level.cave.as_ref().unwrap().area.fits(&doc.grid));
+    }
+
+    #[test]
+    fn standing_in_water_is_saved_only_when_it_is() {
+        let (mut doc, _) = loaded(|_| {}).unwrap();
+        let saved = |doc: &Document| String::from_utf8(doc.to_json().unwrap()).unwrap();
+        assert!(!doc.levels[0].objects[0].in_water);
+        assert!(!saved(&doc).contains("in_water"));
+        doc.levels[0].objects[0].in_water = true;
+        let (back, notes) = Document::load(saved(&doc).as_bytes()).unwrap();
+        assert!(back.levels[0].objects[0].in_water && notes.is_empty());
     }
 
     #[test]

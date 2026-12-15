@@ -29,6 +29,10 @@ struct WaterParams {
 @group(1) @binding(1) var shore_samp: sampler;
 @group(1) @binding(2) var<uniform> water: WaterParams;
 
+/// How far each pixel is from the objects standing in the water, in cells,
+/// negative inside them (standing.wgsl). A single texel where there are none.
+@group(2) @binding(0) var standing: texture_2d<f32>;
+
 /// How water plays with light, on every level (`mappie_doc::WaterEffects`).
 struct Effects {
     /// World size the light textures cover, from (0, 0).
@@ -45,17 +49,17 @@ struct Effects {
     _pad: f32,
 }
 
-@group(2) @binding(0) var<uniform> effects: Effects;
+@group(3) @binding(0) var<uniform> effects: Effects;
 /// The map under the water as already drawn, pixel for pixel: its colours
 /// and what glows.
-@group(2) @binding(1) var beneath: texture_2d<f32>;
-@group(2) @binding(2) var beneath_glow: texture_2d<f32>;
+@group(3) @binding(1) var beneath: texture_2d<f32>;
+@group(3) @binding(2) var beneath_glow: texture_2d<f32>;
 /// The light the water is in (light_water.wgsl): the strongest at each
 /// spot, the rest, and how the water must slope to mirror them.
-@group(2) @binding(3) var first_light: texture_2d<f32>;
-@group(2) @binding(4) var rest_light: texture_2d<f32>;
-@group(2) @binding(5) var light_slopes: texture_2d<f32>;
-@group(2) @binding(6) var clamp_samp: sampler;
+@group(3) @binding(3) var first_light: texture_2d<f32>;
+@group(3) @binding(4) var rest_light: texture_2d<f32>;
+@group(3) @binding(5) var light_slopes: texture_2d<f32>;
+@group(3) @binding(6) var clamp_samp: sampler;
 
 const TAU: f32 = 6.2831853;
 
@@ -216,6 +220,52 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3(0.0031308));
 }
 
+/// How far pixel `at` is from the nearest object standing in the water.
+fn standing_at(at: vec2<i32>) -> f32 {
+    let last = vec2<i32>(textureDimensions(standing)) - 1;
+    return textureLoad(standing, clamp(at, vec2(0), last), 0).r;
+}
+
+/// How far ripples and shallows reach around objects, in cells. Must match
+/// `RINGS` in standing.rs.
+const RINGS: f32 = 1.0;
+
+/// 0 to 1 across the line where `d` is 0, about two pixels wide.
+fn edge(d: f32) -> f32 {
+    let aa = max(fwidth(d), 1e-4);
+    return smoothstep(-aa, aa, d);
+}
+
+/// How much of a pixel is water, `from_shore` and `from_object` cells from
+/// what ends it. Each edge is smoothed by itself, and the objects' only
+/// near them: their distances stop short further out, which would pass for
+/// an edge.
+fn water_in(from_shore: f32, from_object: f32) -> f32 {
+    return edge(from_shore) * edge(min(from_object, RINGS));
+}
+
+/// What the colour goes by for `d`, the cells from the shore, at `o` cells
+/// from an object: water is shallower beside one.
+fn shallower(d: f32, o: f32) -> f32 {
+    return d * mix(0.55, 1.0, smoothstep(0.0, 0.45, o));
+}
+
+/// How high the rings spreading from objects are at `p`, `o` cells from the
+/// nearest: the waves' slope away from it in x, their height in y, both
+/// about -1..1.
+fn rings_at(p: vec2<f32>, o: f32, t: f32, px: f32) -> vec2<f32> {
+    if o <= 0.0 || o >= RINGS {
+        return vec2(0.0);
+    }
+    let seen = 1.0 - smoothstep(0.03, 0.1, px);
+    // Not quite even, and broken up, as other waves cross them.
+    let phase = o * 26.0 + noise(p * 1.6 + 2.7) * 3.0 - t * 2.6;
+    let broken = smoothstep(-0.5, 0.35, noise(p * 2.3 + vec2(t * 0.06, -t * 0.05) + 41.0));
+    let fade = 1.0 - o / RINGS;
+    let high = seen * broken * fade * fade * smoothstep(0.0, 0.06, o);
+    return vec2(cos(phase), sin(phase)) * high;
+}
+
 struct Body {
     /// Premultiplied, without what's beneath.
     color: vec4<f32>,
@@ -246,6 +296,30 @@ fn foam_at(p: vec2<f32>, d: f32, t: f32) -> f32 {
     return near * near * (0.55 + 0.45 * smoothstep(-0.3, 0.3, -broken)) * water.foam.a;
 }
 
+/// The widest foam around objects goes by; must match `MOST_FOAM` in
+/// standing.rs.
+const MOST_FOAM: f32 = 1.5;
+
+/// How much foam there is `o` cells from an object. Water breaks against
+/// it, so this is more ragged than along the shore: here wide, there hardly
+/// any, with scraps drifting off. Reaches 2.5 times the foam's width.
+fn foam_around(p: vec2<f32>, o: f32, t: f32) -> f32 {
+    let width = min(water.foam_width, MOST_FOAM);
+    if water.foam.a <= 0.0 || width <= 0.0 || o >= width * 2.5 {
+        return 0.0;
+    }
+    let clumps = noise(p * 2.7 + vec2(t * 0.12, -t * 0.09) + 13.7);
+    let bubbles = noise(p * 9.0 - t * 0.1 + 5.1) + noise(p * 21.0 + t * 0.13) * 0.6;
+    let wide = width * clamp(0.45 + clumps * 1.9, 0.08, 1.4);
+    let edge = 1.0 - smoothstep(wide * 0.5, wide, o + bubbles * width * 0.5);
+    let holes = 0.4 + 0.6 * smoothstep(-0.35, 0.25, -bubbles);
+    // A scrap of a line further out.
+    let at = (o - width * 1.45 - bubbles * width * 0.35) / (width * 0.2);
+    let scraps = exp(-at * at) * smoothstep(0.02, 0.3, clumps) * 0.55
+        * (1.0 - smoothstep(2.1, 2.5, o / width));
+    return max(edge * holes, scraps) * water.foam.a;
+}
+
 /// Wet ground `out` cells outside the water, fading away from the shore.
 fn wet_at(out: f32) -> vec4<f32> {
     if water.wet.a <= 0.0 || water.wet_width <= 0.0 {
@@ -260,15 +334,16 @@ fn wet_at(out: f32) -> vec4<f32> {
 /// comes of the light it's in.
 @fragment
 fn fs_bake(v: MapVarying) -> MapOut {
-    let d = textureSample(shore, shore_samp, v.world / globals.map_size).r;
+    let from_shore = textureSample(shore, shore_samp, v.world / globals.map_size).r;
+    let from_object = standing_at(vec2<i32>(v.clip.xy));
+    let d = min(from_shore, from_object);
     let p = v.world / globals.cell_size;
-    let aa = max(fwidth(d), 1e-4);
-    let f = foam_at(p, d, 0.0);
-    var c = body_at(p, d, vec2(0.0)).color;
+    let inside = water_in(from_shore, from_object);
+    let f = max(foam_at(p, from_shore, 0.0), foam_around(p, from_object, 0.0));
+    var c = body_at(p, shallower(from_shore, from_object), vec2(0.0)).color;
     c = vec4(water.foam.rgb * f, f) + c * (1.0 - f);
     // Water throws more light back than its colour alone would.
     c = vec4(c.rgb * (1.0 + water.shine * 1.5), c.a);
-    let inside = smoothstep(-aa, aa, d);
     let out = c * inside + wet_at(-d) * (1.0 - inside);
     // Water hides some of what glows under it, as it hides its colour.
     return MapOut(out, vec4(0.0, 0.0, 0.0, out.a));
@@ -278,12 +353,13 @@ fn fs_bake(v: MapVarying) -> MapOut {
 /// taken from `beneath`, bent.
 @fragment
 fn fs_water(v: MapVarying) -> MapOut {
-    let d = textureSample(shore, shore_samp, v.world / globals.map_size).r;
+    let from_shore = textureSample(shore, shore_samp, v.world / globals.map_size).r;
+    let from_object = standing_at(vec2<i32>(v.clip.xy));
+    let d = min(from_shore, from_object);
     let p = v.world / globals.cell_size;
     // How big a pixel is, in cells.
     let px = 1.0 / (globals.zoom * globals.cell_size);
-    let aa = max(fwidth(d), 1e-4);
-    let inside = smoothstep(-aa, aa, d);
+    let inside = water_in(from_shore, from_object);
     let wet = wet_at(-d);
     if inside <= 0.0 {
         return MapOut(wet, vec4(0.0, 0.0, 0.0, wet.a));
@@ -299,10 +375,22 @@ fn fs_water(v: MapVarying) -> MapOut {
     if ripples > 0.0 {
         slope = swell_slope(p, t);
     }
-    let body = body_at(p, d, slope);
+    var rings = vec2(0.0);
+    if ripples > 0.0 && from_object < RINGS {
+        rings = rings_at(p, from_object, t, px) * min(from_shore * 4.0, 1.0);
+        let at = vec2<i32>(v.clip.xy);
+        let away = vec2(
+            standing_at(at + vec2(1, 0)) - standing_at(at - vec2(1, 0)),
+            standing_at(at + vec2(0, 1)) - standing_at(at - vec2(0, 1)),
+        );
+        slope += away / max(length(away), 1e-5) * rings.x * 1.6;
+    }
+    let body = body_at(p, shallower(from_shore, from_object), slope);
     // Light from the top left.
     let facing = dot(slope, vec2(-0.6, -0.8)) * 0.08;
-    let shaded = body.color.rgb * (1.0 + facing * ripples);
+    let crest = rings.y * 0.22 * min(ripples * 2.0, 1.0);
+    let shaded = body.color.rgb * (1.0 + facing * ripples + crest)
+        + water.shallow.rgb * crest * 0.4;
     let through = 1.0 - body.color.a;
 
     let bend = effects.refraction * under * min(ripples * 1.5, 1.0);
@@ -315,7 +403,7 @@ fn fs_water(v: MapVarying) -> MapOut {
     let at = clamp(pixel, vec2(0.5), globals.viewport - 0.5) / globals.viewport;
     let bottom = textureSampleLevel(beneath, clamp_samp, at, 0.0).rgb;
     let bottom_glow = textureSampleLevel(beneath_glow, clamp_samp, at, 0.0).rgb;
-    var c = shaded + bottom * through;
+    var c = shaded + bottom * through * (1.0 + crest);
     var glow = bottom_glow * through;
 
     // Waves gather light on the bottom and mirror it on top.
@@ -360,7 +448,7 @@ fn fs_water(v: MapVarying) -> MapOut {
         }
     }
 
-    let f = foam_at(p, d, t);
+    let f = max(foam_at(p, from_shore, t), foam_around(p, from_object, t));
     c = mix(c, water.foam.rgb, f);
     glow *= 1.0 - f;
 
