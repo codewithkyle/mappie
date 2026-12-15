@@ -5,7 +5,7 @@ struct Globals {
     zoom: f32,
     grid_color: vec4<f32>,
     viewport: vec2<f32>,
-    /// Seconds, for moving water; 0 holds it still.
+    /// Seconds, for moving water and smoke; 0 holds them still.
     time: f32,
     /// 1 while drawing the colours the lighting bounces.
     bake: f32,

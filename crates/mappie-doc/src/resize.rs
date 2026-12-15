@@ -70,6 +70,11 @@ impl Margins {
             if let Some(water) = &mut level.water {
                 water.area.resize(&doc.grid, self);
             }
+            if let Some(smoke) = &mut level.smoke {
+                smoke.area.resize(&doc.grid, self);
+                // Its billows stay over what they were over.
+                smoke.offset += Vec2::new(self.left as f32, self.top as f32);
+            }
         }
         let size = self.size(&doc.grid).as_uvec2();
         doc.grid.width = size.x;
@@ -587,6 +592,30 @@ mod tests {
             Vec2::new(4.0, 1.0) * CELL
         );
         assert_eq!(other.terrain.as_ref().unwrap().weights.len(), 28 * 16 * 2);
+    }
+
+    #[test]
+    fn smoke_moves_with_what_it_was_painted_over() {
+        let mut doc = Document::new(4, 4);
+        let mut smoke = crate::Smoke::new(&doc.grid);
+        let square = [(1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 2.0)];
+        let square = square.map(|(x, y)| Vec2::new(x, y) * CELL).to_vec();
+        smoke.area.fill(&[square], true, CELL);
+        smoke.offset = Vec2::new(0.5, 0.0);
+        doc.levels[0].smoke = Some(smoke.clone());
+        let margins = Margins {
+            left: 2,
+            top: 1,
+            ..Margins::default()
+        };
+        let edit = margins.resize_map(&mut doc, 0);
+        let moved = doc.levels[0].smoke.as_ref().unwrap();
+        assert!(moved.area.fits(&doc.grid));
+        assert!(moved.area.contains(Vec2::new(3.5, 2.5) * CELL, CELL));
+        assert!(!moved.area.contains(Vec2::new(1.5, 1.5) * CELL, CELL));
+        assert_eq!(moved.offset, Vec2::new(2.5, 1.0));
+        edit.undo(&mut doc);
+        assert_eq!(doc.levels[0].smoke, Some(smoke));
     }
 
     #[test]

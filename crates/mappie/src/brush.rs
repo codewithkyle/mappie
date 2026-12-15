@@ -1,5 +1,5 @@
-//! The brush that paints areas onto a level, which the cave and water tools
-//! both are: paint, erase or smooth with a round brush, or fill a drawn
+//! The brush that paints areas onto a level, which the cave, water and smoke
+//! tools all are: paint, erase or smooth with a round brush, or fill a drawn
 //! shape (the room tool's drawing) and cut it out with Alt. Right-dragging,
 //! or Alt, does the opposite of the brush.
 //!
@@ -71,12 +71,16 @@ pub fn mode_buttons<M: Copy + PartialEq>(
     chosen
 }
 
-/// Something a level has one of, or none, that's painted: a cave, water.
+/// Something a level has one of, or none, that's painted: a cave, water,
+/// smoke.
 pub trait Painted: Clone {
     /// Which of its masks, for something with more than one.
     type Part: Copy;
     /// The mask drawn shapes fill.
     const AREA: Self::Part;
+    /// Whether there can be a little of it, so the brush has a strength.
+    /// The others are either there or not.
+    const THIN: bool = false;
 
     /// The level's, if it has one.
     fn on(level: &mut Level) -> &mut Option<Self>;
@@ -131,6 +135,9 @@ pub struct AreaBrush<T: Painted> {
     /// In cells.
     pub radius: f32,
     pub softness: f32,
+    /// How much of it one stroke paints or takes away, 0..1, for what can
+    /// be thin ([`Painted::THIN`]).
+    pub strength: f32,
     /// Snap shape corners to half cells.
     pub snap: bool,
     painting: Option<Painting<T>>,
@@ -142,6 +149,7 @@ impl<T: Painted> Default for AreaBrush<T> {
         Self {
             radius: 1.5,
             softness: 0.3,
+            strength: 1.0,
             snap: true,
             painting: None,
             shape: Polygon::default(),
@@ -150,6 +158,15 @@ impl<T: Painted> Default for AreaBrush<T> {
 }
 
 impl<T: Painted> AreaBrush<T> {
+    /// One that starts `radius` cells big and this soft.
+    pub fn new(radius: f32, softness: f32) -> Self {
+        Self {
+            radius,
+            softness,
+            ..Self::default()
+        }
+    }
+
     /// A stroke is being painted.
     pub fn is_busy(&self) -> bool {
         self.painting.is_some()
@@ -185,6 +202,14 @@ impl<T: Painted> AreaBrush<T> {
                 .on_hover_text("How much of the brush fades out towards its edge");
             ui.add(egui::Slider::new(&mut self.softness, 0.0..=1.0).max_decimals(2));
             ui.end_row();
+            if T::THIN {
+                let label = ui.label("Strength").on_hover_text(
+                    "How much one stroke paints or takes away. Go over a spot again to add more.",
+                );
+                ui.add(egui::Slider::new(&mut self.strength, 0.05..=1.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+            }
         });
     }
 
@@ -241,7 +266,7 @@ impl<T: Painted> AreaBrush<T> {
         let cell = t.doc.grid.cell_size;
         let brush = Brush {
             radius: self.radius * cell,
-            strength: 1.0,
+            strength: if T::THIN { self.strength } else { 1.0 },
             softness: self.softness,
         };
         if let Some(painting) = &mut self.painting

@@ -33,6 +33,7 @@ use crate::prefabs::{self, PrefabTool, SaveDialog};
 use crate::room::{Asset, RoomTool};
 use crate::select::{Changed, SelectTool, Selection, Target};
 use crate::settings::{self, Settings};
+use crate::smoke::SmokeTool;
 use crate::terrain::TerrainTool;
 use crate::theme::{self, icon};
 use crate::thumbs::Thumbnails;
@@ -86,6 +87,7 @@ pub struct App {
     pub(crate) terrain: TerrainTool,
     pub(crate) caves: CaveTool,
     pub(crate) water: WaterTool,
+    pub(crate) smoke: SmokeTool,
     pub(crate) prefabs: PrefabTool,
     /// The prefabs in the library folder, once read.
     pub(crate) prefab_library: Option<prefabs::Library>,
@@ -207,6 +209,7 @@ pub(crate) enum Tool {
     Terrain,
     Cave,
     Water,
+    Smoke,
     Prefab,
 }
 
@@ -235,7 +238,7 @@ const fn info(
     }
 }
 
-pub(crate) const TOOLS: [ToolInfo; 12] = [
+pub(crate) const TOOLS: [ToolInfo; 13] = [
     info(
         Tool::Select,
         "Select",
@@ -313,6 +316,13 @@ pub(crate) const TOOLS: [ToolInfo; 12] = [
         "H",
         icon::WAVES,
         "Paint water: deep in the middle, shallow at the shore",
+    ),
+    info(
+        Tool::Smoke,
+        "Smoke",
+        "S",
+        icon::CLOUD_FOG,
+        "Paint smoke, fog, haze or dust, or cover the whole map in it",
     ),
 ];
 
@@ -440,6 +450,7 @@ impl App {
             terrain: TerrainTool::default(),
             caves: CaveTool::default(),
             water: WaterTool::default(),
+            smoke: SmokeTool::default(),
             prefabs: PrefabTool::default(),
             prefab_library: None,
             prefab_job: None,
@@ -581,6 +592,7 @@ impl App {
         self.lights.cancel();
         self.caves.cancel();
         self.water.cancel();
+        self.smoke.cancel();
     }
 
     pub(crate) fn load_level(&mut self, index: usize) {
@@ -765,6 +777,7 @@ impl App {
             || self.terrain.is_busy()
             || self.caves.is_busy()
             || self.water.is_busy()
+            || self.smoke.is_busy()
             || self.objects.is_busy()
     }
 
@@ -1290,11 +1303,11 @@ impl eframe::App for App {
                     };
                 let wheel_zooms = !wheel_taken;
                 let level = &open.doc.levels[self.level];
+                let ripples = |w: &mappie_doc::Water| w.ripples > 0.0 && !w.is_empty();
+                let drifts = |s: &mappie_doc::Smoke| s.drift > 0.0 && !s.is_empty();
                 let moving = self.settings.moving_water
-                    && level
-                        .water
-                        .as_ref()
-                        .is_some_and(|w| !w.is_empty() && w.ripples > 0.0);
+                    && (level.water.as_ref().is_some_and(ripples)
+                        || level.smoke.as_ref().is_some_and(drifts));
                 self.view.time = if moving {
                     ui.ctx().request_repaint();
                     // Wrapped so it stays precise; the jump comes once an hour.
@@ -1394,6 +1407,7 @@ impl eframe::App for App {
                     Tool::Terrain => self.terrain.ui(ui, &response, &view, panning, &mut target),
                     Tool::Cave => self.caves.ui(ui, &response, &view, panning, &mut target),
                     Tool::Water => self.water.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Smoke => self.smoke.ui(ui, &response, &view, panning, &mut target),
                     Tool::Prefab => self.prefabs.ui(
                         ui,
                         &response,

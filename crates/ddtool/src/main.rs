@@ -506,6 +506,13 @@ struct LightingArgs {
     /// Share of the clouds to leave out, 0 to 1: fewer, but about as big.
     #[arg(long)]
     cloud_gaps: Option<f32>,
+    /// Cover the whole map in smoke: smoke, black-smoke, steam, fog, mist,
+    /// haze, dust or poison-gas. `none` takes away what there is.
+    #[arg(long)]
+    smoke: Option<String>,
+    /// How much of it there is, 0 to 1.
+    #[arg(long, default_value_t = 1.0)]
+    smoke_amount: f32,
     /// Start every level's look from a preset, before the other look
     /// options: neutral, warm, cold, moonlit, golden or vivid.
     #[arg(long)]
@@ -572,7 +579,25 @@ impl LightingArgs {
                     .ok_or(format!("--look: not one I know: {name}"))?,
             ),
         };
+        use mappie_doc::{Smoke, smoke::Style};
+        let smoke = match self.smoke.as_deref() {
+            None => None,
+            Some("none") => Some(None),
+            Some(name) => {
+                let style = Style::ALL
+                    .into_iter()
+                    .find(|s| s.name.to_lowercase().replace(' ', "-") == name)
+                    .ok_or(format!("--smoke: not one I know: {name}"))?;
+                Some(Some(style.apply(Smoke {
+                    everywhere: self.smoke_amount,
+                    ..Smoke::new(&doc.grid)
+                })))
+            }
+        };
         for level in &mut doc.levels {
+            if let Some(smoke) = &smoke {
+                level.smoke = smoke.clone();
+            }
             if let Some(t) = time {
                 t.apply(level);
             }

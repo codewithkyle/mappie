@@ -175,7 +175,7 @@ impl Settings {
                 Format::Vtt => self.tabletop.bake_lighting,
                 _ => self.lighting,
             },
-            // Water holds still in pictures.
+            // Water and smoke hold still in pictures.
             time: 0.0,
         }
     }

@@ -594,6 +594,66 @@ mod rle {
     }
 }
 
+impl Mask {
+    /// The samples (0..1) blurred so that a sharp edge fades out over about
+    /// `width` samples, half of it on each side. The map's border isn't an
+    /// edge: what's there goes on past it.
+    pub fn blurred(&self, width: f32) -> Vec<f32> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut data: Vec<f32> = self.data.iter().map(|&v| f32::from(v) / 255.0).collect();
+        // Three plain averages in a row come close to a Gaussian. Each
+        // reaches this far, so together they fade over `width`.
+        let reach = width / 6.0;
+        if !reach.is_finite() || reach <= 0.0 || w == 0 || h == 0 {
+            return data;
+        }
+        // Down the columns is along the rows of it turned on its side.
+        let mut turned = vec![0.0; data.len()];
+        for _ in 0..3 {
+            average_rows(&mut data, w, reach);
+        }
+        transpose(&data, &mut turned, w);
+        for _ in 0..3 {
+            average_rows(&mut turned, h, reach);
+        }
+        transpose(&turned, &mut data, h);
+        data
+    }
+}
+
+/// Averages each value with those up to `reach` (not always a whole number)
+/// either side of it in its row of `width`, taking a row's ends to go on.
+fn average_rows(data: &mut [f32], width: usize, reach: f32) {
+    let whole = reach as usize;
+    let part = f64::from(reach.fract());
+    let total = (2 * whole + 1) as f64 + 2.0 * part;
+    let pad = whole + 1;
+    // sums[i] is the sum of the first i values of the padded row.
+    let mut sums = vec![0.0f64; width + 2 * pad + 1];
+    for row in data.chunks_exact_mut(width) {
+        for i in 0..width + 2 * pad {
+            let v = row[i.saturating_sub(pad).min(width - 1)];
+            sums[i + 1] = sums[i] + f64::from(v);
+        }
+        for (x, out) in row.iter_mut().enumerate() {
+            let at = x + pad;
+            let inner = sums[at + whole + 1] - sums[at - whole];
+            let outer = sums[at + whole + 2] - sums[at - whole - 1];
+            *out = ((inner + (outer - inner) * part) / total) as f32;
+        }
+    }
+}
+
+/// Writes `from`, in rows of `width`, to `to` with rows and columns swapped.
+fn transpose(from: &[f32], to: &mut [f32], width: usize) {
+    let height = from.len() / width;
+    for (y, row) in from.chunks_exact(width).enumerate() {
+        for (x, &v) in row.iter().enumerate() {
+            to[x * height + y] = v;
+        }
+    }
+}
+
 /// Stands for "no edge anywhere near" in the distance transform.
 const FAR: f32 = 1e20;
 
@@ -783,6 +843,36 @@ mod tests {
         // All water: no shore anywhere.
         mask.data.fill(255);
         assert!(mask.signed_distance(16.0).iter().all(|&d| d == 16.0));
+    }
+
+    #[test]
+    fn blurring_fades_an_edge_over_its_width_and_keeps_the_border() {
+        let mut mask = Mask::new(&grid(10, 6));
+        let (w, h) = (mask.width as usize, mask.height as usize);
+        // Filled from x = 40 to the right-hand border.
+        for row in mask.data.chunks_exact_mut(w) {
+            row[40..].fill(255);
+        }
+        let plain = mask.blurred(0.0);
+        assert!(plain[39] == 0.0 && plain[40] == 1.0);
+        for width in [3.0, 16.0, 25.0] {
+            let soft = mask.blurred(width);
+            let row = &soft[(h / 2) * w..][..w];
+            let half = width / 2.0;
+            let at = |x: f32| row[(40.0 + x) as usize];
+            assert!(at(-half - 3.0) < 1e-4, "{width}: {}", at(-half - 3.0));
+            assert!(at(half + 3.0) > 1.0 - 1e-4, "{width}: {}", at(half + 3.0));
+            let middle = (row[39] + row[40]) / 2.0;
+            assert!((middle - 0.5).abs() < 1e-3, "{width}: {middle}");
+            assert!(row.windows(2).all(|p| p[1] >= p[0] - 1e-5));
+            // Right up to the map's border, and the same on every row.
+            assert!(row[w - 1] > 1.0 - 1e-4);
+            assert!((soft[w - 1] - 1.0).abs() < 1e-4);
+            assert!((soft[40] - row[40]).abs() < 1e-5);
+        }
+        // Wider than the map is no trouble.
+        assert!(mask.blurred(1000.0).iter().all(|v| (0.0..=1.0).contains(v)));
+        assert!(Mask::default().blurred(4.0).is_empty());
     }
 
     #[test]

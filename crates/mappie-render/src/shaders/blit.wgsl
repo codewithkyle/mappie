@@ -27,6 +27,11 @@ struct Params {
     light_tint: vec3<f32>,
     /// How much of `bloom` is added.
     bloom_strength: f32,
+    /// 1 where `smoke` and `soft_light` hold something.
+    smoky: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var light: texture_2d<f32>;
@@ -37,6 +42,11 @@ struct Params {
 /// Light spilling from what's brightest (bloom.wgsl), over the same part
 /// of the map as `light`, exposure included.
 @group(0) @binding(6) var bloom: texture_2d<f32>;
+/// How much of what's seen is smoke.
+@group(0) @binding(7) var smoke: texture_2d<f32>;
+/// `light`, blurred: what lights smoke, which hangs over the ground and
+/// takes in light from all around, so no sharp shadows fall on it.
+@group(0) @binding(8) var soft_light: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -133,7 +143,11 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
         if all(world >= vec2(0.0)) && all(world < params.map_size) {
             let at = world / params.light_size;
-            let l = textureSampleLevel(light, light_sampler, at, 0.0).rgb;
+            var l = textureSampleLevel(light, light_sampler, at, 0.0).rgb;
+            if params.smoky == 1u {
+                let soft = textureSampleLevel(soft_light, light_sampler, at, 0.0).rgb;
+                l = mix(l, soft, textureSampleLevel(smoke, samp, v.uv, 0.0).r);
+            }
             let g = textureSampleLevel(glow, samp, v.uv, 0.0).rgb;
             let b = textureSampleLevel(bloom, light_sampler, at, 0.0).rgb;
             rgb = finish((rgb * l + g) * params.exposure + b * params.bloom_strength);

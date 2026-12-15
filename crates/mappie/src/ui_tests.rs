@@ -3437,6 +3437,113 @@ fn water_tool_paints_changes_its_look_and_undoes() {
     assert_eq!(water_of(&h).unwrap().area, water.area);
 }
 
+fn smoke_of(h: &Harness<App>) -> Option<mappie_doc::Smoke> {
+    current_level(h).smoke
+}
+
+/// How much smoke is painted at screen point `p`, 0 to 1.
+fn smoke_at(h: &Harness<App>, p: Pos2) -> f32 {
+    let app = h.state();
+    let view = app.viewport.last_view.unwrap();
+    let cell = app.doc.as_ref().unwrap().doc.grid.cell_size;
+    smoke_of(h).map_or(0.0, |s| s.area.value_at(view.to_world(p), cell) / 255.0)
+}
+
+#[test]
+fn smoke_tool_paints_covers_the_map_and_undoes() {
+    use mappie_doc::smoke::Style;
+    let Some(mut h) = harness() else {
+        return;
+    };
+    assert!(smoke_of(&h).is_none());
+    key(&mut h, Modifiers::NONE, Key::S);
+    assert_eq!(h.state().tool, crate::app::Tool::Smoke);
+
+    // A stroke makes the smoke, in the chosen look.
+    let (from, to) = (Pos2::new(560.0, 330.0), Pos2::new(820.0, 420.0));
+    let mid = from + (to - from) * 0.5;
+    drag(&mut h, from, to);
+    let painted = smoke_of(&h).expect("smoke");
+    assert!(Style::SMOKE.matches(&painted));
+    assert!(smoke_at(&h, mid) > 0.95);
+    assert_eq!(smoke_at(&h, Pos2::new(560.0, 700.0)), 0.0);
+    assert_eq!(undo_label(&h).as_deref(), Some("Paint smoke"));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(smoke_of(&h).is_none());
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(smoke_of(&h).unwrap().area, painted.area);
+
+    // A weaker brush takes only some of it away, or lays down only some.
+    h.state_mut().smoke.brush.strength = 0.5;
+    right_drag(&mut h, Pos2::new(690.0, 250.0), Pos2::new(690.0, 500.0));
+    let left = smoke_at(&h, Pos2::new(690.0, 375.0));
+    assert!((left - 0.5).abs() < 0.05, "{left}");
+    assert_eq!(undo_label(&h).as_deref(), Some("Erase smoke"));
+    let faint = Pos2::new(1000.0, 330.0);
+    drag(&mut h, faint, faint + egui::vec2(60.0, 0.0));
+    let little = smoke_at(&h, faint + egui::vec2(30.0, 0.0));
+    assert!((little - 0.5).abs() < 0.05, "{little}");
+    h.hover_at(Pos2::new(1390.0, 12.0));
+    h.run_steps(3);
+    shot(&mut h, "smoke-painted");
+
+    // Another look changes what it's made of, as one step.
+    let before = smoke_of(&h).unwrap();
+    let fog = Style::ALL.iter().find(|s| s.name == "Fog").unwrap();
+    h.get_by_label(fog.name).click();
+    h.run_steps(3);
+    assert!(fog.matches(&smoke_of(&h).unwrap()));
+    assert_eq!(undo_label(&h).as_deref(), Some("Change smoke look"));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(smoke_of(&h).unwrap(), before);
+
+    // It drifts only when asked to.
+    assert_eq!(h.state().view.time, 0.0, "still unless asked");
+    h.state_mut().settings.moving_water = true;
+    h.run_steps(3);
+    assert!(h.state().view.time > 0.0, "moving");
+    h.state_mut().settings.moving_water = false;
+
+    // Wind and the pattern are folded away.
+    assert!(h.query_by_label("New billows").is_none());
+    fold(&mut h, crate::smoke::WIND);
+    fold(&mut h, crate::smoke::PATTERN);
+    h.get_by_role_and_label(Role::SpinButton, "Offset X")
+        .click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("3.5".into()));
+    key(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(smoke_of(&h).unwrap().offset, Vec2::new(3.5, 0.0));
+    shot(&mut h, "smoke-settings");
+    h.get_by_label("New billows").click();
+    h.run_steps(3);
+    assert_eq!(undo_label(&h).as_deref(), Some("Change smoke seed"));
+
+    // It's all kept in the saved map.
+    let smoke = smoke_of(&h).unwrap();
+    let path = scratch_file("smoke.mappie");
+    assert!(h.state_mut().save_to(path.clone()));
+    let back = mappie_doc::Document::open(&path).unwrap();
+    assert_eq!(back.levels[0].smoke.as_ref(), Some(&smoke));
+
+    // Removing it takes it away, as one step, and the whole map can be
+    // covered without painting.
+    button(&mut h, "\u{E4A6} Remove smoke");
+    assert!(smoke_of(&h).is_none());
+    let whole = h
+        .get_by_role_and_label(Role::Slider, "Whole map")
+        .rect()
+        .center();
+    click(&mut h, whole, Modifiers::NONE);
+    let covered = smoke_of(&h).expect("smoke over the map");
+    assert!(covered.everywhere > 0.2 && covered.area.is_blank());
+    shot(&mut h, "smoke-whole-map");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert!(smoke_of(&h).is_none());
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(smoke_of(&h).unwrap(), smoke);
+}
+
 fn objects_of(h: &Harness<App>) -> Vec<mappie_doc::Object> {
     current_level(h).objects
 }

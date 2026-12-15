@@ -45,9 +45,26 @@ struct Params {
     _pad: [f32; 2],
 }
 
+/// How far light is blurred for what lights smoke, in cells.
+const SOFT_LIGHT: f32 = 2.0;
+
 pub(crate) struct Bloom {
     pass: Pass,
     sampler: wgpu::Sampler,
+}
+
+/// What's blurred.
+enum Source<'a> {
+    /// What's brightest of the lit map.
+    Bright {
+        /// Its colours, what glows, and the light on it.
+        albedo: &'a wgpu::TextureView,
+        glow: &'a wgpu::TextureView,
+        light: &'a wgpu::TextureView,
+        look: &'a Look,
+    },
+    /// All of the light.
+    Light(&'a wgpu::TextureView),
 }
 
 /// How many times the bloom halves the half-size grid to spill about
@@ -102,9 +119,46 @@ impl Bloom {
         light: &wgpu::TextureView,
         look: &Look,
     ) -> wgpu::TextureView {
+        let source = Source::Bright {
+            albedo,
+            glow,
+            light,
+            look,
+        };
+        let radius = look.bloom_size * cell_size / grid.texel;
+        self.blur(device, encoder, grid, source, radius, SPREAD)
+    }
+
+    /// Encodes the passes that blur `light` for what lights smoke
+    /// ([`SOFT_LIGHT`]); returns it, half the grid's size over the same part
+    /// of the map.
+    pub(crate) fn soften(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        grid: &LightGrid,
+        cell_size: f32,
+        light: &wgpu::TextureView,
+    ) -> wgpu::TextureView {
+        let radius = SOFT_LIGHT * cell_size / grid.texel;
+        // Only the widest blur of it, with nothing sharp left in.
+        self.blur(device, encoder, grid, Source::Light(light), radius, 1.0)
+    }
+
+    /// Blurs `source` over about `radius` texels of `grid`, taking `spread`
+    /// of each wider blur against the narrower one.
+    fn blur(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        grid: &LightGrid,
+        source: Source,
+        radius: f32,
+        spread: f32,
+    ) -> wgpu::TextureView {
         let base = (grid.size / 2).max(UVec2::ONE);
         let most = base.min_element().max(2).ilog2().saturating_sub(1);
-        let (n, frac) = levels(look.bloom_size * cell_size / grid.texel, most);
+        let (n, frac) = levels(radius, most);
         let texture = |label, mips| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -131,8 +185,12 @@ impl Bloom {
             })
         };
         let size_of = |level: u32| (base >> level).max(UVec2::ONE);
-        let exposure = 2f32.powf(look.exposure);
-        let threshold = look.bloom_threshold.max(0.0);
+        let (exposure, threshold) = match &source {
+            Source::Bright { look, .. } => {
+                (2f32.powf(look.exposure), look.bloom_threshold.max(0.0))
+            }
+            Source::Light(_) => (1.0, 0.0),
+        };
         let params = |level: u32, wide: f32| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("bloom"),
@@ -179,7 +237,15 @@ impl Bloom {
 
         let down_views: Vec<wgpu::TextureView> = (0..=n).map(|l| mip(&downs, l)).collect();
         let up_views: Vec<wgpu::TextureView> = (0..n).map(|l| mip(&ups, l)).collect();
-        run(0, 0, 0.0, albedo, &down_views[0], glow, light);
+        match source {
+            Source::Bright {
+                albedo,
+                glow,
+                light,
+                ..
+            } => run(0, 0, 0.0, albedo, &down_views[0], glow, light),
+            Source::Light(light) => run(1, 0, 0.0, light, &down_views[0], light, light),
+        }
         for l in 1..=n {
             let src = &down_views[l as usize - 1];
             run(1, l, 0.0, src, &down_views[l as usize], src, src);
@@ -190,7 +256,7 @@ impl Bloom {
             } else {
                 &up_views[l as usize + 1]
             };
-            let wide = if l + 1 == n { SPREAD * frac } else { SPREAD };
+            let wide = if l + 1 == n { spread * frac } else { spread };
             let here = &down_views[l as usize];
             run(2, l, wide, wider, &up_views[l as usize], here, here);
         }

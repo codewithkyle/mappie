@@ -9,6 +9,7 @@ pub mod glow;
 pub mod headless;
 pub mod lighting;
 pub mod mesh;
+mod smoke;
 pub mod terrain;
 pub mod textures;
 pub mod vtt;
@@ -26,6 +27,7 @@ use wgpu::util::DeviceExt;
 use bloom::{Bloom, BloomKey};
 use lighting::{LightBaker, LightGrid};
 use mesh::{Batch, SceneMesh, Vertex};
+use smoke::SmokeGpu;
 use terrain::LayerCache;
 pub use textures::AlphaMask;
 use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
@@ -36,6 +38,8 @@ const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The map's shaders draw its colours and what glows.
 const MAP_TARGETS: [wgpu::TextureFormat; 2] = [OFFSCREEN_FORMAT, GLOW_FORMAT];
+/// How much of what's seen is smoke, for lighting it.
+const SMOKE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Color behind and around the map, sRGB-encoded like the rest of the scene.
 const BACKGROUND: wgpu::Color = wgpu::Color {
@@ -97,7 +101,7 @@ pub struct ViewOptions {
     pub show_grid: bool,
     /// Whether the map's lighting, if it has any, is drawn.
     pub show_lighting: bool,
-    /// Seconds, to move water's ripples; 0 holds them still.
+    /// Seconds, to move water's ripples and smoke; 0 holds them still.
     pub time: f32,
 }
 
@@ -150,6 +154,8 @@ struct BlitParams {
     saturation: f32,
     light_tint: [f32; 3],
     bloom_strength: f32,
+    smoky: u32,
+    _pad: [u32; 3],
 }
 
 /// How strongly the look's tints colour what they tint: a fully
@@ -225,6 +231,8 @@ struct LightMap {
     glow: wgpu::TextureView,
     /// The bloom last made from this light, and what it was made with.
     bloom: Option<(BloomKey, wgpu::TextureView)>,
+    /// `view`, blurred: what lights smoke. Made when there's some to light.
+    soft: Option<wgpu::TextureView>,
 }
 
 struct TerrainGpu {
@@ -250,6 +258,8 @@ struct LevelArt {
     water: Option<(mappie_doc::Water, WaterGpu)>,
     /// Everything over the water.
     mesh: GpuMesh,
+    /// Smoke, over all of that.
+    smoke: Option<SmokeGpu>,
 }
 
 /// A cave's meshes, kept with the cave they were made from for the same
@@ -269,6 +279,7 @@ impl LevelArt {
             under: GpuMesh::new(device, SceneMesh::default()),
             water: None,
             mesh: GpuMesh::new(device, SceneMesh::default()),
+            smoke: None,
         }
     }
 }
@@ -291,6 +302,8 @@ struct Offscreen {
     view: wgpu::TextureView,
     /// What glows there.
     glow: wgpu::TextureView,
+    /// How much of it is smoke ([`SMOKE_FORMAT`]). Made when there's some.
+    smoke: Option<wgpu::TextureView>,
 }
 
 pub struct Renderer {
@@ -306,6 +319,8 @@ pub struct Renderer {
     terrain_layout: wgpu::BindGroupLayout,
     water_pipeline: wgpu::RenderPipeline,
     water_layout: wgpu::BindGroupLayout,
+    /// Binds the same things as `water_layout`.
+    smoke_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
@@ -523,6 +538,20 @@ impl Renderer {
             premultiplied,
         );
 
+        // Smoke is made of the same kinds of things as water: how much is
+        // where, and its settings.
+        let smoke_shader = shader("smoke", include_str!("shaders/smoke.wgsl"));
+        let smoke_pipeline = pipeline(
+            device,
+            "smoke",
+            &[&globals_layout, &water_layout],
+            &smoke_shader,
+            &[],
+            ("vs_map", "fs_smoke"),
+            &[OFFSCREEN_FORMAT, GLOW_FORMAT, SMOKE_FORMAT],
+            premultiplied,
+        );
+
         let grid_shader = shader("grid", include_str!("shaders/grid.wgsl"));
         let grid_pipeline = pipeline(
             device,
@@ -554,6 +583,8 @@ impl Renderer {
                 sampler_entry(4),
                 texture_entry(5),
                 texture_entry(6),
+                texture_entry(7),
+                texture_entry(8),
             ],
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -593,6 +624,7 @@ impl Renderer {
             terrain_layout,
             water_pipeline,
             water_layout,
+            smoke_pipeline,
             grid_pipeline,
             blit_pipeline,
             blit_layout,
@@ -881,6 +913,19 @@ impl Renderer {
                 (w.clone(), gpu)
             });
         }
+        let smoke = level
+            .smoke
+            .as_ref()
+            .filter(|s| s.area.fits(&doc.grid) && !s.is_empty());
+        match smoke {
+            None => art.smoke = None,
+            Some(s) if art.smoke.as_ref().is_some_and(|a| a.is_of(s)) => {}
+            Some(s) => {
+                let sampler = self.textures.sampler(Wrap::Clamp);
+                let (layout, last) = (&self.water_layout, art.smoke.take());
+                art.smoke = Some(SmokeGpu::new(device, queue, layout, sampler, s, last));
+            }
+        }
         (sprites.len(), failed)
     }
 
@@ -983,7 +1028,18 @@ impl Renderer {
             .as_ref()
             .is_none_or(|o| o.size != viewport_px)
         {
-            self.offscreen = Some(self.create_offscreen(device, viewport_px));
+            let target = |label, format| map_target(device, viewport_px, label, format);
+            self.offscreen = Some(Offscreen {
+                size: viewport_px,
+                view: target("map offscreen", OFFSCREEN_FORMAT),
+                glow: target("map glow", GLOW_FORMAT),
+                smoke: None,
+            });
+        }
+        let smoky = self.scene.as_ref().is_some_and(|s| s.art.smoke.is_some());
+        let offscreen = self.offscreen.as_mut().unwrap();
+        if smoky && offscreen.smoke.is_none() {
+            offscreen.smoke = Some(map_target(device, viewport_px, "map smoke", SMOKE_FORMAT));
         }
         let offscreen = self.offscreen.as_ref().unwrap();
 
@@ -1011,6 +1067,16 @@ impl Renderer {
                 light.bloom = Some((key, view));
             }
         }
+        if options.show_lighting
+            && smoky
+            && let Some(light) = &mut self.light
+            && light.soft.is_none()
+        {
+            let soft =
+                self.bloom
+                    .soften(device, encoder, &light.grid, light.cell_size, &light.view);
+            light.soft = Some(soft);
+        }
         let light = self.light.as_ref().filter(|_| options.show_lighting);
         let bloom = light
             .and_then(|l| l.bloom.as_ref())
@@ -1031,10 +1097,15 @@ impl Renderer {
             saturation: look.saturation.max(0.0),
             light_tint: tint(look.light_tint),
             bloom_strength: if bloom.is_some() { look.bloom } else { 0.0 },
+            smoky: u32::from(smoky),
+            _pad: [0; 3],
         };
         queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&params));
         let light_view = light.map_or(&self.textures.neutral.view, |l| &l.view);
-        let bloom_view = bloom.unwrap_or(&self.textures.neutral.view);
+        let neutral = &self.textures.neutral.view;
+        let bloom_view = bloom.unwrap_or(neutral);
+        let smoke_view = offscreen.smoke.as_ref().unwrap_or(neutral);
+        let soft_view = light.and_then(|l| l.soft.as_ref()).unwrap_or(neutral);
         self.blit_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit"),
             layout: &self.blit_layout,
@@ -1067,35 +1138,71 @@ impl Renderer {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(bloom_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(smoke_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(soft_view),
+                },
             ],
         }));
 
-        let attachment = |view, color| {
+        let attachment = |view, load| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(color),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })
         };
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("map"),
             color_attachments: &[
-                attachment(&offscreen.view, self.background),
-                attachment(&offscreen.glow, wgpu::Color::TRANSPARENT),
+                attachment(&offscreen.view, wgpu::LoadOp::Clear(self.background)),
+                attachment(&offscreen.glow, clear),
             ],
             ..Default::default()
         });
-        if let Some(scene) = &self.scene {
-            self.draw_scene(
-                &mut pass,
-                scene,
-                &self.globals_bind_group,
-                options.show_grid,
-            );
+        let Some(scene) = &self.scene else { return };
+        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+        self.draw_art(&mut pass, &scene.art);
+        if let (Some(smoke), Some(cover)) = (&scene.art.smoke, &offscreen.smoke) {
+            // A pass of its own, as it also draws how much of it there is.
+            drop(pass);
+            let mut over = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("smoke"),
+                color_attachments: &[
+                    attachment(&offscreen.view, wgpu::LoadOp::Load),
+                    attachment(&offscreen.glow, wgpu::LoadOp::Load),
+                    attachment(cover, clear),
+                ],
+                ..Default::default()
+            });
+            over.set_pipeline(&self.smoke_pipeline);
+            over.set_bind_group(0, &self.globals_bind_group, &[]);
+            over.set_bind_group(1, &smoke.bind_group, &[]);
+            over.draw(0..6, 0..1);
+            drop(over);
+            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("grid"),
+                color_attachments: &[
+                    attachment(&offscreen.view, wgpu::LoadOp::Load),
+                    attachment(&offscreen.glow, wgpu::LoadOp::Load),
+                ],
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+        }
+        // Over the smoke too, so squares can still be counted in it.
+        if options.show_grid {
+            pass.set_pipeline(&self.grid_pipeline);
+            pass.draw(0..6, 0..1);
         }
     }
 
@@ -1112,22 +1219,9 @@ impl Renderer {
         }
     }
 
-    fn draw_scene(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        scene: &Scene,
-        globals: &wgpu::BindGroup,
-        show_grid: bool,
-    ) {
-        pass.set_bind_group(0, globals, &[]);
-        self.draw_art(pass, &scene.art);
-        if show_grid {
-            pass.set_pipeline(&self.grid_pipeline);
-            pass.draw(0..6, 0..1);
-        }
-    }
-
-    /// Draws one level from the ground up. The globals are already bound.
+    /// Draws one level from the ground up, all but its smoke, which lies
+    /// over whatever else is drawn and isn't what light bounces off. The
+    /// globals are already bound.
     fn draw_art(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt) {
         if let Some(terrain) = &art.terrain {
             pass.set_pipeline(&self.terrain_pipeline);
@@ -1254,7 +1348,8 @@ impl Renderer {
                 ],
                 ..Default::default()
             });
-            self.draw_scene(&mut pass, scene, &self.bake_globals_bind_group, false);
+            pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
+            self.draw_art(&mut pass, &scene.art);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1298,6 +1393,7 @@ impl Renderer {
             albedo,
             glow,
             bloom: None,
+            soft: None,
         });
     }
 
@@ -1316,33 +1412,31 @@ impl Renderer {
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
 
-    fn create_offscreen(&self, device: &wgpu::Device, size: UVec2) -> Offscreen {
-        let target = |label, format| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: size.x,
-                        height: size.y,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        Offscreen {
-            size,
-            view: target("map offscreen", OFFSCREEN_FORMAT),
-            glow: target("map glow", GLOW_FORMAT),
-        }
-    }
+/// A texture over the view, to draw a part of the map's picture into.
+fn map_target(
+    device: &wgpu::Device,
+    size: UVec2,
+    label: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
 }
 
 /// The textures a level's terrain blends.
@@ -1482,6 +1576,10 @@ mod shader_tests {
             (
                 "water",
                 format!("{common}\n{}", include_str!("shaders/water.wgsl")),
+            ),
+            (
+                "smoke",
+                format!("{common}\n{}", include_str!("shaders/smoke.wgsl")),
             ),
             ("blit", include_str!("shaders/blit.wgsl").to_owned()),
             ("bloom", include_str!("shaders/bloom.wgsl").to_owned()),

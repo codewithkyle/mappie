@@ -20,6 +20,7 @@ pub mod points;
 pub mod portals;
 pub mod resize;
 pub mod rooms;
+pub mod smoke;
 pub mod sun;
 pub mod terrain;
 mod tiles;
@@ -33,6 +34,7 @@ use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 pub use look::Look;
+pub use smoke::Smoke;
 pub use sun::{Sky, Sun};
 
 pub use color::Color;
@@ -209,6 +211,9 @@ pub struct Level {
     pub cave: Option<Cave>,
     /// Drawn over the floors and the "Below Water" layer, under the rest.
     pub water: Option<Water>,
+    /// Smoke, fog or haze, drawn over everything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoke: Option<Smoke>,
     pub patterns: Vec<Pattern>,
     pub walls: Vec<Wall>,
     /// All doors/windows, freestanding or attached to a wall.
@@ -959,6 +964,9 @@ impl Document {
             }
             if let Some(water) = &mut level.water {
                 lost |= water.area.repair();
+            }
+            if let Some(smoke) = &mut level.smoke {
+                lost |= smoke.area.repair();
             }
             if lost {
                 notes.push(format!(

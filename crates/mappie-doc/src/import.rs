@@ -327,6 +327,7 @@ impl Importer {
             cave: l.cave.as_ref().and_then(|c| self.cave(id, c, world)),
             // Dungeondraft's water stays in `unmodeled` until it's decoded.
             water: None,
+            smoke: None,
             sun: Default::default(),
             sky: Default::default(),
             look: Default::default(),

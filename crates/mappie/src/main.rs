@@ -23,6 +23,7 @@ mod room;
 mod scatter;
 mod select;
 mod settings;
+mod smoke;
 mod terrain;
 mod theme;
 mod thumbs;

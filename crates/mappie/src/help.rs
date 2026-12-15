@@ -151,7 +151,7 @@ const COLUMNS: [&[Group]; 3] = [
             ],
         ),
         (
-            "Cave and Water",
+            "Cave, Water and Smoke",
             &[
                 ("Drag", "Paint"),
                 ("Right-drag, Alt+drag", "Erase"),

@@ -52,9 +52,9 @@ const ARRANGE: [(Arrange, &str, &str, &str); 4] = [
     ),
 ];
 
-/// The highest seed picked at random for clouds: short enough to read out
+/// The highest seed picked at random for clouds and smoke: short enough to read out
 /// or write down.
-const MAX_SHUFFLED_SEED: u32 = 9999;
+pub(crate) const MAX_SHUFFLED_SEED: u32 = 9999;
 
 /// What a group on the Global page says beside its title.
 fn off(on: bool) -> &'static str {
@@ -232,11 +232,11 @@ impl App {
             if ui
                 .add(egui::Button::selectable(
                     self.settings.moving_water,
-                    "Moving Water",
+                    "Moving Water and Smoke",
                 ))
                 .on_hover_text(
-                    "Let water's ripples move. The map is then redrawn all the time while \
-                     there's water, which takes more power.",
+                    "Let water's ripples move and smoke drift. The map is then redrawn all \
+                     the time while there's any of either, which takes more power.",
                 )
                 .clicked()
             {
@@ -351,18 +351,25 @@ impl App {
     }
 
     pub(crate) fn tool_rail(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(2.0);
-            for tool in TOOLS {
-                let tip = format!("{}  ({})\n{}", tool.name, tool.key, tool.about);
-                if theme::rail_button(ui, RAIL_TILE, tool.glyph, tool.name, self.tool == tool.tool)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    self.set_tool(tool.tool);
+        // In a short window the last tools are a scroll away, with no bar:
+        // there's no room for one beside them.
+        let scroll = egui::ScrollArea::vertical()
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        scroll.show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add_space(2.0);
+                for tool in TOOLS {
+                    let tip = format!("{}  ({})\n{}", tool.name, tool.key, tool.about);
+                    let on = self.tool == tool.tool;
+                    if theme::rail_button(ui, RAIL_TILE, tool.glyph, tool.name, on)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.set_tool(tool.tool);
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -435,6 +442,13 @@ impl App {
                 let water = open.doc.levels[self.level].water.as_ref();
                 if let Some(water) = self.water.assets_ui(ui, water) {
                     self.edit(|t| t.set_water(Some(water), "Change water look", false));
+                }
+            }
+            Tool::Smoke => {
+                let Some(open) = &self.doc else { return };
+                let smoke = open.doc.levels[self.level].smoke.as_ref();
+                if let Some(smoke) = self.smoke.assets_ui(ui, smoke) {
+                    self.edit(|t| t.set_smoke(Some(smoke), "Change smoke look", false));
                 }
             }
             Tool::Prefab => {
@@ -540,6 +554,14 @@ impl App {
                 let water = open.doc.levels[self.level].water.as_ref();
                 if let Some((water, label, merge)) = self.water.options_ui(ui, water) {
                     self.edit(|t| t.set_water(water, label, merge));
+                }
+            }
+            Tool::Smoke => {
+                let Some(open) = &self.doc else { return };
+                let smoke = open.doc.levels[self.level].smoke.as_ref();
+                let edited = self.smoke.options_ui(ui, smoke, &open.doc.grid);
+                if let Some((smoke, label, merge)) = edited {
+                    self.edit(|t| t.set_smoke(smoke, label, merge));
                 }
             }
             Tool::Prefab => {
@@ -1535,6 +1557,19 @@ impl App {
                 }
                 crate::water::Mode::Paint => {
                     "Drag to paint water  ·  Right-drag or Alt erases  ·  [ ] brush size  ·  \
+                     Choose a look on the left"
+                }
+            },
+            Tool::Smoke => match self.smoke.mode {
+                crate::smoke::Mode::Shape => {
+                    "Drag for a rectangle  ·  Click corners for any shape  ·  Alt when finishing \
+                     cuts it out"
+                }
+                crate::smoke::Mode::Erase => {
+                    "Drag to erase  ·  Right-drag or Alt paints  ·  [ ] brush size"
+                }
+                crate::smoke::Mode::Paint => {
+                    "Drag to paint smoke  ·  Right-drag or Alt erases  ·  [ ] brush size  ·  \
                      Choose a look on the left"
                 }
             },

@@ -113,7 +113,7 @@ impl WaterGpu {
 
 /// `x` as a half-precision float, for values well within its range
 /// (distances of a few hundred at most); tiny ones become zero.
-fn f16_bits(x: f32) -> u16 {
+pub(crate) fn f16_bits(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;

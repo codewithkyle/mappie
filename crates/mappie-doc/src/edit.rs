@@ -8,6 +8,7 @@ use glam::Vec2;
 
 use crate::cave::CaveChange;
 use crate::resize::Resize;
+use crate::smoke::SmokeChange;
 use crate::terrain::TerrainChange;
 use crate::water::WaterChange;
 use crate::{Document, ElementId, Level, Light, Object, PathElement, Pattern, Portal, Tiles, Wall};
@@ -398,6 +399,7 @@ pub struct Edit {
     terrain: Option<TerrainChange>,
     cave: Option<CaveChange>,
     water: Option<WaterChange>,
+    smoke: Option<SmokeChange>,
     resize: Option<Resize>,
 }
 
@@ -411,6 +413,7 @@ impl Edit {
             terrain: Some(change),
             cave: None,
             water: None,
+            smoke: None,
             resize: None,
         }
     }
@@ -424,6 +427,7 @@ impl Edit {
             terrain: None,
             cave: Some(change),
             water: None,
+            smoke: None,
             resize: None,
         }
     }
@@ -437,6 +441,21 @@ impl Edit {
             terrain: None,
             cave: None,
             water: Some(change),
+            smoke: None,
+            resize: None,
+        }
+    }
+
+    /// A step that changed only the smoke, which has already been applied.
+    pub fn smoke(label: impl Into<String>, level: usize, change: SmokeChange) -> Self {
+        Self {
+            label: label.into(),
+            level,
+            changes: Vec::new(),
+            terrain: None,
+            cave: None,
+            water: None,
+            smoke: Some(change),
             resize: None,
         }
     }
@@ -450,6 +469,7 @@ impl Edit {
             terrain: None,
             cave: None,
             water: None,
+            smoke: None,
             resize: Some(change),
         }
     }
@@ -470,11 +490,16 @@ impl Edit {
         self.water.is_some()
     }
 
+    pub fn changes_smoke(&self) -> bool {
+        self.smoke.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
             && self.terrain.is_none()
             && self.cave.is_none()
             && self.water.is_none()
+            && self.smoke.is_none()
             && self.resize.is_none()
     }
 
@@ -498,6 +523,9 @@ impl Edit {
         if let Some(w) = &self.water {
             w.apply(level, false);
         }
+        if let Some(s) = &self.smoke {
+            s.apply(level, false);
+        }
     }
 
     /// Takes the edit back without going through a history, for one that
@@ -515,6 +543,9 @@ impl Edit {
         }
         if let Some(t) = &self.terrain {
             t.apply(level, &doc.grid, true);
+        }
+        if let Some(s) = &self.smoke {
+            s.apply(level, true);
         }
         if let Some(w) = &self.water {
             w.apply(level, true);
@@ -552,6 +583,9 @@ impl Edit {
             && pair(&self.water, &later.water, |c| {
                 matches!(c, WaterChange::Replaced { .. })
             })
+            && pair(&self.smoke, &later.smoke, |c| {
+                matches!(c, SmokeChange::Replaced { .. })
+            })
     }
 
     /// Elements that exist after the edit (`after = true`) or before it.
@@ -585,6 +619,7 @@ impl<'a> EditBuilder<'a> {
                 terrain: None,
                 cave: None,
                 water: None,
+                smoke: None,
                 resize: None,
             },
         }
@@ -746,6 +781,13 @@ impl History {
                 Some(WaterChange::Replaced { after, .. }),
                 Some(WaterChange::Replaced { after: now, .. }),
             ) = (&mut last.water, edit.water)
+            {
+                *after = now;
+            }
+            if let (
+                Some(SmokeChange::Replaced { after, .. }),
+                Some(SmokeChange::Replaced { after: now, .. }),
+            ) = (&mut last.smoke, edit.smoke)
             {
                 *after = now;
             }

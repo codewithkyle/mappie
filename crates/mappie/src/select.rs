@@ -20,9 +20,10 @@ use mappie_doc::cave::CaveChange;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
 use mappie_doc::points::{self, Vertex};
 use mappie_doc::portals::{self, Search};
+use mappie_doc::smoke::SmokeChange;
 use mappie_doc::terrain::{Region, TerrainChange};
 use mappie_doc::water::WaterChange;
-use mappie_doc::{Cave, Document, ElementId, Level, Light, Terrain, Water};
+use mappie_doc::{Cave, Document, ElementId, Level, Light, Smoke, Terrain, Water};
 use mappie_render::mesh::{PATH_SUBDIVISIONS, path_centerline};
 
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
@@ -60,6 +61,11 @@ impl Changed {
         lighting: true,
         terrain: false,
         painted: None,
+    };
+    /// What's drawn changed, but not how it's lit.
+    const DRAWN: Changed = Changed {
+        lighting: false,
+        ..Self::EDIT
     };
 
     pub fn merge(&mut self, other: Changed) {
@@ -228,6 +234,28 @@ impl Target<'_> {
         self.history
             .push_merging(Edit::water(label, self.level, change), merge);
         Changed::EDIT
+    }
+
+    /// Records a smoke stroke or fill that has already been applied. Light
+    /// takes no notice of smoke, so the level isn't lit again.
+    pub(crate) fn commit_smoke(&mut self, label: &str, change: SmokeChange) -> Changed {
+        self.history.push(Edit::smoke(label, self.level, change));
+        Changed::DRAWN
+    }
+
+    /// Replaces the level's smoke (or takes it away) as one undo step;
+    /// `merge` folds it into the last step if that was the same kind of
+    /// change, as when dragging a slider.
+    pub fn set_smoke(&mut self, smoke: Option<Smoke>, label: &str, merge: bool) -> Changed {
+        let level = &mut self.doc.levels[self.level];
+        let before = std::mem::replace(&mut level.smoke, smoke.clone());
+        let change = SmokeChange::Replaced {
+            before,
+            after: smoke,
+        };
+        self.history
+            .push_merging(Edit::smoke(label, self.level, change), merge);
+        Changed::DRAWN
     }
 
     /// Replaces the level's terrain as one undo step.
