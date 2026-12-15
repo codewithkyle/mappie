@@ -195,7 +195,9 @@ pub struct SunSettings {
 
 /// Light from the open sky, which is already in the picture: each spot
 /// gets as much as it sees open sky, so open ground gets all of it, the
-/// foot of a wall less, and the inside of rooms and caves none. Like
+/// foot of a wall less, and the inside of rooms and caves what comes in
+/// through their openings (made much of, as eyes do indoors, and never
+/// more than the ground outside an opening gets). Like
 /// [`SunSettings`], it's part of how bright [`Environment::ambient_light`]
 /// says open ground is when lighting isn't baked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

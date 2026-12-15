@@ -277,24 +277,33 @@ fn the_sun_comes_into_rooms_through_doorways_as_far_as_the_roof_lets_it() {
     let shut = brightness(&mut gpu, &doc, &spots);
     assert!(shut.iter().all(|&b| b < 20.0), "{shut:?}");
 
-    // The sky's light comes in too, less the further in: through the
-    // doorway, a tunnel as long as the wall is thick, a little of the sky
-    // is to be seen, up to the roof's edge.
+    // The sky's light comes in too, made much of as eyes do in a room:
+    // about as bright just inside as in the doorway, less the further in
+    // and less again out of the doorway's sight, in the corner beside it.
+    // It's never brighter than the ground outside the door.
     doc.levels[0].portals[0].closed = false;
     let level = &mut doc.levels[0];
     level.sun.enabled = false;
     level.sky.intensity = 1.0;
     level.sky.color = Color::WHITE;
-    let sky_spots = [cells(4.8, 5.0), cells(5.5, 5.0), cells(7.0, 5.0)];
+    let sky_spots = [
+        cells(3.2, 5.0),
+        cells(4.8, 5.0),
+        cells(5.5, 5.0),
+        cells(7.0, 5.0),
+        cells(5.5, 3.7),
+    ];
     gpu.load_level(&doc, 0, &assets);
     let sky = brightness(&mut gpu, &doc, &sky_spots);
     eprintln!("sky through the doorway {sky:?}");
-    let [door, near, far] = sky[..] else {
+    let [outside, door, near, far, corner] = sky[..] else {
         unreachable!()
     };
-    assert!(door > 10.0 && door > near && near > far, "{sky:?}");
+    assert!(door > 60.0 && (door - near).abs() < 10.0, "{sky:?}");
+    assert!(far < near - 5.0 && corner < far - 5.0, "{sky:?}");
+    assert!(sky[1..].iter().all(|&b| b < outside), "{sky:?}");
     doc.levels[0].portals[0].closed = true;
     gpu.load_level(&doc, 0, &assets);
     let shut = brightness(&mut gpu, &doc, &sky_spots);
-    assert!(shut.iter().all(|&b| b < 5.0), "{shut:?}");
+    assert!(shut[1..].iter().all(|&b| b < 5.0), "{shut:?}");
 }

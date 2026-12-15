@@ -1,7 +1,8 @@
-//! Map lighting: every light's direct contribution with soft shadows, plus
-//! light bounced off lit surfaces (radiance cascades). It's computed on a
-//! grid over the map, only when the level or lighting settings change, and
-//! multiplied into the map when it's displayed.
+//! Map lighting: every light's direct contribution with soft shadows, the
+//! sun, the sky (with what comes in under roofs through openings), and
+//! light bounced off lit surfaces. Radiance cascades gather the last two.
+//! It's computed on a grid over the map, only when the level or lighting
+//! settings change, and multiplied into the map when it's displayed.
 
 use std::collections::HashMap;
 
@@ -22,6 +23,9 @@ const MAX_CASCADES: u32 = 7;
 const BASE_INTERVAL: f32 = 2.0;
 /// Bounced light is traced this many `bounce_reach`es before it's ignored.
 const REACH_MULTIPLE: f32 = 6.0;
+/// Daylight is traced this many cells in under a roof, at least: further
+/// in than that an opening lights too little to show.
+const DAYLIGHT_REACH: f32 = 16.0;
 
 const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Format of the map-space images the bake reads: the map's colors
@@ -35,25 +39,33 @@ pub struct LightGrid {
     pub size: UVec2,
     /// World units per texel.
     pub texel: f32,
+    /// How many cascades gather bounced light.
     pub cascades: u32,
+    /// How many gather the daylight that comes in under roofs.
+    pub daylight_cascades: u32,
 }
 
 impl LightGrid {
-    pub fn new(map_size: Vec2, settings: &Lighting) -> Self {
+    pub fn new(map_size: Vec2, cell_size: f32, settings: &Lighting) -> Self {
         let texel = (map_size.max_element() / MAX_GRID_DIM).max(MIN_TEXEL);
         let texels = (map_size / texel).ceil().max(Vec2::ONE);
-        // Enough cascades to cover the map, or as far as bounced light gets.
-        let reach = (settings.bounce_reach / texel * REACH_MULTIPLE).min(texels.length());
-        let cascades = (2..MAX_CASCADES)
-            .find(|&n| interval_start(n) >= reach)
-            .unwrap_or(MAX_CASCADES);
+        // Enough cascades to cover the map, or as far as the light gets.
+        let cascades_for = |reach: f32| {
+            let reach = (reach / texel).min(texels.length());
+            (2..MAX_CASCADES)
+                .find(|&n| interval_start(n) >= reach)
+                .unwrap_or(MAX_CASCADES)
+        };
+        let cascades = cascades_for(settings.bounce_reach * REACH_MULTIPLE);
+        let daylight_cascades = cascades_for(DAYLIGHT_REACH * cell_size);
         // The top cascade's probes are 2^cascades texels apart and must tile the grid.
-        let align = 1 << cascades;
+        let align = 1 << cascades.max(daylight_cascades);
         let size = texels.as_uvec2().map(|v| v.next_multiple_of(align));
         Self {
             size,
             texel,
             cascades,
+            daylight_cascades,
         }
     }
 
@@ -311,10 +323,11 @@ impl Pass {
 }
 
 /// Every lighting shader, with the sources they're assembled from.
-pub(crate) fn shader_sources() -> [(&'static str, String); 8] {
+pub(crate) fn shader_sources() -> [(&'static str, String); 9] {
     let common = include_str!("shaders/light_common.wgsl");
     let trace = include_str!("shaders/light_trace.wgsl");
     let one_way = include_str!("shaders/light_one_way.wgsl");
+    let gather = include_str!("shaders/light_gather.wgsl");
     [
         (
             "light_sdf",
@@ -348,8 +361,15 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 8] {
         (
             "light_cascade",
             format!(
-                "{common}\n{trace}\n{one_way}\n{}",
+                "{common}\n{trace}\n{one_way}\n{gather}\n{}",
                 include_str!("shaders/light_cascade.wgsl")
+            ),
+        ),
+        (
+            "light_daylight",
+            format!(
+                "{common}\n{trace}\n{one_way}\n{gather}\n{}",
+                include_str!("shaders/light_daylight.wgsl")
             ),
         ),
         (
@@ -371,6 +391,7 @@ pub struct LightBaker {
     emit: Pass,
     mip: Pass,
     cascade: Pass,
+    daylight: Pass,
     resolve: Pass,
     combine: Pass,
     sampler: wgpu::Sampler,
@@ -398,7 +419,17 @@ struct SkyKey {
 impl LightBaker {
     pub fn new(device: &wgpu::Device) -> Self {
         use Res::*;
-        let [sdf, sky, direct, emit, mip, cascade, resolve, combine] = shader_sources();
+        let [
+            sdf,
+            sky,
+            direct,
+            emit,
+            mip,
+            cascade,
+            daylight,
+            resolve,
+            combine,
+        ] = shader_sources();
         let rw = Storage { read_only: false };
         let ro = Storage { read_only: true };
         Self {
@@ -463,15 +494,22 @@ impl LightBaker {
                     Uniform,
                     ro,
                     Texture,
+                    StorageTexture,
+                    ro,
+                    Texture,
                     Sampler,
                     Texture,
                     Texture,
                     Texture,
-                    StorageTexture,
-                    ro,
-                    Texture,
                 ],
                 &["main"],
+            ),
+            daylight: Pass::new(
+                device,
+                daylight.0,
+                &daylight.1,
+                &[Uniform, ro, Texture, StorageTexture, ro, Texture, Texture],
+                &["main", "finish"],
             ),
             resolve: Pass::new(
                 device,
@@ -671,13 +709,14 @@ impl LightBaker {
             ],
             cloud_seed: [sun.cloud_seed, 0, 0, 0],
         };
-        let uniform = |pass_arg: u32| {
+        let uniform_of = |grid: GridUniform| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("light grid"),
-                contents: bytemuck::bytes_of(&GridUniform { pass_arg, ..base }),
+                contents: bytemuck::bytes_of(&grid),
                 usage: wgpu::BufferUsages::UNIFORM,
             })
         };
+        let uniform = |pass_arg: u32| uniform_of(GridUniform { pass_arg, ..base });
         let size = grid.size;
         let texels = u64::from(size.x * size.y);
         let storage = |label, values: u64| {
@@ -779,6 +818,30 @@ impl LightBaker {
             pass.dispatch_workgroups(gx, gy, gz);
         }
 
+        // What the cascades work in, for daylight and then bounced light.
+        let one_way = one_way_segments(level, grid.texel);
+        let one_way_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("one-way lines"),
+            contents: bytemuck::cast_slice(&one_way),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let cascades = [
+            texture("cascade a", size, 1, true),
+            texture("cascade b", size, 1, true),
+        ];
+        let cascade_views = cascades.each_ref().map(view);
+        let cascade_uniforms = |count: u32| -> Vec<wgpu::Buffer> {
+            (0..count)
+                .map(|i| {
+                    uniform_of(GridUniform {
+                        pass_arg: i,
+                        cascade_count: count,
+                        ..base
+                    })
+                })
+                .collect()
+        };
+
         // How open the sky is: heights with max-mips, then every other
         // texel looks around. Without sky light it's never read.
         let sky_key = SkyKey {
@@ -797,7 +860,9 @@ impl LightBaker {
         } else {
             UVec2::ONE
         };
-        let sky_open = cached.unwrap_or_else(|| texture("open sky", sky_size, 1, true));
+        let sky_open = cached.unwrap_or_else(|| texture("sky light", sky_size, 1, true));
+        // Under roofs the sky's light is what comes in through openings.
+        let daylight = covered;
         if base.sky_on != 0
             && self
                 .sky_cache
@@ -837,6 +902,12 @@ impl LightBaker {
                 let (x, y, z) = groups((size >> level).max(UVec2::ONE));
                 pass.dispatch_workgroups(x, y, z);
             }
+            let outdoors = if daylight {
+                texture("open sky", sky_size, 1, true)
+            } else {
+                sky_open.clone()
+            };
+            let outdoors_view = view(&outdoors);
             pass.set_pipeline(&self.sky.pipelines[0]);
             pass.set_bind_group(
                 0,
@@ -846,7 +917,7 @@ impl LightBaker {
                         u.as_entire_binding(),
                         sdf.as_entire_binding(),
                         wgpu::BindingResource::TextureView(mask),
-                        wgpu::BindingResource::TextureView(&view(&sky_open)),
+                        wgpu::BindingResource::TextureView(&outdoors_view),
                         wgpu::BindingResource::TextureView(&view(&heights)),
                     ],
                 ),
@@ -854,6 +925,39 @@ impl LightBaker {
             );
             let (x, y, z) = groups(sky_size);
             pass.dispatch_workgroups(x, y, z);
+            if daylight {
+                // Cascades, top down, each merging the one above; then
+                // cascade 0 fills in the covered spots.
+                let bind = |u: &wgpu::Buffer, upper, out| {
+                    self.daylight.bind(
+                        device,
+                        &[
+                            u.as_entire_binding(),
+                            sdf.as_entire_binding(),
+                            wgpu::BindingResource::TextureView(upper),
+                            wgpu::BindingResource::TextureView(out),
+                            one_way_buf.as_entire_binding(),
+                            wgpu::BindingResource::TextureView(mask),
+                            wgpu::BindingResource::TextureView(&outdoors_view),
+                        ],
+                    )
+                };
+                let uniforms = cascade_uniforms(grid.daylight_cascades);
+                pass.set_pipeline(&self.daylight.pipelines[0]);
+                for i in (0..grid.daylight_cascades).rev() {
+                    let out = i as usize % 2;
+                    let group = bind(
+                        &uniforms[i as usize],
+                        &cascade_views[1 - out],
+                        &cascade_views[out],
+                    );
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.dispatch_workgroups(gx, gy, gz);
+                }
+                pass.set_pipeline(&self.daylight.pipelines[1]);
+                pass.set_bind_group(0, &bind(&u, &cascade_views[0], &view(&sky_open)), &[]);
+                pass.dispatch_workgroups(x, y, z);
+            }
             self.sky_cache = Some((sky_key, sky_open.clone()));
         }
 
@@ -861,12 +965,6 @@ impl LightBaker {
         let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lights"),
             contents: bytemuck::cast_slice(&lights),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let one_way = one_way_segments(level, grid.texel);
-        let one_way_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("one-way lines"),
-            contents: bytemuck::cast_slice(&one_way),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let direct = texture("direct light", size, 1, true);
@@ -932,12 +1030,8 @@ impl LightBaker {
         }
 
         // Cascades, top down, each merging the one above.
-        let cascades = [
-            texture("cascade a", size, 1, true),
-            texture("cascade b", size, 1, true),
-        ];
-        let cascade_views = cascades.each_ref().map(view);
         let emission_view = view(&emission);
+        let uniforms = cascade_uniforms(grid.cascades);
         pass.set_pipeline(&self.cascade.pipelines[0]);
         for i in (0..grid.cascades).rev() {
             let out = i as usize % 2;
@@ -946,15 +1040,15 @@ impl LightBaker {
                 &self.cascade.bind(
                     device,
                     &[
-                        uniform(i).as_entire_binding(),
+                        uniforms[i as usize].as_entire_binding(),
                         sdf.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&cascade_views[1 - out]),
+                        wgpu::BindingResource::TextureView(&cascade_views[out]),
+                        one_way_buf.as_entire_binding(),
                         wgpu::BindingResource::TextureView(&emission_view),
                         wgpu::BindingResource::Sampler(&self.sampler),
                         wgpu::BindingResource::TextureView(albedo),
                         wgpu::BindingResource::TextureView(&surface_view),
-                        wgpu::BindingResource::TextureView(&cascade_views[1 - out]),
-                        wgpu::BindingResource::TextureView(&cascade_views[out]),
-                        one_way_buf.as_entire_binding(),
                         wgpu::BindingResource::TextureView(glow),
                     ],
                 ),
@@ -1020,13 +1114,13 @@ mod tests {
     #[test]
     fn grid_covers_map_in_whole_top_cascade_blocks() {
         let settings = Lighting::default();
-        let g = LightGrid::new(Vec2::new(10240.0, 5120.0), &settings);
+        let g = LightGrid::new(Vec2::new(10240.0, 5120.0), 256.0, &settings);
         assert_eq!(g.texel, 8.0);
         // Reach 384 * 6 / 8 = 288 texels; cascade 5 starts at 682.
         assert_eq!(g.cascades, 5);
         assert_eq!(g.size, UVec2::new(1280, 640));
 
-        let big = LightGrid::new(Vec2::new(30000.0, 1000.0), &settings);
+        let big = LightGrid::new(Vec2::new(30000.0, 1000.0), 256.0, &settings);
         assert!(big.size.x <= MAX_GRID_DIM as u32 + (1 << big.cascades));
         assert_eq!(big.size % (1 << big.cascades), UVec2::ZERO);
         assert!(big.world_size().cmpge(Vec2::new(30000.0, 1000.0)).all());

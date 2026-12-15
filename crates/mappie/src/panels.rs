@@ -954,7 +954,8 @@ impl App {
                 theme::form(ui, "sky", |ui| {
                     let label = ui.label("Sky light").on_hover_text(
                         "Light from the open sky: open ground gets all of it, the foot \
-                     of a wall and narrow alleys less, and rooms and caves none. \
+                     of a wall and narrow alleys less. Rooms and caves get what \
+                     comes in through open doors, windows and cave mouths. \
                      0 for none.",
                     );
                     ui.add(egui::Slider::new(&mut sky.intensity, 0.0..=2.0).max_decimals(2))

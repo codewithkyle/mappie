@@ -1198,7 +1198,7 @@ impl Renderer {
         if !settings.enabled {
             return;
         }
-        let grid = LightGrid::new(scene.map_size, settings);
+        let grid = LightGrid::new(scene.map_size, doc.grid.cell_size, settings);
         let target = |label, format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {

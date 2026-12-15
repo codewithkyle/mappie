@@ -101,10 +101,11 @@ impl Sun {
 }
 
 /// Light from the open sky. Each spot gets as much of it as it sees open
-/// sky above it, so open ground gets all of it, the foot of a wall and a
-/// narrow alley less, and roofed areas none: shade that looks lit, not
-/// just tinted. It's added to the level's ambient light the way lights
-/// are, and its intensity is 0 (none) unless set.
+/// sky above it, so open ground gets all of it, and the foot of a wall and
+/// a narrow alley less: shade that looks lit, not just tinted. Roofed
+/// areas get what comes in through open doors, windows and cave mouths,
+/// which is how a room is lit by day. It's added to the level's ambient
+/// light the way lights are, and its intensity is 0 (none) unless set.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sky {
@@ -183,7 +184,8 @@ impl TimeOfDay {
         let sky = |color, intensity| Sky { intensity, color };
         let rgb = |r, g, b| Color::rgba(r, g, b, 255);
         // Open sunlit ground adds up to about white, and open shade to
-        // about half of it; roofed areas get the ambient light alone.
+        // about half of it; roofed areas get the ambient light, and the
+        // sky's through their openings.
         let (sun, sky, ambient) = match self {
             Self::Day => (
                 sun(45.0, rgb(255, 244, 224), 0.5, 1.5),
