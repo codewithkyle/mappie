@@ -415,6 +415,7 @@ mod tests {
             next_id: 100,
             object_shadows: Default::default(),
             lighting: Default::default(),
+            water_effects: Default::default(),
             levels: vec![level],
             imported_from: None,
         }

@@ -4291,6 +4291,38 @@ fn groups_on_the_global_page_fold_away_and_stay_that_way() {
 }
 
 #[test]
+fn water_effects_are_set_on_the_global_page() {
+    let Some(mut h) = harness() else { return };
+    let effects = |h: &Harness<App>| h.state().doc.as_ref().unwrap().doc.water_effects;
+    h.get_by_label("Global").click();
+    h.run_steps(2);
+    fold(&mut h, "Water effects");
+    assert_eq!(effects(&h), mappie_doc::WaterEffects::default());
+    for (name, value) in [
+        ("Refraction", 0.8),
+        ("Caustic size", 2.0),
+        ("Caustics", 0.0),
+        ("Glints", 0.25),
+    ] {
+        h.get_by_role_and_label(Role::Slider, name)
+            .set_value_accesskit(value);
+        h.run_steps(3);
+    }
+    let set = mappie_doc::WaterEffects {
+        refraction: 0.8,
+        caustics: 0.0,
+        caustic_size: 2.0,
+        glints: 0.25,
+    };
+    assert_eq!(effects(&h), set);
+    assert!(h.state().doc.as_ref().unwrap().settings_changed);
+    // Without caustics there's no size to set.
+    let size = h.get_by_role_and_label(Role::Slider, "Caustic size");
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&size).is_disabled());
+    shot(&mut h, "water-effects");
+}
+
+#[test]
 fn the_look_and_clouds_are_set_on_the_global_page() {
     let Some(mut h) = harness() else { return };
     let look = |h: &Harness<App>| current_level(h).look;

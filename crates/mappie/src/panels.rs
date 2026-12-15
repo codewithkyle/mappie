@@ -748,6 +748,7 @@ impl App {
         self.lighting_section(ui);
         self.sun_section(ui);
         self.look_section(ui);
+        self.water_section(ui);
         self.shadow_section(ui);
         self.problems_section(ui);
         self.packs_section(ui);
@@ -1155,6 +1156,59 @@ impl App {
             });
         });
         if *look != before {
+            open.settings_changed = true;
+            self.update_look();
+        }
+    }
+
+    /// How water plays with light, on every level. Edits show live, without
+    /// relighting.
+    fn water_section(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &mut self.doc else { return };
+        let effects = &mut open.doc.water_effects;
+        let before = *effects;
+        theme::fold(ui, "Water effects", off(!effects.is_off()), false, |ui| {
+            theme::form(ui, "water effects", |ui| {
+                let label = ui.label("Refraction").on_hover_text(
+                    "How much ripples bend what's seen through the water. \
+                     0 for none. It shows best over rocks, gravel and sunken things.",
+                );
+                ui.add(egui::Slider::new(&mut effects.refraction, 0.0..=1.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui.label("Caustics").on_hover_text(
+                    "The bright, shifting net of lines that ripples gather light into \
+                     on the bottom. It takes the colour of the lights, sun or moon \
+                     that reach the water, and stays out of shadows. 0 for none.",
+                );
+                ui.add(egui::Slider::new(&mut effects.caustics, 0.0..=1.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui
+                    .label("Caustic size")
+                    .on_hover_text("How wide the net's meshes are, in cells");
+                ui.add_enabled(
+                    effects.caustics > 0.0,
+                    egui::Slider::new(&mut effects.caustic_size, 0.25..=4.0)
+                        .logarithmic(true)
+                        .max_decimals(2),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui.label("Glints").on_hover_text(
+                    "Sparks where the ripples mirror a light, the sun or the moon, \
+                     in its colour. 0 for none.",
+                );
+                ui.add(egui::Slider::new(&mut effects.glints, 0.0..=1.0).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+            });
+            ui.weak("For water on every level. Still water, with its Ripples at 0, shows none.");
+        });
+        if *effects != before {
             open.settings_changed = true;
             self.update_look();
         }

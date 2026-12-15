@@ -513,6 +513,18 @@ struct LightingArgs {
     /// How much of it there is, 0 to 1.
     #[arg(long, default_value_t = 1.0)]
     smoke_amount: f32,
+    /// How much water's ripples bend what's beneath, 0 to 1.
+    #[arg(long)]
+    refraction: Option<f32>,
+    /// How strong the light water gathers on the bottom is, 0 to 1.
+    #[arg(long)]
+    caustics: Option<f32>,
+    /// How wide that light's meshes are, in cells.
+    #[arg(long)]
+    caustic_size: Option<f32>,
+    /// How brightly water glints, 0 to 1.
+    #[arg(long)]
+    glints: Option<f32>,
     /// Start every level's look from a preset, before the other look
     /// options: neutral, warm, cold, moonlit, golden or vivid.
     #[arg(long)]
@@ -549,6 +561,11 @@ impl LightingArgs {
         l.bounce_reach = self.bounce_reach.unwrap_or(l.bounce_reach);
         l.brightness = self.brightness.unwrap_or(l.brightness);
         l.wall_height = self.wall_height.unwrap_or(l.wall_height);
+        let w = &mut doc.water_effects;
+        w.refraction = self.refraction.unwrap_or(w.refraction);
+        w.caustics = self.caustics.unwrap_or(w.caustics);
+        w.caustic_size = self.caustic_size.unwrap_or(w.caustic_size);
+        w.glints = self.glints.unwrap_or(w.glints);
         let ambient = match &self.ambient {
             Some(hex) => Some(
                 mappie_doc::Color::from_hex(hex)

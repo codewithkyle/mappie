@@ -1,6 +1,5 @@
 // Water, drawn over the whole map from how far each point is from the
-// shore. Everything here is worked out from that distance and some noise:
-// no textures.
+// shore, some noise and waves, what's beneath it and the light it's in.
 
 struct WaterParams {
     /// Colours, sRGB with straight alpha (how much they hide beneath).
@@ -30,6 +29,34 @@ struct WaterParams {
 @group(1) @binding(1) var shore_samp: sampler;
 @group(1) @binding(2) var<uniform> water: WaterParams;
 
+/// How water plays with light, on every level (`mappie_doc::WaterEffects`).
+struct Effects {
+    /// World size the light textures cover, from (0, 0).
+    light_size: vec2<f32>,
+    /// All 0..1.
+    refraction: f32,
+    caustics: f32,
+    glints: f32,
+    /// How wide the caustics' meshes are, in cells.
+    caustic_size: f32,
+    /// Whether the map is lit; if not, plain daylight makes the glints and
+    /// caustics.
+    lit: f32,
+    _pad: f32,
+}
+
+@group(2) @binding(0) var<uniform> effects: Effects;
+/// The map under the water as already drawn, pixel for pixel: its colours
+/// and what glows.
+@group(2) @binding(1) var beneath: texture_2d<f32>;
+@group(2) @binding(2) var beneath_glow: texture_2d<f32>;
+/// The light the water is in (light_water.wgsl): the strongest at each
+/// spot, the rest, and how the water must slope to mirror them.
+@group(2) @binding(3) var first_light: texture_2d<f32>;
+@group(2) @binding(4) var rest_light: texture_2d<f32>;
+@group(2) @binding(5) var light_slopes: texture_2d<f32>;
+@group(2) @binding(6) var clamp_samp: sampler;
+
 const TAU: f32 = 6.2831853;
 
 fn hash(p: vec2<i32>) -> f32 {
@@ -58,93 +85,285 @@ fn noise(p: vec2<f32>) -> f32 {
     return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
 }
 
-/// The surface's height at `p` (cells): two layers of swell drifting
+/// `noise` and its slope: value in x, slope in yz.
+fn noise_slope(p: vec2<f32>) -> vec3<f32> {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    let g00 = gradient(i);
+    let g10 = gradient(i + vec2(1, 0));
+    let g01 = gradient(i + vec2(0, 1));
+    let g11 = gradient(i + vec2(1, 1));
+    let n00 = dot(g00, f);
+    let n10 = dot(g10, f - vec2(1.0, 0.0));
+    let n01 = dot(g01, f - vec2(0.0, 1.0));
+    let n11 = dot(g11, f - vec2(1.0, 1.0));
+    let top = mix(n00, n10, u.x);
+    let bottom = mix(n01, n11, u.x);
+    let across = mix(g00, g10, u.x) + (mix(g01, g11, u.x) - mix(g00, g10, u.x)) * u.y;
+    return vec3(
+        mix(top, bottom, u.y),
+        across.x + du.x * mix(n10 - n00, n11 - n01, u.y),
+        across.y + du.y * (bottom - top),
+    );
+}
+
+/// The slope of the surface at `p` (cells): two layers of swell drifting
 /// different ways.
-fn swell(p: vec2<f32>, t: f32) -> f32 {
-    let a = noise(p * 1.7 + vec2(t * 0.21, t * 0.13));
-    let b = noise(p * 3.9 + vec2(-t * 0.31, t * 0.27) + 11.3);
-    return a + b * 0.45;
+fn swell_slope(p: vec2<f32>, t: f32) -> vec2<f32> {
+    let a = noise_slope(p * 1.7 + vec2(t * 0.21, t * 0.13)).yz * 1.7;
+    let b = noise_slope(p * 3.9 + vec2(-t * 0.31, t * 0.27) + 11.3).yz * (3.9 * 0.45);
+    return a + b;
 }
 
-/// Thin bright lines where light gathers on the bottom: where noise
-/// crosses zero. `p` is in cells; `px` is cells per pixel, so lines stay
-/// at least a pixel wide instead of shimmering.
-fn caustics(p: vec2<f32>, t: f32, px: f32) -> f32 {
-    let s1 = 1.1;
-    let s2 = 1.1 * 1.43;
-    let n1 = noise(p * s1 + vec2(t * 0.09, -t * 0.06));
-    let n2 = noise(p * s2 + vec2(-t * 0.07, -t * 0.1) + 5.7);
-    let l1 = 1.0 - smoothstep(0.0, max(0.025, px * s1 * 0.8), abs(n1));
-    let l2 = 1.0 - smoothstep(0.0, max(0.025, px * s2 * 0.8), abs(n2));
-    // Brightest where the two sets cross.
-    return l1 * 0.6 + l2 * 0.45 + l1 * l2 * 0.8;
-}
-
-@fragment
-fn fs_water(v: MapVarying) -> MapOut {
-    let uv = v.world / globals.map_size;
-    let d = textureSample(shore, shore_samp, uv).r;
-    let p = v.world / globals.cell_size;
-    // How big a pixel is, in cells.
-    let px = max(length(fwidth(p)), 1e-5);
-    let aa = max(fwidth(d), 1e-4);
-    let t = globals.time;
-    let bake = globals.bake > 0.5;
-    // Fine detail fades out as it gets too small to see.
-    let detail = 1.0 - smoothstep(0.04, 0.15, px);
-    let ripples = select(water.ripples * detail, 0.0, bake);
-
-    // The surface's slope, for shading and bending what's seen beneath.
-    var slope = vec2(0.0);
-    if ripples > 0.0 {
-        let e = 0.04;
-        let h = swell(p, t);
-        slope = vec2(swell(p + vec2(e, 0.0), t) - h, swell(p + vec2(0.0, e), t) - h) / e;
+/// The finer ripples' slope, which breaks up glints. `px` is cells per
+/// pixel: ripples too small to see are left out.
+fn ripple_slope(p: vec2<f32>, t: f32, px: f32) -> vec2<f32> {
+    var s = vec2(0.0);
+    for (var k = 0; k < 2; k++) {
+        let f = select(2.9, 6.1, k == 1);
+        let seen = 1.0 - smoothstep(0.15, 0.4, px * f);
+        if seen <= 0.0 {
+            break;
+        }
+        let drift = select(vec2(0.5, -0.36), vec2(-0.6, -0.7), k == 1) * t;
+        s += noise_slope(p * f + drift + 4.7).yz * seen;
     }
+    return s;
+}
 
+/// The most water bends what's beneath it, in cells. Must match
+/// `water::MAX_BEND`.
+const MAX_BEND: f32 = 0.15;
+
+/// How far water at its wildest bends what's seen through it at `p`, in
+/// cells, up to `MAX_BEND` each way. Only its longer waves: shorter ones
+/// would bend neighbouring spots past each other, and fold what's beneath.
+fn bend_at(p: vec2<f32>, t: f32) -> vec2<f32> {
+    let a = noise_slope(p * 0.9 + vec2(t * 0.11, t * 0.07) + 23.1).yz;
+    let b = noise_slope(p * 2.1 + vec2(-t * 0.17, t * 0.14) + 5.9).yz;
+    return clamp(a * 0.1 + b * 0.05, vec2(-MAX_BEND), vec2(MAX_BEND));
+}
+
+const WAVES: i32 = 7;
+/// How strongly each wave bends light: a little more, and neighbouring
+/// rays would cross before the bottom.
+const BEND: f32 = 0.42;
+
+/// Widths of a mesh the waves make, as they're numbered below.
+const MESHES: f32 = 1.5;
+
+/// How bright light through the waves is at `p` on the bottom, in widths
+/// of the caustics' mesh: 1 on average, more where it gathers.
+///
+/// A few waves running all ways bend the light down through them. The spot
+/// on the surface whose light lands at `p` is found by stepping towards
+/// it; how much the light around there is squeezed together is how bright
+/// it is. That's what draws real caustics, and why they look alike.
+fn caustic(p_in: vec2<f32>, t: f32) -> f32 {
+    // Winding the bottom a little hides that the waves are straight.
+    let q = p_in * MESHES;
+    let p = q + vec2(noise(q * 0.6 + 7.3), noise(q * 0.6 + vec2(31.7, 9.1))) * 0.8;
+    var at = p;
+    var squeeze = vec3(0.0);
+    for (var step = 0; step < 4; step++) {
+        var moved = vec2(0.0);
+        squeeze = vec3(0.0);
+        for (var i = 0; i < WAVES; i++) {
+            let n = f32(i);
+            let a = n * 2.39996 + 0.4;
+            let k = (2.6 + n * 0.83) * vec2(cos(a), sin(a));
+            let long = dot(k, k);
+            let phase = dot(k, at) + n * 1.7 + t * sqrt(sqrt(long)) * 0.55;
+            moved += k * (cos(phase) * BEND / long);
+            squeeze -= vec3(k.x * k.x, k.y * k.y, k.x * k.y) * (sin(phase) * BEND / long);
+        }
+        at = p - moved;
+    }
+    let area = (1.0 + squeeze.x) * (1.0 + squeeze.y) - squeeze.z * squeeze.z;
+    return 1.0 / sqrt(area * area + 0.03);
+}
+
+/// How much of a light shines back up off a surface sloping `slope`, if
+/// `mirror` is the slope that would mirror all of it. `blur` is how much
+/// the slope changes across a pixel.
+fn glint(slope: vec2<f32>, mirror: vec2<f32>, blur: f32) -> f32 {
+    let off = slope - mirror;
+    let sharp = 0.1;
+    let wide = sharp * sharp + blur * blur;
+    let spark = exp(-dot(off, off) / wide) * sharp * sharp / wide;
+    // A soft sheen around the sparks.
+    let sheen = exp(-dot(off, off) / 0.35) * 0.035;
+    return spark + sheen;
+}
+
+/// How much of the water glints around `p`: breezes ruffle it in patches,
+/// and between them it lies too smooth to.
+fn patches(p: vec2<f32>, t: f32) -> f32 {
+    let drift = vec2(t * 0.05, -t * 0.035);
+    let n = noise(p * 0.55 + drift + 17.3) + noise(p * 1.3 - drift + 3.9) * 0.5;
+    return smoothstep(-0.15, 0.45, n);
+}
+
+/// The daylight over an unlit map, and how it's mirrored.
+const PLAIN_LIGHT: vec3<f32> = vec3(0.6);
+const PLAIN_SLOPE: vec2<f32> = vec2(-0.27, -0.36);
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3(0.0031308));
+}
+
+struct Body {
+    /// Premultiplied, without what's beneath.
+    color: vec4<f32>,
+    /// 0 at the shore, 1 where it's fully deep.
+    depth: f32,
+}
+
+/// The water's own colour `d` cells from the shore, where its surface
+/// slopes `slope`.
+fn body_at(p: vec2<f32>, d: f32, slope: vec2<f32>) -> Body {
     // Deep in the middle, shallow at the shore; the ripples wobble the line
     // between them a little.
     let wobble = (noise(p * 0.9 + 3.1) * 0.6 + dot(slope, vec2(0.02))) * min(water.depth, 1.0);
     let depth = smoothstep(0.0, max(water.depth, 0.01), d + wobble * 0.35);
-    let body = mix(water.shallow, water.deep, depth);
-    var c = vec4(body.rgb * body.a, body.a);
+    let c = mix(water.shallow, water.deep, depth);
+    return Body(vec4(c.rgb * c.a, c.a), depth);
+}
 
-    if ripples > 0.0 {
-        // Light from the top left.
-        let lit = dot(slope, vec2(-0.6, -0.8)) * 0.08;
-        c = vec4(c.rgb * (1.0 + lit * ripples), c.a);
-        // Light gathered on the bottom shows best where it's shallow.
-        let bent = p + slope * 0.05;
-        let light = caustics(bent, t, px) * ripples * (1.0 - depth * 0.85) * 0.13;
-        // A glint where the surface faces the light.
-        let glint = pow(clamp(lit * 3.0, 0.0, 1.0), 4.0) * ripples * 0.2;
-        c = vec4(c.rgb + vec3(light + glint), c.a);
+/// How much foam there is `d` cells from the shore.
+fn foam_at(p: vec2<f32>, d: f32, t: f32) -> f32 {
+    let width = water.foam_width;
+    if water.foam.a <= 0.0 || width <= 0.0 {
+        return 0.0;
     }
+    let broken = noise(p * 5.0 + vec2(t * 0.15, 0.0)) + noise(p * 11.0 - t * 0.1) * 0.5;
+    let near = 1.0 - smoothstep(0.0, width, d + max(broken, 0.0) * width * 1.5);
+    // Thinner and patchier away from the very edge.
+    return near * near * (0.55 + 0.45 * smoothstep(-0.3, 0.3, -broken)) * water.foam.a;
+}
 
-    if water.foam.a > 0.0 && water.foam_width > 0.0 {
-        let width = water.foam_width;
-        let broken = noise(p * 5.0 + vec2(t * 0.15, 0.0)) + noise(p * 11.0 - t * 0.1) * 0.5;
-        let near = 1.0 - smoothstep(0.0, width, d + max(broken, 0.0) * width * 1.5);
-        // Thinner and patchier away from the very edge.
-        let f = near * near * (0.55 + 0.45 * smoothstep(-0.3, 0.3, -broken)) * water.foam.a;
-        c = vec4(water.foam.rgb * f, f) + c * (1.0 - f);
+/// Wet ground `out` cells outside the water, fading away from the shore.
+fn wet_at(out: f32) -> vec4<f32> {
+    if water.wet.a <= 0.0 || water.wet_width <= 0.0 {
+        return vec4(0.0);
     }
+    let fade = 1.0 - smoothstep(0.0, water.wet_width, out);
+    let a = fade * fade * water.wet.a;
+    return vec4(water.wet.rgb * a, a);
+}
 
-    if bake {
-        // Water throws more light back than its colour alone would.
-        c = vec4(c.rgb * (1.0 + water.shine * 1.5), c.a);
-    }
-
-    // Wet ground outside, fading away from the shore.
-    var wet = vec4(0.0);
-    if water.wet.a > 0.0 && water.wet_width > 0.0 {
-        let fade = 1.0 - smoothstep(0.0, water.wet_width, -d);
-        let a = fade * fade * water.wet.a;
-        wet = vec4(water.wet.rgb * a, a);
-    }
-
+/// The water's colours for light to bounce off: still, and without what
+/// comes of the light it's in.
+@fragment
+fn fs_bake(v: MapVarying) -> MapOut {
+    let d = textureSample(shore, shore_samp, v.world / globals.map_size).r;
+    let p = v.world / globals.cell_size;
+    let aa = max(fwidth(d), 1e-4);
+    let f = foam_at(p, d, 0.0);
+    var c = body_at(p, d, vec2(0.0)).color;
+    c = vec4(water.foam.rgb * f, f) + c * (1.0 - f);
+    // Water throws more light back than its colour alone would.
+    c = vec4(c.rgb * (1.0 + water.shine * 1.5), c.a);
     let inside = smoothstep(-aa, aa, d);
-    let out = c * inside + wet * (1.0 - inside);
+    let out = c * inside + wet_at(-d) * (1.0 - inside);
     // Water hides some of what glows under it, as it hides its colour.
     return MapOut(out, vec4(0.0, 0.0, 0.0, out.a));
+}
+
+/// What's drawn inside the water replaces what's beneath, which it has
+/// taken from `beneath`, bent.
+@fragment
+fn fs_water(v: MapVarying) -> MapOut {
+    let d = textureSample(shore, shore_samp, v.world / globals.map_size).r;
+    let p = v.world / globals.cell_size;
+    // How big a pixel is, in cells.
+    let px = 1.0 / (globals.zoom * globals.cell_size);
+    let aa = max(fwidth(d), 1e-4);
+    let inside = smoothstep(-aa, aa, d);
+    let wet = wet_at(-d);
+    if inside <= 0.0 {
+        return MapOut(wet, vec4(0.0, 0.0, 0.0, wet.a));
+    }
+    let t = globals.time;
+    // Fine detail fades out as it gets too small to see.
+    let ripples = water.ripples * (1.0 - smoothstep(0.04, 0.15, px));
+    // What's on the bottom is only bent or lit by waves with some water
+    // under them.
+    let under = smoothstep(0.0, clamp(water.depth * 0.3, 0.1, 0.6), d);
+
+    var slope = vec2(0.0);
+    if ripples > 0.0 {
+        slope = swell_slope(p, t);
+    }
+    let body = body_at(p, d, slope);
+    // Light from the top left.
+    let facing = dot(slope, vec2(-0.6, -0.8)) * 0.08;
+    let shaded = body.color.rgb * (1.0 + facing * ripples);
+    let through = 1.0 - body.color.a;
+
+    let bend = effects.refraction * under * min(ripples * 1.5, 1.0);
+    let bent = clamp(
+        p + bend_at(p, t) * bend,
+        vec2(0.0),
+        globals.map_size / globals.cell_size,
+    );
+    let pixel = v.clip.xy + (bent - p) / px;
+    let at = clamp(pixel, vec2(0.5), globals.viewport - 0.5) / globals.viewport;
+    let bottom = textureSampleLevel(beneath, clamp_samp, at, 0.0).rgb;
+    let bottom_glow = textureSampleLevel(beneath_glow, clamp_samp, at, 0.0).rgb;
+    var c = shaded + bottom * through;
+    var glow = bottom_glow * through;
+
+    // Waves gather light on the bottom and mirror it on top.
+    let waves = min(ripples * 2.0, 1.0);
+    // Water hides them with depth, but they light it up a little too.
+    let shown = min(2.0 * effects.caustics * waves, 1.6) * under * (1.0 - 0.75 * body.color.a);
+    let shine = effects.glints * waves * smoothstep(0.0, 0.15, d) * patches(p, t);
+    if shown > 0.0 || shine > 0.0 {
+        var light = array<vec3<f32>, 2>(PLAIN_LIGHT, vec3(0.0));
+        var mirror = array<vec2<f32>, 2>(PLAIN_SLOPE, vec2(0.0));
+        if effects.lit > 0.5 {
+            let uv = v.world / effects.light_size;
+            light[0] = textureSampleLevel(first_light, clamp_samp, uv, 0.0).rgb;
+            light[1] = textureSampleLevel(rest_light, clamp_samp, uv, 0.0).rgb;
+            let slopes = textureSampleLevel(light_slopes, clamp_samp, uv, 0.0);
+            mirror[0] = slopes.xy;
+            mirror[1] = slopes.zw;
+        }
+        let fine = slope * 0.12 + ripple_slope(p, t, px) * 0.55;
+        let lit_color = srgb_to_linear(clamp(c, vec3(0.0), vec3(1.0)));
+        var more = vec3(0.0);
+        for (var i = 0; i < 2; i++) {
+            let l = light[i];
+            if max(l.r, max(l.g, l.b)) < 0.002 {
+                continue;
+            }
+            if shown > 0.0 {
+                // Light coming in aslant lands further from where it came.
+                let q = (bent - mirror[i] * 0.5) / effects.caustic_size;
+                more += l * lit_color * (shown * (caustic(q, t) - 1.0));
+            }
+            if shine > 0.0 {
+                more += l * (shine * 3.0 * glint(fine * (0.5 + waves * 0.5), mirror[i] * 0.8, px * 4.0));
+            }
+        }
+        if effects.lit > 0.5 {
+            // Light of its own, over what the map's light will make of the
+            // colours; below 0 between the caustics' lines, which get less.
+            glow += more;
+        } else {
+            c = linear_to_srgb(max(lit_color + more, vec3(0.0)));
+        }
+    }
+
+    let f = foam_at(p, d, t);
+    c = mix(c, water.foam.rgb, f);
+    glow *= 1.0 - f;
+
+    let color = vec4(c, 1.0) * inside + wet * (1.0 - inside);
+    return MapOut(color, vec4(glow * inside, color.a));
 }

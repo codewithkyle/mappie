@@ -189,8 +189,10 @@ impl WaterTool {
                 label = Some("Change water depth");
             }
             ui.end_row();
-            ui.label("Ripples")
-                .on_hover_text("Ripples on the surface and light on the bottom");
+            ui.label("Ripples").on_hover_text(
+                "How lively the surface is. The Water effects on the Global page \
+                     set how it bends and gathers light.",
+            );
             if ui
                 .add(egui::Slider::new(&mut w.ripples, 0.0..=1.0).max_decimals(2))
                 .changed()

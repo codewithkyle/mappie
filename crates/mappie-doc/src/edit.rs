@@ -898,6 +898,7 @@ mod tests {
             next_id: 10,
             object_shadows: Default::default(),
             lighting: Default::default(),
+            water_effects: Default::default(),
             levels: vec![Level {
                 objects: vec![object(1, 0.0), object(2, 10.0), object(3, 20.0)],
                 ..Default::default()

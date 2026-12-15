@@ -1,12 +1,44 @@
 //! Water on the GPU: how far each point is from the shore, as a texture,
 //! and the water's settings for `water.wgsl`.
 
-use mappie_doc::{Color, Water};
+use mappie_doc::{Color, Water, WaterEffects};
 use wgpu::util::DeviceExt;
 
 /// How far from the shore distances are kept, in cells. Depth, wet edges
 /// and foam reach no further.
 pub const REACH: f32 = 16.0;
+
+/// How far water at its wildest bends what's seen through it, in cells.
+/// Must match water.wgsl.
+pub(crate) const MAX_BEND: f32 = 0.15;
+
+/// `Effects` in water.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct EffectParams {
+    light_size: [f32; 2],
+    refraction: f32,
+    caustics: f32,
+    glints: f32,
+    caustic_size: f32,
+    lit: f32,
+    _pad: f32,
+}
+
+impl EffectParams {
+    /// `light_size` is the world size the light covers, if the map is lit.
+    pub(crate) fn new(effects: &WaterEffects, light_size: Option<glam::Vec2>) -> Self {
+        Self {
+            light_size: light_size.unwrap_or(glam::Vec2::ONE).into(),
+            refraction: effects.refraction.clamp(0.0, 1.0),
+            caustics: effects.caustics.clamp(0.0, 1.0),
+            glints: effects.glints.clamp(0.0, 1.0),
+            caustic_size: effects.caustic_size.max(0.05),
+            lit: if light_size.is_some() { 1.0 } else { 0.0 },
+            _pad: 0.0,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -47,6 +79,9 @@ impl Params {
 /// A level's water, ready to draw.
 pub(crate) struct WaterGpu {
     pub bind_group: wgpu::BindGroup,
+    /// How far each point is from the shore.
+    pub shore: wgpu::TextureView,
+    pub samples_per_cell: u32,
 }
 
 impl WaterGpu {
@@ -107,7 +142,11 @@ impl WaterGpu {
                 },
             ],
         });
-        Self { bind_group }
+        Self {
+            bind_group,
+            shore: view,
+            samples_per_cell: mask.samples_per_cell.max(1),
+        }
     }
 }
 

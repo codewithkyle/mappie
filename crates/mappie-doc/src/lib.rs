@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 pub use look::Look;
 pub use smoke::Smoke;
 pub use sun::{Sky, Sun};
+pub use water::WaterEffects;
 
 pub use color::Color;
 pub use import::import_dungeondraft;
@@ -88,6 +89,8 @@ pub struct Document {
     pub object_shadows: DropShadow,
     #[serde(default)]
     pub lighting: Lighting,
+    #[serde(default)]
+    pub water_effects: WaterEffects,
     pub levels: Vec<Level>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<ImportSource>,
@@ -382,8 +385,8 @@ pub struct Water {
     pub foam_color: Color,
     /// How wide the foam is, in cells.
     pub foam_width: f32,
-    /// How strong the ripples on the surface and the light they cast on
-    /// the bottom are, 0..1.
+    /// How strong the ripples on the surface are, 0..1, and with them what
+    /// they do with light ([`WaterEffects`]).
     pub ripples: f32,
     /// How much light the water throws back onto what's around it, 0..1.
     pub shine: f32,
@@ -918,6 +921,7 @@ impl Document {
             next_id: 1,
             object_shadows: DropShadow::default(),
             lighting: Lighting::default(),
+            water_effects: WaterEffects::default(),
             levels: vec![Level::named(FIRST_LEVEL)],
             imported_from: None,
         }

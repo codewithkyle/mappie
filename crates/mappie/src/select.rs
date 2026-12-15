@@ -1613,6 +1613,7 @@ mod tests {
             next_id: 10,
             object_shadows: Default::default(),
             lighting: Default::default(),
+            water_effects: Default::default(),
             levels: vec![Level {
                 walls: vec![wall],
                 portals: vec![door],

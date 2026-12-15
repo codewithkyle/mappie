@@ -1,5 +1,7 @@
 //! Water: painting it, undoing that, and ready-made looks for it.
 
+use serde::{Deserialize, Serialize};
+
 use crate::area::{Mask, MaskChange};
 use crate::{Color, Grid, Level, Water};
 
@@ -78,6 +80,39 @@ impl Style {
             && water.shallow_color == self.shallow
             && water.wet_color == self.wet
             && water.foam_color == self.foam
+    }
+}
+
+/// How water plays with light, on every level of a map. The water's own
+/// ripples set how much of it there is: still water does none of this.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaterEffects {
+    /// How much ripples bend what's seen through them, 0..1.
+    pub refraction: f32,
+    /// How strongly they gather light into bright lines on the bottom,
+    /// 0..1.
+    pub caustics: f32,
+    /// How wide the lines' meshes are, in cells.
+    pub caustic_size: f32,
+    /// How brightly they glint where they mirror a light, 0..1.
+    pub glints: f32,
+}
+
+impl Default for WaterEffects {
+    fn default() -> Self {
+        Self {
+            refraction: 0.5,
+            caustics: 0.5,
+            caustic_size: 1.0,
+            glints: 0.5,
+        }
+    }
+}
+
+impl WaterEffects {
+    pub fn is_off(&self) -> bool {
+        self.refraction <= 0.0 && self.caustics <= 0.0 && self.glints <= 0.0
     }
 }
 

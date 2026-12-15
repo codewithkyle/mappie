@@ -140,13 +140,21 @@ impl Renderer {
         };
         let mut image = RgbaImage::new(size.x, size.y);
         let side = device.limits().max_texture_dimension_2d.min(TILE_SIZE);
-        for (corner, part) in tiles(size, side) {
+        // What's bent near a piece's edge may come from past it, so pieces
+        // are drawn with some of their surroundings. A single one has the
+        // picture's own edges.
+        let margin = if size.max_element() > side {
+            (self.reach(camera.zoom).ceil() as u32).min(side / 4)
+        } else {
+            0
+        };
+        for (corner, part) in tiles(size, side - 2 * margin) {
             let middle = corner.as_vec2() + part.as_vec2() * 0.5 - size.as_vec2() * 0.5;
             let tile_camera = Camera {
                 center: camera.center + middle / camera.zoom,
                 zoom: camera.zoom,
             };
-            let mut pixels = self.render_tile(device, queue, &tile_camera, part, options);
+            let mut pixels = self.render_tile(device, queue, &tile_camera, part, margin, options);
             if swap_red_blue {
                 pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
             }
@@ -162,20 +170,23 @@ impl Renderer {
         Ok(image)
     }
 
-    /// Draws one piece and waits for its pixels, row by row from the top.
+    /// Draws one piece, with `margin` pixels more all around that are then
+    /// cut off, and waits for its pixels, row by row from the top.
     fn render_tile(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: &Camera,
         size: UVec2,
+        margin: u32,
         options: &ViewOptions,
     ) -> Vec<u8> {
+        let drawn = size + 2 * margin;
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image target"),
             size: wgpu::Extent3d {
-                width: size.x,
-                height: size.y,
+                width: drawn.x,
+                height: drawn.y,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -187,7 +198,7 @@ impl Renderer {
         });
         let view = target.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.render(device, queue, &mut encoder, camera, size, options);
+        self.render(device, queue, &mut encoder, camera, drawn, options);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("image blit"),
@@ -214,7 +225,14 @@ impl Renderer {
             mapped_at_creation: false,
         });
         encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d {
+                    x: margin,
+                    y: margin,
+                    z: 0,
+                },
+                ..target.as_image_copy()
+            },
             wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -223,7 +241,11 @@ impl Renderer {
                     rows_per_image: None,
                 },
             },
-            target.size(),
+            wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
         );
         queue.submit([encoder.finish()]);
 

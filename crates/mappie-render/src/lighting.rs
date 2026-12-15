@@ -330,11 +330,12 @@ impl Pass {
 }
 
 /// Every lighting shader, with the sources they're assembled from.
-pub(crate) fn shader_sources() -> [(&'static str, String); 9] {
+pub(crate) fn shader_sources() -> [(&'static str, String); 10] {
     let common = include_str!("shaders/light_common.wgsl");
     let trace = include_str!("shaders/light_trace.wgsl");
     let one_way = include_str!("shaders/light_one_way.wgsl");
     let gather = include_str!("shaders/light_gather.wgsl");
+    let reach = include_str!("shaders/light_reach.wgsl");
     [
         (
             "light_sdf",
@@ -350,8 +351,15 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 9] {
         (
             "light_direct",
             format!(
-                "{common}\n{trace}\n{one_way}\n{}",
+                "{common}\n{trace}\n{one_way}\n{reach}\n{}",
                 include_str!("shaders/light_direct.wgsl")
+            ),
+        ),
+        (
+            "light_water",
+            format!(
+                "{common}\n{trace}\n{one_way}\n{reach}\n{}",
+                include_str!("shaders/light_water.wgsl")
             ),
         ),
         (
@@ -390,11 +398,31 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 9] {
     ]
 }
 
+/// What the light on a level's water comes from (light_water.wgsl), over
+/// the same part of the map as its light.
+pub struct WaterLight {
+    /// The strongest light at each spot.
+    pub first: wgpu::TextureView,
+    /// All the others together.
+    pub rest: wgpu::TextureView,
+    /// Which way they come from.
+    pub slopes: wgpu::TextureView,
+}
+
+/// What [`LightBaker::bake`] makes.
+pub struct Baked {
+    /// The light to multiply the map by.
+    pub light: wgpu::TextureView,
+    /// For the glints and caustics on the level's water, if it has any.
+    pub water: Option<WaterLight>,
+}
+
 pub struct LightBaker {
     sdf: Pass,
     sky_heights: Pass,
     sky: Pass,
     direct: Pass,
+    water: Pass,
     emit: Pass,
     mip: Pass,
     cascade: Pass,
@@ -430,6 +458,7 @@ impl LightBaker {
             sdf,
             sky,
             direct,
+            water,
             emit,
             mip,
             cascade,
@@ -475,6 +504,25 @@ impl LightBaker {
                     StorageTexture,
                     ro,
                     Texture,
+                    Texture,
+                ],
+                &["main"],
+            ),
+            water: Pass::new(
+                device,
+                water.0,
+                &water.1,
+                &[
+                    Uniform,
+                    ro,
+                    ro,
+                    TextureArray,
+                    Sampler,
+                    StorageTexture,
+                    StorageTexture,
+                    ro,
+                    Texture,
+                    StorageTexture,
                     Texture,
                 ],
                 &["main"],
@@ -626,8 +674,8 @@ impl LightBaker {
     /// Encodes the passes that light `level`. `albedo` is the map's colors,
     /// `glow` what glows there (linear light), and `mask` its occluders (red > 0.5) and where the sky is covered
     /// (green > 0.5), both rendered over `grid`. Covered, there's no sun,
-    /// or all of it unless `covered`. Returns the light texture to multiply
-    /// the map by. `geometry` changes whenever what blocks light might
+    /// or all of it unless `covered`. `shore` is how far everything is from
+    /// the level's water, and its samples a cell. `geometry` changes whenever what blocks light might
     /// have (anything but lights and lighting settings), so what doesn't
     /// depend on lights is only worked out again then.
     #[allow(clippy::too_many_arguments)]
@@ -644,9 +692,10 @@ impl LightBaker {
         albedo: &wgpu::TextureView,
         glow: &wgpu::TextureView,
         mask: &wgpu::TextureView,
+        shore: Option<(&wgpu::TextureView, u32)>,
         covered: bool,
         geometry: u64,
-    ) -> wgpu::TextureView {
+    ) -> Baked {
         let (cookies, layers) = self.cookies(device, queue, assets, level);
         let mut lights: Vec<GpuLight> = level
             .lights
@@ -1004,6 +1053,36 @@ impl LightBaker {
         );
         pass.dispatch_workgroups(gx, gy, gz);
 
+        let water = shore.map(|(shore, samples_per_cell)| {
+            let target = |label| view(&texture(label, size / 2, 1, true));
+            let out = WaterLight {
+                first: target("water's strongest light"),
+                rest: target("water's other light"),
+                slopes: target("water's light directions"),
+            };
+            pass.set_pipeline(&self.water.pipelines[0]);
+            let group = self.water.bind(
+                device,
+                &[
+                    uniform(samples_per_cell).as_entire_binding(),
+                    sdf.as_entire_binding(),
+                    light_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&cookies),
+                    wgpu::BindingResource::Sampler(&self.sampler),
+                    wgpu::BindingResource::TextureView(&out.first),
+                    wgpu::BindingResource::TextureView(&out.rest),
+                    one_way_buf.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(mask),
+                    wgpu::BindingResource::TextureView(&out.slopes),
+                    wgpu::BindingResource::TextureView(shore),
+                ],
+            );
+            pass.set_bind_group(0, &group, &[]);
+            let (x, y, z) = groups(size / 2);
+            pass.dispatch_workgroups(x, y, z);
+            out
+        });
+
         // What the lit floor reflects, with mips for tracing far away.
         let mips = (size.min_element().ilog2() + 1).min(8);
         let emission = texture("bounce emission", size, mips, true);
@@ -1106,7 +1185,10 @@ impl LightBaker {
             &[],
         );
         pass.dispatch_workgroups(gx, gy, gz);
-        light_view
+        Baked {
+            light: light_view,
+            water,
+        }
     }
 }
 

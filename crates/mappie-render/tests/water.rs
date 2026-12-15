@@ -3,7 +3,9 @@
 use glam::{UVec2, Vec2};
 use image::RgbaImage;
 use mappie_assets::AssetLibrary;
-use mappie_doc::{Blocks, Color, Document, Light, Object, Tiles, Transform, Water};
+use mappie_doc::{
+    Blocks, Color, Document, Light, Object, Tiles, Transform, Wall, Water, WaterEffects,
+};
 use mappie_render::headless::Headless;
 use mappie_render::{Camera, ViewOptions};
 
@@ -76,6 +78,74 @@ fn object(id: u64, at: Vec2, layer: i32) -> Object {
         custom_color: None,
         height: Default::default(),
     }
+}
+
+fn light(position: Vec2, color: Color) -> Light {
+    Light {
+        id: 9,
+        position,
+        rotation: 0.0,
+        range: 12.0,
+        intensity: 1.0,
+        color,
+        texture: "res://textures/lights/point.png".to_owned(),
+        shadows: true,
+        height: Default::default(),
+    }
+}
+
+fn wall(points: Vec<Vec2>) -> Wall {
+    Wall {
+        id: 50,
+        points,
+        texture: "res://textures/walls/nowhere.png".to_owned(),
+        closed: false,
+        color: Color::WHITE,
+        kind: 0,
+        joint: 0,
+        normalize_uv: false,
+        shadow: false,
+        blocks: Blocks::LightAndVision,
+        blocked_side: Default::default(),
+    }
+}
+
+const NO_EFFECTS: WaterEffects = WaterEffects {
+    refraction: 0.0,
+    caustics: 0.0,
+    caustic_size: 1.0,
+    glints: 0.0,
+};
+
+/// [`map`] with clear, lively water.
+fn clear() -> Document {
+    let mut doc = map();
+    let water = doc.levels[0].water.as_mut().unwrap();
+    water.ripples = 1.0;
+    water.deep_color = Color::rgba(22, 96, 126, 60);
+    water.shallow_color = Color::rgba(56, 160, 190, 40);
+    doc.water_effects = NO_EFFECTS;
+    doc
+}
+
+/// How far the two pictures' pixels in a box of cells differ: most and on
+/// average, summed over the channels.
+fn differences(a: &RgbaImage, b: &RgbaImage, min: Vec2, max: Vec2) -> (f32, f32) {
+    let (min, max) = (min * PX, max * PX);
+    let (mut most, mut sum, mut n) = (0.0f32, 0.0, 0.0);
+    for y in min.y as u32..max.y as u32 {
+        for x in min.x as u32..max.x as u32 {
+            let d = difference_of(a.get_pixel(x, y).0, b.get_pixel(x, y).0);
+            most = most.max(d);
+            sum += d;
+            n += 1.0;
+        }
+    }
+    (most, sum / n)
+}
+
+fn difference_of(a: [u8; 4], b: [u8; 4]) -> f32 {
+    (0..3).map(|i| f32::from(a[i].abs_diff(b[i]))).sum()
 }
 
 fn render(gpu: &mut Headless, doc: &Document, lit: bool, name: &str) -> RgbaImage {
@@ -187,17 +257,7 @@ fn water_does_not_block_light() {
     let mut doc = map();
     let level = &mut doc.levels[0];
     level.ambient_light = Color::BLACK;
-    level.lights.push(Light {
-        id: 9,
-        position: cells(6.0, 0.5),
-        rotation: 0.0,
-        range: 12.0,
-        intensity: 1.0,
-        color: Color::WHITE,
-        texture: "res://textures/lights/point.png".to_owned(),
-        shadows: true,
-        height: Default::default(),
-    });
+    level.lights.push(light(cells(6.0, 0.5), Color::WHITE));
     let img = render(&mut gpu, &doc, true, "water-lit");
     // Across the pond the ground is lit.
     let beyond = color(&img, cells(6.0, 7.2));
@@ -210,4 +270,166 @@ fn water_does_not_block_light() {
         (brightness(beyond) - brightness(dry_beyond)).abs() < 12.0,
         "{beyond:?} vs {dry_beyond:?}"
     );
+}
+
+#[test]
+fn water_bends_what_is_beneath_it_and_nothing_else() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut doc = clear();
+    for (i, x) in [3.0, 4.5, 6.0, 7.5, 9.0].into_iter().enumerate() {
+        let level = &mut doc.levels[0];
+        level
+            .objects
+            .push(object(20 + i as u64, cells(x, 4.0), -100));
+        level
+            .objects
+            .push(object(30 + i as u64, cells(x, 7.0), -100));
+    }
+    let flat = render(&mut gpu, &doc, false, "water-flat");
+    doc.water_effects.refraction = 1.0;
+    let bent = render(&mut gpu, &doc, false, "water-bent");
+    let (most, _) = differences(&flat, &bent, Vec2::new(2.5, 2.5), Vec2::new(9.5, 5.5));
+    assert!(most > 60.0, "{most}");
+    // Dry ground and what lies on it stay as they are.
+    let (most, _) = differences(&flat, &bent, Vec2::new(0.0, 6.2), Vec2::new(12.0, 8.0));
+    assert_eq!(most, 0.0);
+    // So does all of it under still water.
+    doc.levels[0].water.as_mut().unwrap().ripples = 0.0;
+    let bent = render(&mut gpu, &doc, false, "water-still-bent");
+    doc.water_effects.refraction = 0.0;
+    let flat = render(&mut gpu, &doc, false, "water-still");
+    assert_eq!(
+        differences(&flat, &bent, Vec2::ZERO, Vec2::new(12.0, 8.0)).0,
+        0.0
+    );
+}
+
+#[test]
+fn caustics_and_glints_come_from_the_lights() {
+    let Some(mut gpu) = gpu() else { return };
+    let effects = [
+        WaterEffects {
+            caustics: 1.0,
+            ..NO_EFFECTS
+        },
+        WaterEffects {
+            glints: 1.0,
+            ..NO_EFFECTS
+        },
+    ];
+    for (effects, name) in effects.into_iter().zip(["caustics", "glints"]) {
+        let mut doc = clear();
+        doc.levels[0].ambient_light = Color::BLACK;
+        let (min, max) = (Vec2::new(2.3, 2.3), Vec2::new(5.5, 5.7));
+        let mut with = |doc: &mut Document, what: &str| {
+            doc.water_effects = NO_EFFECTS;
+            let plain = render(&mut gpu, doc, true, &format!("{name}-{what}-without"));
+            doc.water_effects = effects;
+            let img = render(&mut gpu, doc, true, &format!("{name}-{what}"));
+            (plain, img)
+        };
+        // No light, nothing to see.
+        let (plain, dark) = with(&mut doc, "dark");
+        assert!(differences(&plain, &dark, min, max).0 <= 3.0, "{name}");
+
+        // A red light west of the pond, a blue one east of it: each makes
+        // its own near it.
+        let level = &mut doc.levels[0];
+        level
+            .lights
+            .push(light(cells(1.0, 4.0), Color::rgba(255, 60, 30, 255)));
+        level
+            .lights
+            .push(light(cells(11.0, 4.0), Color::rgba(30, 60, 255, 255)));
+        let (plain, lit) = with(&mut doc, "lit");
+        let (most, _) = differences(&plain, &lit, min, max);
+        assert!(most > 40.0, "{name}: {most}");
+        let added = |min: Vec2, max: Vec2| {
+            let (min, max) = (min * PX, max * PX);
+            let mut sum = [0.0; 3];
+            for y in min.y as u32..max.y as u32 {
+                for x in min.x as u32..max.x as u32 {
+                    let (a, b) = (lit.get_pixel(x, y).0, plain.get_pixel(x, y).0);
+                    (0..3).for_each(|i| sum[i] += f32::from(a[i].saturating_sub(b[i])));
+                }
+            }
+            sum
+        };
+        let west = added(min, Vec2::new(4.0, max.y));
+        let east = added(Vec2::new(8.0, min.y), Vec2::new(9.7, max.y));
+        assert!(west[0] > west[2] * 1.5, "{name} {west:?}");
+        assert!(east[2] > east[0] * 1.5, "{name} {east:?}");
+
+        // A wall between the red light and the pond keeps them off it.
+        let level = &mut doc.levels[0];
+        level.lights.truncate(1);
+        level
+            .walls
+            .push(wall(vec![cells(1.6, 0.0), cells(1.6, 8.0)]));
+        let (plain, shaded) = with(&mut doc, "shaded");
+        let (most, _) = differences(&plain, &shaded, min, max);
+        assert!(most <= 6.0, "{name}: {most}");
+    }
+}
+
+#[test]
+fn caustics_gather_light_without_adding_much() {
+    let Some(mut gpu) = gpu() else { return };
+    // Dim enough that no line is cut off at white.
+    let mut doc = clear();
+    doc.levels[0].ambient_light = Color::rgba(110, 110, 110, 255);
+    let plain = render(&mut gpu, &doc, true, "gathered-without");
+    doc.water_effects.caustics = 1.0;
+    let img = render(&mut gpu, &doc, true, "gathered");
+    let mean = |img: &RgbaImage| {
+        let linear = |v: u8| (f32::from(v) / 255.0).powf(2.2);
+        let (mut sum, mut n) = (0.0, 0.0);
+        for y in (2.8 * PX) as u32..(5.2 * PX) as u32 {
+            for x in (2.8 * PX) as u32..(9.2 * PX) as u32 {
+                sum += linear(img.get_pixel(x, y).0[1]);
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    let (plain, with) = (mean(&plain), mean(&img));
+    assert!((with / plain - 1.0).abs() < 0.12, "{plain} {with}");
+}
+
+#[test]
+fn pieces_of_a_big_picture_match_where_water_bends_across_them() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut doc = clear();
+    doc.water_effects = WaterEffects::default();
+    doc.water_effects.refraction = 1.0;
+    for i in 0..14 {
+        let at = cells(2.5 + 0.5 * i as f32, 4.0);
+        doc.levels[0].objects.push(object(40 + i, at, -100));
+    }
+    gpu.load_level(&doc, 0, &AssetLibrary::new());
+    let options = ViewOptions {
+        show_grid: false,
+        ..ViewOptions::default()
+    };
+    // Wide enough for two pieces, which meet at about 4096 pixels.
+    let camera = Camera {
+        center: cells(4.5, 4.0),
+        zoom: 420.0 / CELL,
+    };
+    let wide = gpu.render(&camera, UVec2::new(5000, 300), &options);
+    // The same part of the map in one piece.
+    let middle = Vec2::new(4000.0 - 2500.0, 0.0) / camera.zoom;
+    let whole = Camera {
+        center: camera.center + middle,
+        ..camera
+    };
+    let whole = gpu.render(&whole, UVec2::new(1000, 300), &options);
+    let mut most = 0.0f32;
+    for y in 0..300 {
+        for x in 100..900 {
+            let (a, b) = (wide.get_pixel(3500 + x, y).0, whole.get_pixel(x, y).0);
+            most = most.max(difference_of(a, b));
+        }
+    }
+    assert!(most <= 12.0, "{most}");
 }

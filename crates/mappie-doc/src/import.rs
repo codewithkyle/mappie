@@ -99,6 +99,7 @@ pub fn import_dungeondraft(
             ..Default::default()
         },
         lighting: Lighting::default(),
+        water_effects: Default::default(),
         levels,
         imported_from: Some(ImportSource {
             file_name: file_name.into(),

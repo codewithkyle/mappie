@@ -620,16 +620,20 @@ impl App {
         });
     }
 
-    /// Shows the current level's look (exposure, colour, bloom) as it is
-    /// now, without relighting.
+    /// Shows the current level's look (exposure, colour, bloom) and the
+    /// map's water effects as they are now, without relighting.
     pub(crate) fn update_look(&mut self) {
-        let Some(level) = self.doc.as_ref().and_then(|o| o.doc.levels.get(self.level)) else {
+        let Some(doc) = self.doc.as_ref().map(|o| &o.doc) else {
+            return;
+        };
+        let Some(level) = doc.levels.get(self.level) else {
             return;
         };
         let rs = &self.render_state;
         let mut renderer = rs.renderer.write();
         let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
         r.set_look(&level.look);
+        r.set_water_effects(&doc.water_effects);
     }
 
     /// Brings the renderer up to date after the level's elements change.

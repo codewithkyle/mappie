@@ -21,17 +21,17 @@ use std::time::{Duration, Instant};
 use glam::{Mat4, UVec2, Vec2};
 use mappie_assets::AssetLibrary;
 use mappie_doc::terrain::Region;
-use mappie_doc::{Document, Level, Look, Tiles};
+use mappie_doc::{Document, Level, Look, Tiles, WaterEffects};
 use wgpu::util::DeviceExt;
 
 use bloom::{Bloom, BloomKey};
-use lighting::{LightBaker, LightGrid};
+use lighting::{Baked, LightBaker, LightGrid, WaterLight};
 use mesh::{Batch, SceneMesh, Vertex};
 use smoke::SmokeGpu;
 use terrain::LayerCache;
 pub use textures::AlphaMask;
 use textures::{GpuTexture, TextureCache, TextureKind, Wrap};
-use water::WaterGpu;
+use water::{EffectParams, WaterGpu};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// What glows, drawn alongside the map (`MapOut` in common.wgsl).
@@ -233,6 +233,8 @@ struct LightMap {
     bloom: Option<(BloomKey, wgpu::TextureView)>,
     /// `view`, blurred: what lights smoke. Made when there's some to light.
     soft: Option<wgpu::TextureView>,
+    /// What lights the level's water, if it has any.
+    water: Option<WaterLight>,
 }
 
 struct TerrainGpu {
@@ -243,8 +245,9 @@ struct TerrainGpu {
 
 /// What's drawn of one level, from the ground up. It's kept apart from the
 /// rest of the scene, and made by one function ([`Renderer::build_art`],
-/// with [`Renderer::load_terrain`]) and drawn by another
-/// ([`Renderer::draw_art`]), so that a second level, such as the one below
+/// with [`Renderer::load_terrain`]) and drawn by the same few
+/// ([`Renderer::draw_ground`] and [`Renderer::draw_over`], with the water
+/// between), so that a second level, such as the one below
 /// shown faintly, is drawn the same way rather than by a copy of this.
 struct LevelArt {
     terrain: Option<TerrainGpu>,
@@ -302,6 +305,9 @@ struct Offscreen {
     view: wgpu::TextureView,
     /// What glows there.
     glow: wgpu::TextureView,
+    /// What's drawn under the level's water, and what glows there, for the
+    /// water to show bent. Made when there's some.
+    beneath: Option<[wgpu::TextureView; 2]>,
     /// How much of it is smoke ([`SMOKE_FORMAT`]). Made when there's some.
     smoke: Option<wgpu::TextureView>,
 }
@@ -318,7 +324,13 @@ pub struct Renderer {
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_layout: wgpu::BindGroupLayout,
     water_pipeline: wgpu::RenderPipeline,
+    /// Water as light bounces off it.
+    water_bake_pipeline: wgpu::RenderPipeline,
     water_layout: wgpu::BindGroupLayout,
+    /// What water plays with light with: how, what's beneath it, and what
+    /// lights it.
+    effects_layout: wgpu::BindGroupLayout,
+    effects_params: wgpu::Buffer,
     /// Binds the same things as `water_layout`.
     smoke_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -336,6 +348,8 @@ pub struct Renderer {
     /// How the lit map is finished: set by relighting, and by
     /// [`Renderer::set_look`] between.
     look: Look,
+    /// How water plays with light, set like `look`.
+    water_effects: WaterEffects,
     /// Counts geometry rebuilds, so the lighting knows when what blocks
     /// light may have changed.
     geometry_generation: u64,
@@ -527,16 +541,53 @@ impl Renderer {
             ],
         });
         let water_shader = shader("water", include_str!("shaders/water.wgsl"));
+        let water_bake_pipeline = pipeline(
+            device,
+            "water for bouncing light",
+            &[&globals_layout, &water_layout],
+            &water_shader,
+            &[],
+            ("vs_map", "fs_bake"),
+            &MAP_TARGETS,
+            premultiplied,
+        );
+        let effects_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("water effects"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+                sampler_entry(6),
+            ],
+        });
         let water_pipeline = pipeline(
             device,
             "water",
-            &[&globals_layout, &water_layout],
+            &[&globals_layout, &water_layout, &effects_layout],
             &water_shader,
             &[],
             ("vs_map", "fs_water"),
             &MAP_TARGETS,
             premultiplied,
         );
+        let effects_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water effects"),
+            size: size_of::<EffectParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         // Smoke is made of the same kinds of things as water: how much is
         // where, and its settings.
@@ -623,7 +674,10 @@ impl Renderer {
             terrain_pipeline,
             terrain_layout,
             water_pipeline,
+            water_bake_pipeline,
             water_layout,
+            effects_layout,
+            effects_params,
             smoke_pipeline,
             grid_pipeline,
             blit_pipeline,
@@ -638,6 +692,7 @@ impl Renderer {
             baker: LightBaker::new(device),
             bloom: Bloom::new(device),
             look: Look::default(),
+            water_effects: WaterEffects::default(),
             geometry_generation: 0,
             light: None,
             scene: None,
@@ -1033,13 +1088,22 @@ impl Renderer {
                 size: viewport_px,
                 view: target("map offscreen", OFFSCREEN_FORMAT),
                 glow: target("map glow", GLOW_FORMAT),
+                beneath: None,
                 smoke: None,
             });
         }
+        let wet = self.scene.as_ref().is_some_and(|s| s.art.water.is_some());
         let smoky = self.scene.as_ref().is_some_and(|s| s.art.smoke.is_some());
         let offscreen = self.offscreen.as_mut().unwrap();
         if smoky && offscreen.smoke.is_none() {
             offscreen.smoke = Some(map_target(device, viewport_px, "map smoke", SMOKE_FORMAT));
+        }
+        if wet && offscreen.beneath.is_none() {
+            let target = |label, format| map_target(device, viewport_px, label, format);
+            offscreen.beneath = Some([
+                target("under water", OFFSCREEN_FORMAT),
+                target("glow under water", GLOW_FORMAT),
+            ]);
         }
         let offscreen = self.offscreen.as_ref().unwrap();
 
@@ -1171,7 +1235,35 @@ impl Renderer {
         });
         let Some(scene) = &self.scene else { return };
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
-        self.draw_art(&mut pass, &scene.art);
+        self.draw_ground(&mut pass, &scene.art);
+        if let (Some((_, water)), Some(beneath)) = (&scene.art.water, &offscreen.beneath) {
+            // Water shows what's drawn so far bent, so it needs a copy.
+            drop(pass);
+            for (from, to) in [&offscreen.view, &offscreen.glow].into_iter().zip(beneath) {
+                encoder.copy_texture_to_texture(
+                    from.texture().as_image_copy(),
+                    to.texture().as_image_copy(),
+                    to.texture().size(),
+                );
+            }
+            let effects = EffectParams::new(&self.water_effects, light.map(|l| l.world_size));
+            queue.write_buffer(&self.effects_params, 0, bytemuck::bytes_of(&effects));
+            let group = self.effects_group(device, beneath, light.and_then(|l| l.water.as_ref()));
+            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("map from the water up"),
+                color_attachments: &[
+                    attachment(&offscreen.view, wgpu::LoadOp::Load),
+                    attachment(&offscreen.glow, wgpu::LoadOp::Load),
+                ],
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_pipeline(&self.water_pipeline);
+            pass.set_bind_group(1, &water.bind_group, &[]);
+            pass.set_bind_group(2, &group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        self.draw_over(&mut pass, &scene.art);
         if let (Some(smoke), Some(cover)) = (&scene.art.smoke, &offscreen.smoke) {
             // A pass of its own, as it also draws how much of it there is.
             drop(pass);
@@ -1219,24 +1311,57 @@ impl Renderer {
         }
     }
 
-    /// Draws one level from the ground up, all but its smoke, which lies
-    /// over whatever else is drawn and isn't what light bounces off. The
-    /// globals are already bound.
-    fn draw_art(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt) {
+    /// What [`Renderer::water_pipeline`] needs besides the water: `beneath`
+    /// as in [`Offscreen`], and its light if the map is lit.
+    fn effects_group(
+        &self,
+        device: &wgpu::Device,
+        [color, glow]: &[wgpu::TextureView; 2],
+        light: Option<&WaterLight>,
+    ) -> wgpu::BindGroup {
+        let neutral = &self.textures.neutral.view;
+        let [first, rest, slopes] = light.map_or([neutral; 3], |l| [&l.first, &l.rest, &l.slopes]);
+        let texture = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water effects"),
+            layout: &self.effects_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.effects_params.as_entire_binding(),
+                },
+                texture(1, color),
+                texture(2, glow),
+                texture(3, first),
+                texture(4, rest),
+                texture(5, slopes),
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(self.textures.sampler(Wrap::Clamp)),
+                },
+            ],
+        })
+    }
+
+    /// Draws a level's ground and what else lies under its water. The
+    /// globals are already bound, as for the rest.
+    fn draw_ground(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt) {
         if let Some(terrain) = &art.terrain {
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_bind_group(1, &terrain.bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
-
         pass.set_pipeline(&self.sprite_pipeline);
         self.draw_mesh(pass, &art.under);
-        if let Some((_, water)) = &art.water {
-            pass.set_pipeline(&self.water_pipeline);
-            pass.set_bind_group(1, &water.bind_group, &[]);
-            pass.draw(0..6, 0..1);
-            pass.set_pipeline(&self.sprite_pipeline);
-        }
+    }
+
+    /// Draws what's over a level's water, all but its smoke, which lies
+    /// over whatever else is drawn and isn't what light bounces off.
+    fn draw_over(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt) {
+        pass.set_pipeline(&self.sprite_pipeline);
         self.draw_mesh(pass, &art.mesh);
     }
 
@@ -1287,6 +1412,7 @@ impl Renderer {
             return;
         };
         self.look = level.look;
+        self.water_effects = doc.water_effects;
         if mappie_doc::sun::needs_covered(level) && scene.covered.is_none() {
             let covered = mappie_doc::sun::covered(level, &doc.grid);
             let mesh = mesh::build_covered(&covered, doc.grid.cell_size);
@@ -1349,7 +1475,13 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
-            self.draw_art(&mut pass, &scene.art);
+            self.draw_ground(&mut pass, &scene.art);
+            if let Some((_, water)) = &scene.art.water {
+                pass.set_pipeline(&self.water_bake_pipeline);
+                pass.set_bind_group(1, &water.bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
+            self.draw_over(&mut pass, &scene.art);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1369,7 +1501,8 @@ impl Renderer {
                 self.draw_mesh(&mut pass, mesh);
             }
         }
-        let view = self.baker.bake(
+        let shore = scene.art.water.as_ref();
+        let Baked { light, water } = self.baker.bake(
             device,
             queue,
             &mut encoder,
@@ -1381,12 +1514,13 @@ impl Renderer {
             &albedo,
             &glow,
             &mask,
+            shore.map(|(_, w)| (&w.shore, w.samples_per_cell)),
             covered,
             self.geometry_generation,
         );
         queue.submit([encoder.finish()]);
         self.light = Some(LightMap {
-            view,
+            view: light,
             world_size: world,
             grid,
             cell_size: doc.grid.cell_size,
@@ -1394,6 +1528,7 @@ impl Renderer {
             glow,
             bloom: None,
             soft: None,
+            water,
         });
     }
 
@@ -1401,6 +1536,23 @@ impl Renderer {
     /// it's being edited; relighting takes the level's own.
     pub fn set_look(&mut self, look: &Look) {
         self.look = *look;
+    }
+
+    /// Has water play with light as `effects` says from the next frame on,
+    /// like [`Renderer::set_look`].
+    pub fn set_water_effects(&mut self, effects: &WaterEffects) {
+        self.water_effects = *effects;
+    }
+
+    /// How far around itself a pixel shows things from, in pixels at
+    /// `zoom`: water bends what's beneath it.
+    fn reach(&self, zoom: f32) -> f32 {
+        match &self.scene {
+            Some(s) if s.art.water.is_some() && self.water_effects.refraction > 0.0 => {
+                water::MAX_BEND * s.cell_size * zoom
+            }
+            _ => 0.0,
+        }
     }
 
     /// Copies the last [`Renderer::render`] output into `pass`'s viewport.
@@ -1433,7 +1585,10 @@ fn map_target(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
         .create_view(&Default::default())
