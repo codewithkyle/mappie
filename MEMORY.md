@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-14: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), a selection can be arranged and moved between layers (item 45), and the Properties panels keep the basics up front with the rest in groups that fold away (item 46), daylight comes into rooms through their openings (item 47), and closed doors block light as thick as they're drawn (item 48). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-15: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), a selection can be arranged and moved between layers (item 45), and the Properties panels keep the basics up front with the rest in groups that fold away (item 46), daylight comes into rooms through their openings (item 47), closed doors block light as thick as they're drawn (item 48), and clouds can be moved and thinned out (item 49). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
 
 ## What this is
 
@@ -419,6 +419,13 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - The wall stays whole, as before, behind art with no solid rows (FA's empty door frames, set to closed), where the art is missing, and where an opening goes round a corner. One-way walls are lines and unchanged.
    - Checked on a sealed house by day at 0°, 30° and 45°, off the grid, and on 200 and 400-cell maps: no more light inside than before (at most 1 of 255 on a normal map). Outpost bake time unchanged within noise; Hideout identical.
    - **Not done:** on very big maps (200 cells a side, 33 units a texel) there's still a soft glow about a texel wide along walls and doors alike, from the lighting grid's resolution.
+49. **More say over clouds** (ticket #9, 2026-12-15: a seed, a couple of big clouds or many or few small ones, and moving them). The seed was there already as "Cloud pattern", 0 to 9999, and wasn't recognised as one.
+   - **Global → Clouds** now has Clouds, Cloud size, **Gaps**, **Seed** (was Cloud pattern; any u32, with a shuffle button that picks 0 to 9999), **Offset X** and **Offset Y** (cells, right and down, no limit). On `Sun`: `cloud_gaps`, `cloud_offset`; both default to no change, so saved maps keep their clouds. `TimeOfDay::apply` keeps them. ddtool: `--cloud-gaps`, `--cloud-offset x,y`.
+   - **Why Gaps:** turning Clouds down shrinks every cloud to specks rather than leaving fewer, so few and many small clouds couldn't both be had. `cloud_gap` in light_direct.wgsl is a second, coarser pattern (`CLOUD_GAP` 1.6 clouds across) that takes clouds away where it's under `Sun::cloud_gap_threshold`; the rest stay put, only trimmed at a gap's edge. 0.5 leaves about half the shade (simulated 0.43 to 0.46 of it), 0.75 about a quarter.
+   - On a map only a few clouds across, high gaps can leave none at all (40×20 map, 12-cell clouds, gaps 0.75: 7% of seeds at cover 0.5, 17% at 0.3); coarser gaps (2.2) did so for 28% and 37%. Shuffle or move them.
+   - Settings that work on a 40×30 map: a couple of big ones 0.35 / 14 / gaps 0.5; many small 0.3 / 3 / 0; a few small 0.3 / 4 / 0.85.
+   - Changing Cloud size scales the pattern about the map's top-left corner (moved by the offset), as before, so set the size first and the offset last.
+   - Bake on Outpost with clouds, before → after: best 14.7–16.0 → 15.0–15.1 ms, with gaps 14.9–15.3. No measurable change.
 
 ## Format knowledge (learned the hard way)
 

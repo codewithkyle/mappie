@@ -39,6 +39,11 @@ pub struct Sun {
     pub cloud_size: f32,
     /// Which pattern of clouds: each number scatters them differently.
     pub cloud_seed: u32,
+    /// How far the clouds are moved right and down, in cells.
+    pub cloud_offset: Vec2,
+    /// The share of the clouds left out, 0 (none) to 1: fewer of them, the
+    /// rest about as big and where they were.
+    pub cloud_gaps: f32,
 }
 
 impl Default for Sun {
@@ -54,6 +59,8 @@ impl Default for Sun {
             clouds: 0.0,
             cloud_size: DEFAULT_CLOUD_SIZE,
             cloud_seed: 0,
+            cloud_offset: Vec2::ZERO,
+            cloud_gaps: 0.0,
         }
     }
 }
@@ -91,6 +98,19 @@ impl Sun {
     pub fn cloud_threshold(&self) -> f32 {
         let open = (1.0 - self.clouds).clamp(0.001, 0.999);
         0.5 + 0.135 * (open / (1.0 - open)).ln() / 1.702
+    }
+
+    /// The value (0 to 1) of the gaps' pattern (`cloud_gap` in
+    /// light_direct.wgsl) below which clouds are left out, so that about
+    /// `cloud_gaps` of them are; below 0 for no gaps. The pattern's spread
+    /// is like a bell curve 0.17 wide about 0.5; the 0.06 over that makes up
+    /// for clouds reaching a little way into the gaps.
+    pub fn cloud_gap_threshold(&self) -> f32 {
+        if self.cloud_gaps <= 0.0 {
+            return -1.0;
+        }
+        let gaps = self.cloud_gaps.clamp(0.001, 0.999);
+        0.56 + 0.1 * (gaps / (1.0 - gaps)).ln()
     }
 
     /// How long the shadow of something `height` tall is, in the same
@@ -209,6 +229,8 @@ impl TimeOfDay {
             clouds: level.sun.clouds,
             cloud_size: level.sun.cloud_size,
             cloud_seed: level.sun.cloud_seed,
+            cloud_offset: level.sun.cloud_offset,
+            cloud_gaps: level.sun.cloud_gaps,
             ..sun
         };
         level.sky = sky;
@@ -377,6 +399,57 @@ mod tests {
         // A clear sky's threshold is above anything the pattern reaches,
         // and overcast is below.
         assert!(at(0.0) > 0.95 && at(1.0) < 0.05);
+    }
+
+    #[test]
+    fn more_gaps_leave_out_more_clouds() {
+        let at = |cloud_gaps| {
+            Sun {
+                cloud_gaps,
+                ..Sun::default()
+            }
+            .cloud_gap_threshold()
+        };
+        // No gaps leave the clouds alone, and only just some hardly touch
+        // them.
+        assert!(at(0.0) < 0.0 && at(0.001) < 0.0);
+        assert!(at(0.25) < at(0.5) && at(0.5) < at(0.9));
+        // All gaps is past anything their pattern reaches.
+        assert!(at(1.0) > 1.0);
+    }
+
+    #[test]
+    fn clouds_stay_put_through_the_day_and_older_maps_keep_theirs() {
+        let mut level = crate::Document::new(8, 8).levels.remove(0);
+        level.sun = Sun {
+            clouds: 0.4,
+            cloud_size: 5.0,
+            cloud_seed: u32::MAX,
+            cloud_offset: Vec2::new(-3.5, 2.0),
+            cloud_gaps: 0.6,
+            ..Sun::default()
+        };
+        let before = level.sun;
+        for time in TimeOfDay::ALL {
+            time.apply(&mut level);
+            let clouds = Sun {
+                clouds: before.clouds,
+                cloud_size: before.cloud_size,
+                cloud_seed: before.cloud_seed,
+                cloud_offset: before.cloud_offset,
+                cloud_gaps: before.cloud_gaps,
+                ..level.sun
+            };
+            assert_eq!(level.sun, clouds);
+        }
+        let saved = serde_json::to_string(&before).unwrap();
+        assert_eq!(serde_json::from_str::<Sun>(&saved).unwrap(), before);
+
+        // Saved before clouds could be moved or have gaps.
+        let old: Sun =
+            serde_json::from_str(r#"{"clouds":0.5,"cloud_size":9.0,"cloud_seed":7}"#).unwrap();
+        assert_eq!((old.clouds, old.cloud_size, old.cloud_seed), (0.5, 9.0, 7));
+        assert_eq!((old.cloud_offset, old.cloud_gaps), (Vec2::ZERO, 0.0));
     }
 
     #[test]

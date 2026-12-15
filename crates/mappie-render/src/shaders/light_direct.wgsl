@@ -219,6 +219,25 @@ fn cloud_noise(q: vec2<f32>, seed: u32) -> f32 {
 
 /// How wide the soft edge of a cloud's shade is, in pattern values.
 const CLOUD_EDGE: f32 = 0.035;
+/// How big the gaps between clouds are, in clouds across.
+const CLOUD_GAP: f32 = 1.6;
+/// How sharply clouds thin out into a gap.
+const CLOUD_GAP_SLOPE: f32 = 2.0;
+
+/// How much the pattern at `q` loses to a gap: 0 outside the gaps. The
+/// gaps are a coarser pattern of their own, so what's left between them is
+/// mostly whole clouds, where they were.
+fn cloud_gap(q: vec2<f32>) -> f32 {
+    let least = grid.clouds.w;
+    if least < 0.0 {
+        return 0.0;
+    }
+    let seed = grid.cloud_seed.x ^ 0x5bd1e995u;
+    let g = q / CLOUD_GAP;
+    let turned = vec2(1.6 * g.x + 1.2 * g.y, -1.2 * g.x + 1.6 * g.y);
+    let there = mix(cloud_noise(g, seed), cloud_noise(turned, seed + 1013u), 0.3);
+    return max(least - there, 0.0) * CLOUD_GAP_SLOPE;
+}
 
 /// How much sunlight the clouds let through to `p` (1 where there are
 /// none). The pattern is five octaves of noise, each turned and twice as
@@ -229,7 +248,8 @@ fn cloud_light(p: vec2<f32>) -> f32 {
     if shade <= 0.0 {
         return 1.0;
     }
-    var q = p / grid.clouds.y;
+    var q = (p - grid.cloud_offset.xy) / grid.clouds.y;
+    let gap = cloud_gap(q);
     var sum = 0.0;
     var amp = 0.5;
     var total = 0.0;
@@ -240,7 +260,7 @@ fn cloud_light(p: vec2<f32>) -> f32 {
         amp *= 0.5;
     }
     let t = grid.clouds.x;
-    return 1.0 - shade * smoothstep(t - CLOUD_EDGE, t + CLOUD_EDGE, sum / total);
+    return 1.0 - shade * smoothstep(t - CLOUD_EDGE, t + CLOUD_EDGE, sum / total - gap);
 }
 
 /// Fraction of the sun's disk visible from `p`. Under a roof only what

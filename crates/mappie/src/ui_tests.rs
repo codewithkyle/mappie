@@ -4232,7 +4232,23 @@ fn the_look_and_clouds_are_set_on_the_global_page() {
         .set_value_accesskit(0.5);
     h.run_steps(3);
     assert_eq!(current_level(&h).sun.clouds, 0.5);
+    // They can be thinned out, moved and scattered afresh.
+    h.get_by_role_and_label(Role::Slider, "Gaps")
+        .set_value_accesskit(0.6);
+    h.run_steps(3);
+    assert_eq!(current_level(&h).sun.cloud_gaps, 0.6);
+    for (name, value) in [("Seed", 123456.0), ("Offset X", 3.0), ("Offset Y", -2.5)] {
+        h.get_by_role_and_label(Role::SpinButton, name)
+            .set_value_accesskit(value);
+        h.run_steps(3);
+    }
+    let sun = current_level(&h).sun;
+    assert_eq!(sun.cloud_seed, 123456);
+    assert_eq!(sun.cloud_offset, glam::Vec2::new(3.0, -2.5));
     shot(&mut h, "look-clouds");
+    h.get_by_label("New clouds").click();
+    h.run_steps(3);
+    assert!(current_level(&h).sun.cloud_seed <= 9999);
 
     // With the map's lighting off there's no look to set.
     h.get_by_label("Lighting on").click();

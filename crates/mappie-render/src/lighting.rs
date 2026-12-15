@@ -116,8 +116,10 @@ struct GridUniform {
     class_heights: [[f32; 4]; 3],
     /// Cloud shade on the sun (`cloud_light` in light_direct.wgsl): the
     /// pattern's threshold, texels per pattern unit, how much shade a
-    /// cloud gives (0 for no clouds), unused.
+    /// cloud gives (0 for no clouds), the gaps' threshold.
     clouds: [f32; 4],
+    /// How far the cloud pattern is moved, in texels, then unused.
+    cloud_offset: [f32; 4],
     /// The cloud pattern's seed, then unused.
     cloud_seed: [u32; 4],
 }
@@ -710,6 +712,12 @@ impl LightBaker {
                 } else {
                     0.0
                 },
+                sun.cloud_gap_threshold(),
+            ],
+            cloud_offset: [
+                sun.cloud_offset.x * cell_size / grid.texel,
+                sun.cloud_offset.y * cell_size / grid.texel,
+                0.0,
                 0.0,
             ],
             cloud_seed: [sun.cloud_seed, 0, 0, 0],

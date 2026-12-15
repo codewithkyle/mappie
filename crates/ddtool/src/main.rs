@@ -500,6 +500,12 @@ struct LightingArgs {
     /// Which pattern of clouds.
     #[arg(long)]
     cloud_seed: Option<u32>,
+    /// Move the clouds right and down by this many cells, e.g. `4,-2.5`.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    cloud_offset: Option<Vec<f32>>,
+    /// Share of the clouds to leave out, 0 to 1: fewer, but about as big.
+    #[arg(long)]
+    cloud_gaps: Option<f32>,
     /// Start every level's look from a preset, before the other look
     /// options: neutral, warm, cold, moonlit, golden or vivid.
     #[arg(long)]
@@ -584,6 +590,13 @@ impl LightingArgs {
             level.sun.clouds = self.clouds.unwrap_or(level.sun.clouds);
             level.sun.cloud_size = self.cloud_size.unwrap_or(level.sun.cloud_size);
             level.sun.cloud_seed = self.cloud_seed.unwrap_or(level.sun.cloud_seed);
+            level.sun.cloud_gaps = self.cloud_gaps.unwrap_or(level.sun.cloud_gaps);
+            if let Some(by) = &self.cloud_offset {
+                let &[x, y] = by.as_slice() else {
+                    return Err("--cloud-offset takes two numbers, e.g. 4,-2.5".into());
+                };
+                level.sun.cloud_offset = glam::Vec2::new(x, y);
+            }
             if let Some(a) = ambient {
                 level.ambient_light = a;
             }

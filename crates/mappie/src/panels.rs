@@ -52,6 +52,10 @@ const ARRANGE: [(Arrange, &str, &str, &str); 4] = [
     ),
 ];
 
+/// The highest seed picked at random for clouds: short enough to read out
+/// or write down.
+const MAX_SHUFFLED_SEED: u32 = 9999;
+
 /// What a group on the Global page says beside its title.
 fn off(on: bool) -> &'static str {
     if on { "" } else { "off" }
@@ -935,17 +939,57 @@ impl App {
                     .labelled_by(label.id);
                     ui.end_row();
 
-                    let label = ui
-                        .label("Cloud pattern")
-                        .on_hover_text("Each number scatters the clouds differently");
+                    let label = ui.label("Gaps").on_hover_text(
+                        "Leaves out some of the clouds: fewer of them, \
+                         the rest about as big and where they were",
+                    );
                     ui.add_enabled(
                         cloudy,
-                        egui::DragValue::new(&mut sun.cloud_seed)
-                            .range(0..=9999)
-                            .speed(0.2),
+                        egui::Slider::new(&mut sun.cloud_gaps, 0.0..=0.95).max_decimals(2),
                     )
                     .labelled_by(label.id);
                     ui.end_row();
+
+                    let label = ui.label("Seed").on_hover_text(
+                        "Each number scatters the clouds differently, \
+                         and always the same way",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(
+                            cloudy,
+                            egui::DragValue::new(&mut sun.cloud_seed).speed(0.2),
+                        )
+                        .labelled_by(label.id);
+                        let shuffle =
+                            theme::icon_button(ui, icon::SHUFFLE, false, cloudy, "New clouds")
+                                .on_hover_text("New clouds, from a seed picked at random");
+                        if shuffle.clicked() {
+                            sun.cloud_seed = fastrand::u32(0..=MAX_SHUFFLED_SEED);
+                        }
+                    });
+                    ui.end_row();
+
+                    let offset = &mut sun.cloud_offset;
+                    for (name, value, tip) in [
+                        (
+                            "Offset X",
+                            &mut offset.x,
+                            "Moves the clouds right, in cells (below 0, left)",
+                        ),
+                        (
+                            "Offset Y",
+                            &mut offset.y,
+                            "Moves the clouds down, in cells (below 0, up)",
+                        ),
+                    ] {
+                        let label = ui.label(name).on_hover_text(tip);
+                        ui.add_enabled(
+                            cloudy,
+                            egui::DragValue::new(value).speed(0.05).max_decimals(2),
+                        )
+                        .labelled_by(label.id);
+                        ui.end_row();
+                    }
                 });
             });
         });

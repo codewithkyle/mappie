@@ -277,27 +277,28 @@ fn bright_light_keeps_its_colour_until_it_glares() {
     assert!(r > 250.0 && g > 230.0 && b > 100.0, "{r} {g} {b}");
 }
 
+/// A 32 x 32 open field in sunlight, with 4-cell clouds.
+fn field(clouds: f32, seed: u32) -> Document {
+    let mut doc = Document::new(32, 32);
+    let level = &mut doc.levels[0];
+    level.ambient_light = Color::rgba(40, 40, 40, 255);
+    level.sun.enabled = true;
+    level.sun.clouds = clouds;
+    level.sun.cloud_size = 4.0;
+    level.sun.cloud_seed = seed;
+    level.patterns.push(square(
+        1,
+        Vec2::new(-1.0, -1.0),
+        Vec2::new(33.0, 33.0),
+        0,
+        Color::rgba(160, 160, 160, 255),
+    ));
+    doc
+}
+
 #[test]
 fn clouds_shade_about_as_much_of_the_ground_as_asked() {
     let Some(mut gpu) = gpu() else { return };
-    // A 32 x 32 open field in sunlight, with 4-cell clouds.
-    let field = |clouds: f32, seed: u32| {
-        let mut doc = Document::new(32, 32);
-        let level = &mut doc.levels[0];
-        level.ambient_light = Color::rgba(40, 40, 40, 255);
-        level.sun.enabled = true;
-        level.sun.clouds = clouds;
-        level.sun.cloud_size = 4.0;
-        level.sun.cloud_seed = seed;
-        level.patterns.push(square(
-            1,
-            Vec2::new(-1.0, -1.0),
-            Vec2::new(33.0, 33.0),
-            0,
-            Color::rgba(160, 160, 160, 255),
-        ));
-        doc
-    };
     // Away from the edges, which get less bounced light.
     let spots: Vec<Vec2> = (0..14)
         .flat_map(|y| (0..14).map(move |x| Vec2::new(x as f32 * 2.0 + 3.0, y as f32 * 2.0 + 3.0)))
@@ -331,4 +332,74 @@ fn clouds_shade_about_as_much_of_the_ground_as_asked() {
         .filter(|(a, b)| (*a - *b).abs() > 10.0)
         .count();
     assert!(differ > spots.len() / 5, "{differ}");
+}
+
+#[test]
+fn clouds_can_be_moved() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut doc = field(0.4, 3);
+    doc.levels[0].sun.cloud_gaps = 0.4;
+    let still = picture(&mut gpu, &doc, Vec2::ZERO, UVec2::ZERO);
+    doc.levels[0].sun.cloud_offset = Vec2::new(5.0, -3.0);
+    let moved = picture(&mut gpu, &doc, Vec2::ZERO, UVec2::ZERO);
+    // Everything is 5 cells further right and 3 further up.
+    let (mut off, mut differ, mut n) = (0.0f32, 0, 0);
+    for y in 6..29 {
+        for x in 3..24 {
+            let p = Vec2::new(x as f32, y as f32);
+            let was = brightness(at(&still, p));
+            off += (brightness(at(&moved, p + Vec2::new(5.0, -3.0))) - was).abs();
+            differ += u32::from((brightness(at(&moved, p)) - was).abs() > 10.0);
+            n += 1;
+        }
+    }
+    println!(
+        "off by {} on average, {differ} of {n} differ",
+        off / n as f32
+    );
+    assert!(off / (n as f32) < 2.0, "{}", off / n as f32);
+    assert!(differ > n / 10, "{differ}");
+}
+
+#[test]
+fn gaps_leave_out_clouds_and_keep_the_rest_as_they_were() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut shades = |gaps: f32, seed: u32| {
+        let mut doc = field(0.35, seed);
+        doc.levels[0].sun.cloud_gaps = gaps;
+        let img = picture(&mut gpu, &doc, Vec2::ZERO, UVec2::ZERO);
+        (0..900)
+            .map(|i| Vec2::new((i % 30) as f32 + 1.0, (i / 30) as f32 + 1.0))
+            .map(|p| brightness(at(&img, p)))
+            .collect::<Vec<f32>>()
+    };
+    let (mut all, mut some, mut few, mut none) = (0, 0, 0, 0);
+    for seed in 0..4 {
+        let whole = shades(0.0, seed);
+        let sunlit = whole.iter().cloned().fold(0.0, f32::max);
+        let dark = whole.iter().cloned().fold(255.0, f32::min);
+        let half = (sunlit + dark) / 2.0;
+        let count = |v: &[f32]| v.iter().filter(|&&b| b < half).count();
+        let half_gone = shades(0.5, seed);
+        // Only light is added: no cloud moves, grows or appears.
+        for (a, b) in whole.iter().zip(&half_gone) {
+            assert!(*b > a - 4.0, "{a} then {b}");
+        }
+        // What's left is about as dark as it was: the sunlit ground around
+        // it bounces a little more light in.
+        let darkest = half_gone.iter().cloned().fold(255.0, f32::min);
+        assert!(
+            darkest < (dark * 2.0 + sunlit) / 3.0,
+            "{dark} then {darkest}"
+        );
+        all += count(&whole);
+        some += count(&half_gone);
+        few += count(&shades(0.85, seed));
+        none += count(&shades(1.0, seed));
+    }
+    println!("shaded: {all}, half left out {some}, most {few}, all {none}");
+    let left = some as f32 / all as f32;
+    assert!((0.3..0.7).contains(&left), "{left}");
+    assert!(few > 0 && few < some / 2, "{few}");
+    assert_eq!(none, 0);
 }
