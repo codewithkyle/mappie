@@ -4084,3 +4084,70 @@ fn glow_is_set_on_objects_and_terrain_textures() {
     h.run_steps(2);
     assert!(current_level(&h).terrain.unwrap().glow.is_empty());
 }
+
+#[test]
+fn asset_cells_show_up_close_and_resize() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    h.state_mut()
+        .objects
+        .browser
+        .set_query("barrel wood light water clear a1");
+    h.run_steps(2);
+    let app = h.state_mut();
+    let catalog = app.catalog.as_ref().unwrap();
+    let barrel = &catalog.assets[app.objects.browser.matches(catalog)[0] as usize];
+    let (barrel, name) = (barrel.path.clone(), barrel.name.clone());
+    let cell = h.get_by_role_and_label(Role::Button, &name).rect();
+    let up_close = |h: &Harness<App>| h.query_by_label_contains(" cells").map(|n| n.rect());
+
+    // Passing over a cell shows nothing; resting on it shows it up close,
+    // beside the column, with how big it is on the map.
+    h.hover_at(cell.center());
+    h.run_steps(3);
+    assert!(up_close(&h).is_none());
+    wait_until(&mut h, |app| app.thumbs.peek(&barrel, false).is_some());
+    h.run_steps(20);
+    let shown = up_close(&h).expect("shown up close");
+    assert!(shown.left() > cell.right(), "{shown:?} beside {cell:?}");
+    let said =
+        egui_kittest::kittest::NodeT::accesskit_node(&h.query_by_label_contains(" cells").unwrap())
+            .value();
+    // The barrel's texture is a cell across; the barrel in it is less.
+    assert_eq!(said.as_deref(), Some("0.8 × 0.8 cells"));
+    shot(&mut h, "peek-hover");
+
+    // Leaving the grid puts it away.
+    let map = map_rect(&h).center();
+    h.hover_at(map);
+    h.run_steps(3);
+    assert!(up_close(&h).is_none());
+
+    // Holding Space on the cell with the keyboard shows it at once, and
+    // doesn't choose it.
+    h.get_by_role_and_label(Role::Button, &name).focus();
+    h.run_steps(2);
+    h.key_down(Key::Space);
+    h.run_steps(2);
+    assert!(up_close(&h).is_some());
+    assert_eq!(h.state().objects.chosen, None);
+    h.key_up(Key::Space);
+    h.run_steps(2);
+    assert!(up_close(&h).is_none());
+
+    // Ctrl+scroll over the grid makes the cells bigger, kept for next time.
+    wheel(&mut h, cell.center(), Modifiers::COMMAND, 2.0);
+    // The wheel turns smoothly, over a few frames.
+    h.run_steps(20);
+    let size = crate::browser::cell_size(&h.ctx);
+    assert!(size > crate::browser::CELL, "{size}");
+    assert_eq!(h.state().settings.cell_size, Some(size));
+    let bigger = h.get_by_role_and_label(Role::Button, &name).rect();
+    assert!((bigger.width() - size).abs() < 0.5, "{bigger:?}");
+    h.hover_at(map);
+    h.run_steps(3);
+    shot(&mut h, "peek-bigger-cells");
+}

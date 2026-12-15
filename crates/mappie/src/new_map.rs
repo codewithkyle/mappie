@@ -6,7 +6,7 @@ use mappie_doc::sun::TimeOfDay;
 use mappie_doc::{Document, Terrain};
 
 use crate::app::{App, Pending};
-use crate::browser::{self, CELL};
+use crate::browser;
 use crate::terrain::STARTING_TEXTURES;
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
@@ -131,7 +131,8 @@ fn has_ground(assets: &AssetLibrary) -> bool {
 
 /// A square to choose with its name under it.
 fn choice(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui(egui::vec2(CELL, CELL + 18.0), |ui| {
+    let cell = browser::cell_size(ui.ctx());
+    ui.allocate_ui(egui::vec2(cell, cell + 18.0), |ui| {
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             add(ui);

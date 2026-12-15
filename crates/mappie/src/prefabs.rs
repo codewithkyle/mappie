@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, Rect, Sense};
+use eframe::egui::{self, Color32, Rect};
 use eframe::egui_wgpu::RenderState;
 use glam::{UVec2, Vec2};
 use mappie_assets::AssetLibrary;
@@ -17,7 +17,7 @@ use mappie_doc::edit::{Element, Kind};
 use mappie_doc::{Color, Document, DropShadow};
 use mappie_render::{Camera, Renderer, ViewOptions};
 
-use crate::browser::{self, CELL, GAP};
+use crate::browser::{self, GAP};
 use crate::pick::{Shape, Sprites};
 use crate::place::Placer;
 use crate::select::{Changed, Target};
@@ -446,9 +446,11 @@ impl PrefabTool {
             let entry = &mut library.entries[i];
             let on = self.chosen.as_ref() == Some(&entry.path);
             let name = entry.prefab.name.clone();
-            let response = image_cell(ui, entry.texture(&ctx), &name, on);
+            let texture = entry.texture(&ctx).cloned();
+            let response = image_cell(ui, texture.as_ref(), &name, on);
             let entry = &library.entries[i];
-            let response = response.on_hover_ui(|ui| {
+            let picture = browser::Picture::Texture(texture.as_ref());
+            browser::peek(ui, &response, picture, |ui| {
                 ui.strong(&name);
                 if !entry.folder.is_empty() {
                     ui.label(entry.folder.replace('/', " › "));
@@ -749,7 +751,8 @@ fn image_cell(
     name: &str,
     on: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), Sense::click());
+    let response = browser::cell_response(ui);
+    let rect = response.rect;
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
@@ -787,7 +790,7 @@ fn image_cell(
     let label = egui::WidgetText::from(name).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
-        CELL - 2.0 * GAP,
+        rect.width() - 2.0 * GAP,
         egui::TextStyle::Small,
     );
     let band = Rect::from_min_max(

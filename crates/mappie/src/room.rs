@@ -294,13 +294,24 @@ pub fn picker(
             Form::Strip => browser::row(ui, &a.path, &a.name, form, thumbs, on, Sense::click()),
             _ => browser::cell(ui, &a.path, &a.name, form, thumbs, on),
         };
-        if response
-            .on_hover_ui(|ui| {
-                ui.strong(&a.name);
-                ui.weak(&a.pack);
-            })
-            .clicked()
-        {
+        let details = |ui: &mut egui::Ui| {
+            ui.strong(&a.name);
+            ui.weak(&a.pack);
+        };
+        let response = match form {
+            Form::Strip => response.on_hover_ui(details),
+            _ => {
+                let picture = browser::Picture::Asset {
+                    path: &a.path,
+                    thumbs: &mut *thumbs,
+                    swatch: false,
+                    measure: false,
+                };
+                browser::peek(ui, &response, picture, details);
+                response
+            }
+        };
+        if response.clicked() {
             chosen = Some(a.path.clone());
         }
     };

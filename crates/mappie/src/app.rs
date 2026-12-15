@@ -14,6 +14,7 @@ use mappie_doc::{Document, PackRef};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
+use crate::browser;
 use crate::caves::CaveTool;
 use crate::doors::DoorTool;
 use crate::export;
@@ -359,6 +360,9 @@ impl App {
             None => (Settings::default(), None),
         };
         let export_settings = settings.export;
+        if let Some(size) = settings.cell_size {
+            browser::set_cell_size(&cc.egui_ctx, size);
+        }
         // When run from the repository, its Dungeondraft install and samples.
         let found = |p: &str| Path::new(p).exists().then(|| PathBuf::from(p));
         let dungeondraft = args
@@ -518,6 +522,18 @@ impl App {
         self.viewport.fit_pending = true;
         self.error = None;
         self.ask_about_map_packs();
+    }
+
+    /// Keeps the browsers' cell size for next time, once Ctrl+scroll has
+    /// finished changing it.
+    pub(crate) fn keep_cell_size(&mut self, ctx: &egui::Context) {
+        let size = browser::cell_size(ctx);
+        let kept = self.settings.cell_size.unwrap_or(browser::CELL);
+        let resizing = ctx.input(|i| i.modifiers.command || i.zoom_delta() != 1.0);
+        if size != kept && !resizing {
+            self.settings.cell_size = Some(size);
+            self.save_settings();
+        }
     }
 
     /// Keeps the settings for next time, if there's somewhere to.
@@ -1341,6 +1357,7 @@ impl eframe::App for App {
             self.shortcuts_open = help::shortcuts(&ctx);
         }
         self.thumbs.end_frame();
+        self.keep_cell_size(&ctx);
     }
 
     /// An export still being written gets to finish.

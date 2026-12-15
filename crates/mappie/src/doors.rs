@@ -33,7 +33,7 @@ pub struct DoorTool {
 impl Default for DoorTool {
     fn default() -> Self {
         Self {
-            browser: AssetBrowser::new("doors", "item"),
+            browser: AssetBrowser::new("doors", "item").measured(),
             chosen: None,
             closed: true,
             flipped: false,

@@ -12,6 +12,8 @@ use mappie_assets::AssetLibrary;
 const THUMB: u32 = 128;
 /// Previews (what's about to be placed) are at most this big.
 const PREVIEW: u32 = 512;
+/// The big pictures shown on hovering a cell are at most this big.
+const PEEK: u32 = 768;
 /// Strips are this many times as wide as they are tall.
 pub const STRIP_ASPECT: u32 = 4;
 /// Thumbnails kept once they scroll out of view, at most.
@@ -20,8 +22,16 @@ const KEEP: usize = 3000;
 /// What a picture of an asset is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Form {
+    /// The pack's own small picture, cut to what's visible.
     Thumb,
+    /// Like [`Form::Thumb`], made from the whole texture so it stays sharp in
+    /// big cells.
+    Sharp,
     Preview,
+    /// A big picture cut to what's visible, for a closer look.
+    Peek,
+    /// A big picture of a terrain texture, without its height map.
+    PeekSwatch,
     /// The start of a long texture, such as a wall, at a readable height.
     Strip,
     /// A terrain texture, without the height map it keeps in alpha.
@@ -102,10 +112,42 @@ impl Thumbnails {
         self.get(path, form).map(|(t, _)| t)
     }
 
+    /// A picture of `path` as `form`, or as `meanwhile` until that's loaded
+    /// (or if it can't be).
+    pub fn picture_or(
+        &mut self,
+        path: &str,
+        form: Form,
+        meanwhile: Form,
+    ) -> Option<&TextureHandle> {
+        let key = Key {
+            path: path.to_owned(),
+            form,
+        };
+        if matches!(self.slots.get(&key), Some(Slot::Ready { .. })) {
+            return self.picture(path, form);
+        }
+        if !self.slots.contains_key(&key) {
+            self.wanted.push(key);
+        }
+        self.picture(path, meanwhile)
+    }
+
     /// A bigger picture of `path` with the texture's own size, or `None`
     /// while it loads.
     pub fn preview(&mut self, path: &str) -> Option<(&TextureHandle, Vec2)> {
         match self.get(path, Form::Preview) {
+            Some((t, Some(size))) => Some((t, size)),
+            _ => None,
+        }
+    }
+
+    /// A big picture of `path` and the size, in texture pixels, of what it
+    /// shows, or `None` while it loads. Swatches keep no see-through parts
+    /// and aren't cut.
+    pub fn peek(&mut self, path: &str, swatch: bool) -> Option<(&TextureHandle, Vec2)> {
+        let form = if swatch { Form::PeekSwatch } else { Form::Peek };
+        match self.get(path, form) {
             Some((t, Some(size))) => Some((t, size)),
             _ => None,
         }
@@ -160,7 +202,7 @@ impl Thumbnails {
         let mut queue = self.shared.queue.lock().unwrap();
         wanted.retain(|k| !queue.busy.contains(k) && !self.slots.contains_key(k));
         // Previews first, then thumbnails top to bottom.
-        wanted.sort_by_key(|k| k.form == Form::Preview);
+        wanted.sort_by_key(|k| matches!(k.form, Form::Preview | Form::Peek | Form::PeekSwatch));
         wanted.dedup();
         wanted.reverse();
         let changed = wanted != queue.wanted;
@@ -270,18 +312,34 @@ fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
         }
         // Packs' own thumbnails of long textures are too thin to see.
         Form::Strip => (mappie_assets::strip(full()?, STRIP_ASPECT, THUMB), None),
-        Form::Swatch => {
-            let mut swatch = thumbnail()?;
-            for px in swatch.pixels_mut() {
-                px[3] = 255;
-            }
-            (swatch, None)
+        Form::Peek => {
+            let visible = mappie_assets::trim(full()?);
+            let size = Vec2::new(visible.width() as f32, visible.height() as f32);
+            (mappie_assets::shrink(visible, PEEK), Some(size))
         }
-        Form::Thumb => (thumbnail()?, None),
+        Form::PeekSwatch => {
+            let full = full()?;
+            let size = Vec2::new(full.width() as f32, full.height() as f32);
+            (opaque(mappie_assets::shrink(full, PEEK)), Some(size))
+        }
+        Form::Swatch => (opaque(thumbnail()?), None),
+        Form::Thumb => (mappie_assets::trim(thumbnail()?), None),
+        Form::Sharp => (
+            mappie_assets::shrink(mappie_assets::trim(full()?), THUMB),
+            None,
+        ),
     };
     let image = ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
     );
     Ok(Picture { image, size })
+}
+
+/// `img` with its alpha, which terrain uses for height, made solid.
+fn opaque(mut img: image::RgbaImage) -> image::RgbaImage {
+    for px in img.pixels_mut() {
+        px[3] = 255;
+    }
+    img
 }

@@ -270,6 +270,28 @@ pub fn strip(img: RgbaImage, aspect: u32, max: u32) -> RgbaImage {
     shrink(image::imageops::crop_imm(&img, 0, 0, w, h).to_image(), max)
 }
 
+/// Pixels at least this opaque count as part of the picture when trimming.
+const VISIBLE_ALPHA: u8 = 8;
+
+/// `img` cut to the box around its visible pixels, so empty borders don't
+/// shrink the picture. A wholly see-through image is kept as it is.
+pub fn trim(img: RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (x, y, px) in img.enumerate_pixels() {
+        if px[3] >= VISIBLE_ALPHA {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    if x1 <= x0 || (x0, y0, x1, y1) == (0, 0, w, h) {
+        return img;
+    }
+    image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image()
+}
+
 /// Scales `img` down to fit in `max` pixels, averaging premultiplied colours so
 /// transparent pixels don't darken the edges.
 pub fn shrink(mut img: RgbaImage, max: u32) -> RgbaImage {
@@ -361,6 +383,19 @@ fn read_meta(pck: &Pck) -> Option<PackMeta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimming_cuts_empty_borders_only() {
+        let mut img = RgbaImage::new(10, 8);
+        img.put_pixel(2, 3, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(6, 4, image::Rgba([0, 255, 0, 40]));
+        img.put_pixel(9, 7, image::Rgba([0, 0, 255, 3]));
+        let cut = trim(img);
+        assert_eq!(cut.dimensions(), (5, 2));
+        assert_eq!(cut.get_pixel(0, 0)[0], 255);
+        let empty = trim(RgbaImage::new(4, 4));
+        assert_eq!(empty.dimensions(), (4, 4));
+    }
 
     fn samples() -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");

@@ -28,6 +28,9 @@ pub struct Settings {
     pub moving_water: bool,
     /// The export dialog's choices last time.
     pub export: crate::export::Settings,
+    /// How big the asset browsers' cells are, if they've been resized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_size: Option<f32>,
 }
 
 impl Settings {
@@ -154,6 +157,7 @@ mod tests {
                 },
                 ..Default::default()
             },
+            cell_size: Some(96.0),
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), Ok(settings));

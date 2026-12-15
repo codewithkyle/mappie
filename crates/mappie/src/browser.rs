@@ -1,14 +1,31 @@
 //! Pieces the asset browsers share: thumbnail grids and rows of strips.
 
+use std::time::Duration;
+
 use eframe::egui::{
-    self, Color32, Pos2, Rect, Response, ScrollArea, Sense, TextStyle, TextWrapMode, Ui, WidgetText,
+    self, Color32, Id, Key, Modifiers, Pos2, Rect, Response, ScrollArea, Sense, TextStyle,
+    TextWrapMode, TextureHandle, TextureId, Ui, Vec2, WidgetText,
 };
 
 use crate::theme::icon;
 use crate::thumbs::{Form, Thumbnails};
 
-/// Thumbnail cells, in points.
+/// Thumbnail cells, in points, until Ctrl+scroll over a grid changes them.
 pub const CELL: f32 = 64.0;
+/// The smallest and biggest cells Ctrl+scroll makes.
+const MIN_CELL: f32 = 40.0;
+const MAX_CELL: f32 = 128.0;
+/// Pictures needing more pixels than this are made from the whole texture:
+/// packs' own thumbnails are 64 pixels.
+const SHARP_FROM: f32 = 72.0;
+/// How long the pointer rests on a cell before it's shown up close.
+const PEEK_DELAY: f64 = 0.5;
+/// Leaving the cells for this long means the next one waits again.
+const PEEK_GRACE: f64 = 0.3;
+/// The biggest side of a picture shown up close, in points.
+const PEEK_SIZE: f32 = 320.0;
+/// Texture pixels in a map cell, for saying how big objects are.
+const PIXELS_PER_CELL: f32 = 256.0;
 pub const GAP: f32 = 4.0;
 /// Rows with a picture and a name, in points.
 pub const ROW: f32 = 28.0;
@@ -16,14 +33,30 @@ const PADDING: f32 = 2.0;
 /// Room for the caret at the end of a row that opens a menu.
 const CARET: f32 = 22.0;
 
+fn cell_size_id() -> Id {
+    Id::unique("browser cell size")
+}
+
+/// How big the cells of grids are now, in points.
+pub fn cell_size(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp(cell_size_id())).unwrap_or(CELL)
+}
+
+/// Makes the cells of grids `size` points, within limits.
+pub fn set_cell_size(ctx: &egui::Context, size: f32) {
+    let size = size.clamp(MIN_CELL, MAX_CELL);
+    ctx.data_mut(|d| d.insert_temp(cell_size_id(), size));
+}
+
 /// How many cells fit across `ui`.
 pub fn columns(ui: &Ui) -> usize {
-    ((ui.available_width() + GAP) / (CELL + GAP))
+    ((ui.available_width() + GAP) / (cell_size(ui.ctx()) + GAP))
         .floor()
         .max(1.0) as usize
 }
 
-/// `items` as a grid, building only the rows in view.
+/// `items` as a grid, building only the rows in view. Ctrl+scroll over it
+/// makes the cells bigger or smaller.
 pub fn grid<T>(
     ui: &mut Ui,
     scroll: ScrollArea,
@@ -35,10 +68,11 @@ pub fn grid<T>(
         return;
     }
     let rows = items.len().div_ceil(columns);
-    ui.scope(|ui| {
+    let size = cell_size(ui.ctx());
+    let shown = ui.scope(|ui| {
         // show_rows works out what's in view from the spacing it finds here.
         ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-        scroll.show_rows(ui, CELL, rows, |ui, range| {
+        scroll.show_rows(ui, size, rows, |ui, range| {
             for row in range {
                 ui.horizontal(|ui| {
                     for item in items.iter().skip(row * columns).take(columns) {
@@ -46,8 +80,13 @@ pub fn grid<T>(
                     }
                 });
             }
-        });
+        })
     });
+    let zoom = ui.input(|i| i.zoom_delta());
+    if zoom != 1.0 && ui.rect_contains_pointer(shown.inner.inner_rect) {
+        set_cell_size(ui.ctx(), size * zoom);
+        ui.ctx().request_repaint();
+    }
 }
 
 /// `items` as a list, building only the rows in view.
@@ -79,7 +118,8 @@ pub fn cell(
     thumbs: &mut Thumbnails,
     on: bool,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), Sense::click());
+    let response = cell_response(ui);
+    let rect = response.rect;
     describe(&response, name, on, egui::Role::Button);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, fill(ui, &response, on));
@@ -87,9 +127,21 @@ pub fn cell(
     response
 }
 
+/// Room for a cell, which can be clicked. Holding Space on a cell that has
+/// the keyboard shows it up close (see [`peek`]) rather than choosing it.
+pub fn cell_response(ui: &mut Ui) -> Response {
+    let size = cell_size(ui.ctx());
+    let (id, rect) = ui.allocate_space(egui::vec2(size, size));
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+    }
+    ui.interact(rect, id, Sense::click())
+}
+
 /// A cell showing `mark` instead of a picture, for choosing nothing.
 pub fn blank_cell(ui: &mut Ui, mark: &str, name: &str, on: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(CELL, CELL), Sense::click());
+    let response = cell_response(ui);
+    let rect = response.rect;
     describe(&response, name, on, egui::Role::Button);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, fill(ui, &response, on));
@@ -217,7 +269,13 @@ fn fill(ui: &Ui, response: &Response, on: bool) -> Color32 {
 /// Fits the picture of `path` in `rect`, or marks it if it can't be loaded.
 fn picture(ui: &Ui, rect: Rect, path: &str, form: Form, thumbs: &mut Thumbnails) {
     let painter = ui.painter_at(rect);
-    if let Some(texture) = thumbs.picture(path, form) {
+    let sharp = form == Form::Thumb && rect.size().max_elem() * ui.pixels_per_point() > SHARP_FROM;
+    let texture = if sharp {
+        thumbs.picture_or(path, Form::Sharp, form)
+    } else {
+        thumbs.picture(path, form)
+    };
+    if let Some(texture) = texture {
         let size = texture.size_vec2();
         let fit = (rect.width() / size.x).min(rect.height() / size.y);
         painter.image(
@@ -234,5 +292,217 @@ fn picture(ui: &Ui, rect: Rect, path: &str, form: Form, thumbs: &mut Thumbnails)
             egui::FontId::proportional(18.0),
             ui.visuals().weak_text_color(),
         );
+    }
+}
+
+/// What [`peek`] shows.
+pub enum Picture<'a> {
+    /// An asset's texture. Swatches are terrain, shown solid and whole;
+    /// `measure` says how many map cells it covers.
+    Asset {
+        path: &'a str,
+        thumbs: &'a mut Thumbnails,
+        swatch: bool,
+        measure: bool,
+    },
+    /// A picture already made.
+    Texture(Option<&'a TextureHandle>),
+}
+
+/// Where the pointer is in the grids, for [`peek`].
+#[derive(Clone, Copy, Default)]
+struct Peeking {
+    /// The cell last pointed at.
+    cell: Option<Id>,
+    /// When the wait for `cell` began.
+    since: f64,
+    /// When a cell was last pointed at.
+    last: f64,
+    /// Whether a cell is shown: the next shows straight away.
+    open: bool,
+    /// The pass it was last shown in, so only one cell shows at a time.
+    pass: u64,
+}
+
+/// Shows a cell's picture up close beside the grid, with `details` under
+/// it, once the pointer has rested on the cell a moment, or while Space is
+/// held on it. Moving on to other cells then shows them straight away.
+pub fn peek(ui: &Ui, response: &Response, picture: Picture<'_>, details: impl FnOnce(&mut Ui)) {
+    let ctx = ui.ctx();
+    let (now, space, pressed) =
+        ui.input(|i| (i.time, i.key_down(Key::Space), i.pointer.any_down()));
+    let held = space && (response.hovered() || response.has_focus());
+    if !(response.hovered() || held) || pressed || ctx.any_popup_open() {
+        return;
+    }
+    let id = Id::unique("browser peek");
+    let pass = ctx.cumulative_pass_nr();
+    let mut state: Peeking = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    if state.pass == pass {
+        return;
+    }
+    if now - state.last > PEEK_GRACE {
+        state = Peeking {
+            since: now,
+            ..Default::default()
+        };
+    }
+    if state.cell != Some(response.id) {
+        state.cell = Some(response.id);
+        if !state.open {
+            state.since = now;
+        }
+    }
+    state.last = now;
+    state.open |= held || now - state.since >= PEEK_DELAY;
+    if state.open {
+        state.pass = pass;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    // Start loading the big picture while waiting.
+    let shown = big_picture(picture);
+    if !state.open {
+        let wait = (PEEK_DELAY - (now - state.since)).max(0.0);
+        ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        return;
+    }
+
+    // Beside the grid, on whichever side has room.
+    let column = ui.clip_rect();
+    let screen = ctx.content_rect();
+    let width = PEEK_SIZE + 2.0 * ui.spacing().window_margin.sum().x;
+    let right = column.right() + 2.0 * GAP;
+    let (at, pivot) = if right + width <= screen.right() {
+        (
+            Pos2::new(right, response.rect.center().y),
+            egui::Align2::LEFT_CENTER,
+        )
+    } else {
+        (
+            Pos2::new(column.left() - 2.0 * GAP, response.rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+        )
+    };
+    egui::Area::new(id)
+        .order(egui::Order::Tooltip)
+        .fixed_pos(at)
+        .pivot(pivot)
+        .constrain(true)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(PEEK_SIZE);
+                if let Some(shown) = &shown {
+                    big_picture_ui(ui, shown);
+                }
+                details(ui);
+                if let Some(cells) = shown.and_then(|s| s.cells) {
+                    ui.weak(format!(
+                        "{} × {} cells",
+                        cells_text(cells.x),
+                        cells_text(cells.y)
+                    ));
+                }
+            });
+        });
+}
+
+/// A picture to show up close: its texture, its shape, whether it may be
+/// see-through and how many map cells it covers, if that's known.
+struct BigPicture {
+    texture: TextureId,
+    size: Vec2,
+    solid: bool,
+    cells: Option<Vec2>,
+}
+
+/// The picture to show for `picture`: the big one once it's loaded, the
+/// cell's own meanwhile.
+fn big_picture(picture: Picture<'_>) -> Option<BigPicture> {
+    match picture {
+        Picture::Asset {
+            path,
+            thumbs,
+            swatch,
+            measure,
+        } => {
+            if let Some((texture, source)) = thumbs.peek(path, swatch) {
+                return Some(BigPicture {
+                    texture: texture.id(),
+                    size: texture.size_vec2(),
+                    solid: swatch,
+                    cells: measure.then(|| Vec2::new(source.x, source.y) / PIXELS_PER_CELL),
+                });
+            }
+            let small = if swatch { Form::Swatch } else { Form::Thumb };
+            let texture = thumbs.picture(path, small)?;
+            Some(BigPicture {
+                texture: texture.id(),
+                size: texture.size_vec2(),
+                solid: swatch,
+                cells: None,
+            })
+        }
+        Picture::Texture(texture) => texture.map(|t| BigPicture {
+            texture: t.id(),
+            size: t.size_vec2(),
+            solid: false,
+            cells: None,
+        }),
+    }
+}
+
+fn big_picture_ui(ui: &mut Ui, shown: &BigPicture) {
+    let fit = PEEK_SIZE / shown.size.max_elem().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(shown.size * fit, Sense::hover());
+    let painter = ui.painter_at(rect);
+    if !shown.solid {
+        checkerboard(&painter, rect);
+    }
+    painter.image(
+        shown.texture,
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+/// Light and dark squares, so see-through parts of a picture show as such.
+fn checkerboard(painter: &egui::Painter, rect: Rect) {
+    const SQUARE: f32 = 12.0;
+    painter.rect_filled(rect, 0.0, Color32::from_gray(70));
+    let (columns, rows) = (
+        (rect.width() / SQUARE).ceil() as i32,
+        (rect.height() / SQUARE).ceil() as i32,
+    );
+    for row in 0..rows {
+        for column in (row % 2..columns).step_by(2) {
+            let min = rect.min + egui::vec2(column as f32, row as f32) * SQUARE;
+            let square = Rect::from_min_size(min, egui::vec2(SQUARE, SQUARE)).intersect(rect);
+            painter.rect_filled(square, 0.0, Color32::from_gray(95));
+        }
+    }
+}
+
+/// A number of cells to a tenth, without a needless ".0".
+fn cells_text(cells: f32) -> String {
+    let tenths = (cells * 10.0).round() / 10.0;
+    if tenths.fract() == 0.0 {
+        format!("{tenths:.0}")
+    } else {
+        format!("{tenths:.1}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_said_to_a_tenth() {
+        assert_eq!(cells_text(2.0), "2");
+        assert_eq!(cells_text(1.96), "2");
+        assert_eq!(cells_text(0.53), "0.5");
+        assert_eq!(cells_text(3.25), "3.3");
     }
 }

@@ -10,7 +10,7 @@ use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef};
 use mappie_doc::{AssetPath, Level, Object, Transform};
 
-use crate::browser::{self, CELL, GAP};
+use crate::browser::{self, GAP};
 use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
@@ -164,6 +164,8 @@ pub struct AssetBrowser {
     /// What the catalog holds, for the count.
     noun: &'static str,
     form: Form,
+    /// Up close, say how many map cells an asset covers.
+    measure: bool,
     query: String,
     tag: Option<usize>,
     /// Search results and what they were for.
@@ -181,6 +183,7 @@ impl AssetBrowser {
             id,
             noun,
             form: Form::Thumb,
+            measure: false,
             query: String::new(),
             tag: None,
             matches: Vec::new(),
@@ -193,6 +196,12 @@ impl AssetBrowser {
     /// Shows the assets as `form` instead of thumbnails.
     pub fn showing(mut self, form: Form) -> Self {
         self.form = form;
+        self
+    }
+
+    /// Says, up close, how many map cells each asset covers.
+    pub fn measured(mut self) -> Self {
+        self.measure = true;
         self
     }
 
@@ -295,24 +304,31 @@ impl AssetBrowser {
                     .position(|&i| catalog.assets[i as usize].path == *p)
             })
         {
-            scroll = scroll.vertical_scroll_offset((at / columns) as f32 * (CELL + GAP));
+            let row = browser::cell_size(ui.ctx()) + GAP;
+            scroll = scroll.vertical_scroll_offset((at / columns) as f32 * row);
         } else if fresh {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let mut clicked = None;
-        let form = self.form;
+        let (form, measure) = (self.form, self.measure);
         browser::grid(ui, scroll, &matches, columns, |ui, &i| {
             let asset = &catalog.assets[i as usize];
             let on = chosen.as_ref() == Some(&asset.path);
             let response = browser::cell(ui, &asset.path, &asset.name, form, thumbs, on);
-            if response
-                .on_hover_ui(|ui| {
-                    ui.strong(&asset.name);
+            let picture = browser::Picture::Asset {
+                path: &asset.path,
+                thumbs: &mut *thumbs,
+                swatch: form == Form::Swatch,
+                measure,
+            };
+            browser::peek(ui, &response, picture, |ui| {
+                ui.strong(&asset.name);
+                if !asset.folder.is_empty() {
                     ui.label(&asset.folder);
-                    ui.weak(catalog.pack_name(asset));
-                })
-                .clicked()
-            {
+                }
+                ui.weak(catalog.pack_name(asset));
+            });
+            if response.clicked() {
                 clicked = Some(asset.path.clone());
             }
         });
@@ -357,7 +373,7 @@ struct Stroke {
 impl Default for ObjectTool {
     fn default() -> Self {
         Self {
-            browser: AssetBrowser::new("objects", "object"),
+            browser: AssetBrowser::new("objects", "object").measured(),
             chosen: None,
             scale: 1.0,
             rotation: 0.0,
