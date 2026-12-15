@@ -801,7 +801,12 @@ impl Renderer {
         };
         let (sprites, failed) = self.build_art(device, queue, doc, level, assets, &mut scene.art);
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
-        let mut occluders = mesh::build_occluders(level, size);
+        let solid_rows = |p: &str| {
+            let texture = self.textures.get(TextureKind::Color, p)?;
+            texture.alpha.as_ref()?.solid_rows()
+        };
+        let texel = LightGrid::texel_for(scene.map_size);
+        let mut occluders = mesh::build_occluders(level, texel, size, solid_rows);
         if let Some(cave) = &scene.art.cave {
             occluders.append(cave.occluders.clone());
         }

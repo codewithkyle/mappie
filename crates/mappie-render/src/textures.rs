@@ -68,6 +68,18 @@ impl AlphaMask {
             .as_uvec2();
         self.data[(p.y * self.size.x + p.x) as usize]
     }
+
+    /// The rows from the first to the last that are opaque at least half
+    /// the way across, as shares of the height: a door without the handles
+    /// and hinges that stick out of it. `None` if there are none.
+    pub fn solid_rows(&self) -> Option<(f32, f32)> {
+        let solid = |row: &[u8]| row.iter().filter(|&&a| a >= 128).count() * 2 >= row.len();
+        let mut rows = self.data.chunks_exact(self.size.x as usize);
+        let first = rows.clone().position(solid)?;
+        let last = rows.rposition(solid)?;
+        let height = self.size.y as f32;
+        Some((first as f32 / height, (last + 1) as f32 / height))
+    }
 }
 
 impl GpuTexture {
@@ -483,6 +495,24 @@ fn downsample(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_rows_leave_out_what_sticks_out() {
+        // A handle, two rows of door (one with a seam), a hinge, nothing.
+        let rows: [[u8; 4]; 5] = [
+            [0, 255, 0, 0],
+            [255, 255, 255, 255],
+            [255, 0, 0, 255],
+            [255, 0, 0, 0],
+            [0; 4],
+        ];
+        let mask = |rows: &[[u8; 4]]| AlphaMask {
+            size: UVec2::new(4, rows.len() as u32),
+            data: rows.concat(),
+        };
+        assert_eq!(mask(&rows).solid_rows(), Some((0.2, 0.6)));
+        assert_eq!(mask(&rows[3..]).solid_rows(), None);
+    }
 
     #[test]
     fn shadow_is_padded_blurred_silhouette() {

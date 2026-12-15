@@ -307,3 +307,45 @@ fn the_sun_comes_into_rooms_through_doorways_as_far_as_the_roof_lets_it() {
     let shut = brightness(&mut gpu, &doc, &sky_spots);
     assert!(shut[1..].iter().all(|&b| b < 5.0), "{shut:?}");
 }
+
+#[test]
+fn a_closed_door_thinner_than_its_wall_leaves_the_floor_beside_it_dark() {
+    let Ok(mut gpu) = Headless::new() else {
+        eprintln!("no GPU; skipping");
+        return;
+    };
+    let pck = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dd/Dungeondraft.pck");
+    let mut assets = AssetLibrary::new();
+    if assets.add_pack(pck).is_err() {
+        eprintln!("no {pck}; skipping");
+        return;
+    }
+    // A door a cell wide and at most a quarter of a cell thick, in the
+    // middle of the room's west wall, which is a cell thick (3.5 to 4.5).
+    let mut doc = map();
+    doc.levels[0].portals.push(Portal {
+        id: 9,
+        transform: Transform {
+            position: cells(4.0, 5.0),
+            ..Transform::default()
+        },
+        direction: Some(Vec2::new(0.0, -1.0)),
+        texture: "res://textures/portals/door_00.png".into(),
+        radius: 0.5 * CELL,
+        closed: true,
+        kind: None,
+        wall: Some(WallAttachment {
+            wall: 2,
+            segment: 3,
+            t: 0.5,
+        }),
+    });
+    // In front of the door, behind it, and in the room, where the floor's
+    // white.
+    let spots = [cells(3.65, 5.0), cells(4.3, 5.0), cells(5.5, 5.0)];
+    gpu.load_level(&doc, 0, &assets);
+    let lit = brightness(&mut gpu, &doc, &spots);
+    eprintln!("by the closed door {lit:?}");
+    assert!(lit[0] > 150.0, "the sun reaches the doorstep: {lit:?}");
+    assert!(lit[1] < 20.0 && lit[2] < 20.0, "and stops there: {lit:?}");
+}

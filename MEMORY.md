@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-14: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), a selection can be arranged and moved between layers (item 45), and the Properties panels keep the basics up front with the rest in groups that fold away (item 46), and daylight comes into rooms through their openings (item 47). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-14: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), a selection can be arranged and moved between layers (item 45), and the Properties panels keep the basics up front with the rest in groups that fold away (item 46), daylight comes into rooms through their openings (item 47), and closed doors block light as thick as they're drawn (item 48). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
 
 ## What this is
 
@@ -414,6 +414,11 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Cost (ddtool bench, best of 7, three runs each, old → new):** Outpost as saved 13.3–15.2 → 14.2–14.6 ms; Outpost by day, sky cached 14.9–15.7 → 14.2–15.5; sky remade every bake 17.4–19.5 → 17.0–18.7; test house cached 4.6–5.3 → 4.5–4.6, remade 7.0–9.3 → 7.4–8.1. No measurable change: the cascade run replaces 64 sphere traces a covered spot.
    - **Tried and dropped: more than one bounce.** Feeding the bounced light back for further rounds (emission from the last round's result, faces reading it 2 texels in front) cost +6.5 ms a round on Outpost (14.2 → 21.1 → 27.0 → 47.1 ms for 1, 2, 3, 6 rounds) and added almost nothing on dark floors (+1 to 2 of 255), while brightening open ground against itself (shade 86 → 92–99), which is wrong outdoors. It also didn't reach spots out of sight of an opening. Don't retry without a different model.
    - **Not done:** a spot with no line of sight to any opening still gets only ambient light (an inner room lights up in a fan from its doorway); the light that comes in is the sky's colour only (the sun's share is its patches and their bounce); there's no setting for how strong it is indoors (Sky light's strength and Ambient are the controls); closed windows block light like closed doors.
+48. **Closed doors block light as thick as they're drawn** (ticket #10, 2026-12-15). A closed door used to leave its wall whole in the occluder mask, so the floor either side of a thin door (FA wooden doors are 35-46 px, their walls 78) was lit like the top of a wall: a hard bright strip in dark rooms and in the building's shadow.
+   - `mesh::build_occluders` now cuts the wall at closed doors as well and puts in `door_bar`: solid across the opening (door art has seams, glass and bars that light would get through), as thick as `AlphaMask::solid_rows` (rows at least half opaque, which leaves out handles and hinges), plus the door's own picture for what sticks out. At least `DOOR_TEXELS` 1.5 lighting texels thick, up to the wall's thickness, so big maps don't leak.
+   - The wall stays whole, as before, behind art with no solid rows (FA's empty door frames, set to closed), where the art is missing, and where an opening goes round a corner. One-way walls are lines and unchanged.
+   - Checked on a sealed house by day at 0°, 30° and 45°, off the grid, and on 200 and 400-cell maps: no more light inside than before (at most 1 of 255 on a normal map). Outpost bake time unchanged within noise; Hideout identical.
+   - **Not done:** on very big maps (200 cells a side, 33 units a texel) there's still a soft glow about a texel wide along walls and doors alike, from the lighting grid's resolution.
 
 ## Format knowledge (learned the hard way)
 
@@ -482,7 +487,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - Its size is padded to a multiple of 2^cascades. Outpost gives 1280×640 with 5 cascades.
   - The grid is rebaked only when something changes (`Renderer::relight`).
 - **Occluder mask** (`mesh::build_occluders`; red = height share since item 34, green = covered from the sky since item 35):
-  - Walls are drawn with only their *open* portals cut out. Closed freestanding portals, `block_light` paths and objects, and cave edges (minus entrances) are added.
+  - Walls are drawn with their open portals cut out, and closed ones too, with a bar as thick as the door's art put in their place (item 48). Closed freestanding portals, `block_light` paths and objects, and cave edges (minus entrances) are added.
   - A texel is covered where alpha > 0.5 (`fs_mask` in `sprite.wgsl`).
   - A jump-flood pass turns the mask into a distance field (SDF).
 - **Direct light:**

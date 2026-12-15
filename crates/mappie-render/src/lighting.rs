@@ -46,8 +46,13 @@ pub struct LightGrid {
 }
 
 impl LightGrid {
+    /// World units per texel on a map this big (in world units).
+    pub fn texel_for(map_size: Vec2) -> f32 {
+        (map_size.max_element() / MAX_GRID_DIM).max(MIN_TEXEL)
+    }
+
     pub fn new(map_size: Vec2, cell_size: f32, settings: &Lighting) -> Self {
-        let texel = (map_size.max_element() / MAX_GRID_DIM).max(MIN_TEXEL);
+        let texel = Self::texel_for(map_size);
         let texels = (map_size / texel).ceil().max(Vec2::ONE);
         // Enough cascades to cover the map, or as far as the light gets.
         let cascades_for = |reach: f32| {

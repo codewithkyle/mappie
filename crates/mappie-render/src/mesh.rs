@@ -221,21 +221,7 @@ pub fn build_level_parts(
                 }
             }
             Item::Wall(w) => wall(mesh, w, &level.portals, size(&w.texture), w.color),
-            Item::Portal(p) => {
-                let mut t = p.transform;
-                if let Some(dir) = p.direction {
-                    t.rotation = dir.y.atan2(dir.x);
-                }
-                let half = size(&p.texture) * 0.5;
-                mesh.quad(
-                    TextureKind::Color,
-                    &p.texture,
-                    &t,
-                    half,
-                    false,
-                    Color::WHITE,
-                );
-            }
+            Item::Portal(p) => portal(mesh, p, size(&p.texture)),
         }
         let glow = match item {
             Item::Pattern(p) => p.glow,
@@ -254,10 +240,18 @@ pub fn build_level_parts(
     (under, over)
 }
 
-/// Everything that blocks light: closed freestanding portals, and walls
-/// (open where their open portals are), paths and objects with
+/// Everything that blocks light: closed portals, and walls (open where
+/// their open portals are), paths and objects with
 /// [`mappie_doc::Blocks::LightAndVision`]. Only the textures' alpha matters.
-pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec2>) -> SceneMesh {
+/// `solid_rows` gives the part of a portal's picture that's solid across
+/// ([`crate::AlphaMask::solid_rows`]), and `texel` is the lighting's, in world
+/// units.
+pub fn build_occluders(
+    level: &Level,
+    texel: f32,
+    texture_size: impl Fn(&str) -> Option<UVec2>,
+    solid_rows: impl Fn(&str) -> Option<(f32, f32)>,
+) -> SceneMesh {
     let size = |path: &str| texture_size(path).unwrap_or(MISSING_SIZE).as_vec2();
     let mut mesh = SceneMesh::default();
     let (closed, open): (Vec<Portal>, Vec<Portal>) =
@@ -265,10 +259,28 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
     // One-way walls and paths aren't in the mask, which stops light both
     // ways; the lighting checks them as lines ([`one_way_occluders`]).
     for w in level.walls.iter().filter(|w| w.blocks.light()) {
-        if !w.blocked_side.one_way() {
-            // Full height whatever it's tinted.
-            wall(&mut mesh, w, &open, size(&w.texture), Color::WHITE);
+        if w.blocked_side.one_way() {
+            continue;
         }
+        let thickness = size(&w.texture).y;
+        // Closed doors are as thick as they're drawn, not as their wall is:
+        // the floor beside a thin one isn't the top of a wall.
+        let mut gaps = open.clone();
+        for p in closed.iter().filter(|p| p.wall.is_some()) {
+            let Some(bar) = door_bar(w, p, size(&p.texture).y, &solid_rows) else {
+                continue;
+            };
+            // Any thinner and light could slip between the texels.
+            let least = (texel * DOOR_TEXELS).min(thickness);
+            let half = Vec2::new(bar.half.x, bar.half.y.max(least * 0.5));
+            let kind = TextureKind::Color;
+            mesh.quad(kind, WHITE, &bar.transform, half, false, Color::WHITE);
+            // Handles, hinges and posts stick out of the bar.
+            portal(&mut mesh, p, size(&p.texture));
+            gaps.push(p.clone());
+        }
+        // Full height whatever it's tinted.
+        wall(&mut mesh, w, &gaps, size(&w.texture), Color::WHITE);
     }
     for p in closed.iter().filter(|p| p.wall.is_none()) {
         let half = size(&p.texture) * 0.5;
@@ -287,6 +299,56 @@ pub fn build_occluders(level: &Level, texture_size: impl Fn(&str) -> Option<UVec
         mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, color);
     }
     mesh
+}
+
+/// The least a closed door's thickness can be, in lighting texels, unless
+/// its wall is thinner.
+const DOOR_TEXELS: f32 = 1.5;
+
+/// A solid rectangle across an opening.
+struct Bar {
+    transform: Transform,
+    half: Vec2,
+}
+
+/// What of `w`'s opening for `p` blocks light when it's closed: all the way
+/// across, so none gets through seams or glass, and as thick as the solid
+/// part of its picture (`height` tall). `None` if `p` isn't in `w`, and
+/// where the wall is better left whole: the picture has no solid part (an
+/// empty frame), or the opening goes round a corner.
+fn door_bar(
+    w: &Wall,
+    p: &Portal,
+    height: f32,
+    solid_rows: impl Fn(&str) -> Option<(f32, f32)>,
+) -> Option<Bar> {
+    let at = p.wall.filter(|at| at.wall == w.id)?;
+    let i = at.segment as usize;
+    if i >= w.segments() {
+        return None;
+    }
+    let (a, b) = (w.points[i], w.points[(i + 1) % w.points.len()]);
+    let length = a.distance(b);
+    let center = length * at.t;
+    if center - p.radius < -GAP_EPSILON || center + p.radius > length + GAP_EPSILON {
+        return None;
+    }
+    let (top, bottom) = solid_rows(&p.texture)?;
+    let mut along = (b - a) / length;
+    if p.direction.is_some_and(|d| d.dot(along) < 0.0) {
+        along = -along;
+    }
+    let scale = p.transform.scale.y.abs();
+    let off = ((top + bottom) * 0.5 - 0.5) * height * scale;
+    Some(Bar {
+        transform: Transform {
+            position: a.lerp(b, at.t) + along.perp() * off,
+            rotation: along.y.atan2(along.x),
+            scale: Vec2::ONE,
+        },
+        // A little into the wall either side, so rounding leaves no crack.
+        half: Vec2::new(p.radius + 1.0, (bottom - top) * 0.5 * height * scale),
+    })
 }
 
 /// How many steps a cell's height is split into in the occluder mask.
@@ -1187,6 +1249,16 @@ pub(crate) fn wall_gaps(w: &Wall, portals: &[Portal]) -> Vec<(f32, f32)> {
     merged
 }
 
+/// `p`'s picture where it stands, turned the way it faces.
+fn portal(mesh: &mut SceneMesh, p: &Portal, tex_size: Vec2) {
+    let mut t = p.transform;
+    if let Some(dir) = p.direction {
+        t.rotation = dir.y.atan2(dir.x);
+    }
+    let kind = TextureKind::Color;
+    mesh.quad(kind, &p.texture, &t, tex_size * 0.5, false, Color::WHITE);
+}
+
 fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2, color: Color) {
     if w.points.len() < 2 {
         return;
@@ -1531,13 +1603,14 @@ mod tests {
             ..level
         };
         let batches = |level: &Level| -> Vec<(String, usize)> {
-            build_occluders(level, |_| Some(UVec2::new(64, 20)))
+            build_occluders(level, 8.0, |_| Some(UVec2::new(64, 20)), |_| None)
                 .batches
                 .iter()
                 .map(|b| (b.texture.clone(), b.indices.len()))
                 .collect()
         };
-        // A closed door leaves its wall whole; a closed freestanding portal blocks too.
+        // A closed door whose picture has nothing solid leaves its wall whole; a
+        // closed freestanding portal blocks too.
         let expected = [("wall", 12), ("gate", 6), ("pillar", 6)];
         assert_eq!(batches(&level), expected.map(|(t, n)| (t.to_owned(), n)));
         // An open door lets light through.
@@ -1546,6 +1619,73 @@ mod tests {
         // A wall can be made to let light through.
         level.walls[0].blocks = Blocks::None;
         assert_eq!(batches(&level)[0].0, "gate");
+    }
+
+    #[test]
+    fn closed_doors_block_light_as_thick_as_they_are_drawn() {
+        // A door 128 wide and 64 tall, solid from row 16 to 32: 8 above its
+        // middle. Its wall, 100 thick, runs right and then down.
+        let door = |segment, t, direction| Portal {
+            id: 9,
+            transform: Transform::default(),
+            direction: Some(direction),
+            texture: "door".into(),
+            radius: 64.0,
+            closed: true,
+            kind: None,
+            wall: Some(WallAttachment {
+                wall: 1,
+                segment,
+                t,
+            }),
+        };
+        let mut level = Level {
+            walls: vec![Wall {
+                id: 1,
+                points: vec![Vec2::ZERO, Vec2::new(400.0, 0.0), Vec2::new(400.0, 400.0)],
+                closed: false,
+                texture: "wall".into(),
+                color: Color::WHITE,
+                kind: 0,
+                joint: 0,
+                normalize_uv: false,
+                shadow: false,
+                blocks: Blocks::LightAndVision,
+                blocked_side: Default::default(),
+            }],
+            ..Default::default()
+        };
+        // The corners of the bar across the opening, if there is one.
+        let bar = |level: &Level, texel: f32| -> Option<(Vec2, Vec2)> {
+            let size = |t: &str| Some(UVec2::new(128, if t == "wall" { 100 } else { 64 }));
+            let mesh = build_occluders(level, texel, size, |_| Some((0.25, 0.5)));
+            let batch = mesh.batches.iter().find(|b| b.texture == WHITE)?;
+            // The door's own picture blocks too.
+            assert!(mesh.batches.iter().any(|b| b.texture == "door"));
+            let at = |i: &u32| Vec2::from(mesh.vertices[*i as usize].pos);
+            let corners = || mesh.indices[batch.indices.start as usize..][..6].iter();
+            Some((
+                corners().map(at).reduce(Vec2::min)?.round(),
+                corners().map(at).reduce(Vec2::max)?.round(),
+            ))
+        };
+        let v = Vec2::new;
+        level.portals = vec![door(0, 0.5, v(1.0, 0.0))];
+        assert_eq!(bar(&level, 8.0), Some((v(135.0, -16.0), v(265.0, 0.0))));
+        // Turned around, its solid part is on the other side.
+        level.portals = vec![door(0, 0.5, v(-1.0, 0.0))];
+        assert_eq!(bar(&level, 8.0), Some((v(135.0, 0.0), v(265.0, 16.0))));
+        // Down the second side.
+        level.portals = vec![door(1, 0.5, v(0.0, 1.0))];
+        assert_eq!(bar(&level, 8.0), Some((v(400.0, 135.0), v(416.0, 265.0))));
+        // Where the lighting is coarse it's thick enough to show up there,
+        // but no thicker than its wall.
+        level.portals = vec![door(0, 0.5, v(1.0, 0.0))];
+        assert_eq!(bar(&level, 20.0), Some((v(135.0, -23.0), v(265.0, 7.0))));
+        assert_eq!(bar(&level, 400.0), Some((v(135.0, -58.0), v(265.0, 42.0))));
+        // An opening round the corner leaves the wall whole.
+        level.portals = vec![door(0, 0.95, v(1.0, 0.0))];
+        assert_eq!(bar(&level, 8.0), None);
     }
 
     #[test]
@@ -1621,7 +1761,8 @@ mod tests {
             paths: vec![fence],
             ..Default::default()
         };
-        let occluders = |level: &Level| build_occluders(level, |_| Some(UVec2::new(64, 20)));
+        let occluders =
+            |level: &Level| build_occluders(level, 8.0, |_| Some(UVec2::new(64, 20)), |_| None);
         assert!(occluders(&level).batches.is_empty());
         // Blocking only vision lets light through.
         level.paths[0].blocks = Blocks::Vision;
