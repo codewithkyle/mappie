@@ -665,6 +665,30 @@ impl<'a> EditBuilder<'a> {
         r
     }
 
+    /// Moves `r` to `index` in its collection (the last place, if that's
+    /// past the end). Later in a collection draws over earlier, among
+    /// elements of one kind on one layer.
+    pub fn move_to(&mut self, r: ElementRef, index: usize) {
+        let Some(from) = self.level().index_of(r) else {
+            return;
+        };
+        let to = index.min(self.level().len_of(r.kind).saturating_sub(1));
+        if to == from {
+            return;
+        }
+        let e = self.level().element_at(r.kind, from);
+        self.push(Change {
+            index: from,
+            before: e.clone(),
+            after: None,
+        });
+        self.push(Change {
+            index: to,
+            before: None,
+            after: e,
+        });
+    }
+
     pub fn finish(self) -> Edit {
         self.edit
     }

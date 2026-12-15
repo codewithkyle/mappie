@@ -77,6 +77,8 @@ const COLUMNS: [&[Group]; 3] = [
                 ("R / Shift+R", "Rotate 90° / −90°"),
                 ("F", "Flip objects and paths, turn portals around"),
                 ("Ctrl+D", "Duplicate"),
+                ("Ctrl+] / Ctrl+[", "Bring forward / send backward"),
+                ("Ctrl+Shift+] / [", "Bring to front / send to back"),
                 ("Del", "Delete"),
                 ("Ctrl+A", "Select all"),
                 ("Esc", "Cancel a drag, or deselect"),

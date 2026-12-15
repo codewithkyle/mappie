@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use eframe::egui::{self, Align, Layout, RichText};
+use mappie_doc::arrange::{self, Arrange};
 use mappie_doc::edit::{Element, History, Kind};
 use mappie_doc::{AssetPath, Color, Document};
 
@@ -21,6 +22,35 @@ use crate::thumbs::{Form, Thumbnails};
 /// The tool rail's width and each tile in it, in points.
 pub const RAIL_WIDTH: f32 = 62.0;
 const RAIL_TILE: egui::Vec2 = egui::vec2(50.0, 50.0);
+
+/// The ways of changing what's over what: its icon, its keys, and what it
+/// does, for the Edit menu and a selection's properties.
+const ARRANGE: [(Arrange, &str, &str, &str); 4] = [
+    (
+        Arrange::ToFront,
+        icon::ARROW_LINE_UP,
+        "Ctrl+Shift+]",
+        "Over everything else of its kind on its layer.",
+    ),
+    (
+        Arrange::Forward,
+        icon::ARROW_UP,
+        "Ctrl+]",
+        "Over the next thing on its layer that covers part of it.",
+    ),
+    (
+        Arrange::Backward,
+        icon::ARROW_DOWN,
+        "Ctrl+[",
+        "Under the next thing on its layer that it covers part of.",
+    ),
+    (
+        Arrange::ToBack,
+        icon::ARROW_LINE_DOWN,
+        "Ctrl+Shift+[",
+        "Under everything else of its kind on its layer.",
+    ),
+];
 
 /// What a group on the Global page says beside its title.
 fn off(on: bool) -> &'static str {
@@ -152,6 +182,12 @@ impl App {
             }
             if item(ui, selected, "Delete", "Del") {
                 self.edit(|t| t.delete());
+            }
+            ui.separator();
+            for (how, _, keys, _) in ARRANGE {
+                if item(ui, selected, how.label(), keys) {
+                    self.arrange(how);
+                }
             }
             ui.separator();
             if item(ui, selected, "Save Selection as Prefab…", "") {
@@ -586,6 +622,7 @@ impl App {
                     one,
                     open.doc.grid.cell_size,
                     &open.doc.lighting,
+                    &open.doc.levels[self.level].layers,
                     &glow_start,
                 )
                 .map(|(e, label, merge)| (vec![e], label, merge));
@@ -612,7 +649,13 @@ impl App {
                     *counts.entry(e.kind()).or_insert(0) += 1;
                 }
                 ui.label(crate::resize::counted(&counts));
-                inspector::group_ui(ui, many, open.doc.lighting.wall_height, &glow_start)
+                inspector::group_ui(
+                    ui,
+                    many,
+                    open.doc.lighting.wall_height,
+                    &open.doc.levels[self.level].layers,
+                    &glow_start,
+                )
             }
         };
         let edited = match new_art {
@@ -646,6 +689,28 @@ impl App {
                 lighting: true,
                 ..Changed::default()
             });
+        }
+        // What's over what, among the same kind of thing on the same layer.
+        let mut arranged = None;
+        if selected.iter().any(|e| arrange::has_order(e.kind())) {
+            theme::form(ui, "arrange", |ui| {
+                ui.label("Order");
+                ui.horizontal(|ui| {
+                    for (how, glyph, keys, what) in ARRANGE {
+                        let name = how.label();
+                        if theme::icon_button(ui, glyph, false, true, name)
+                            .on_hover_text(format!("{name} ({keys})\n{what}"))
+                            .clicked()
+                        {
+                            arranged = Some(how);
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+        }
+        if let Some(how) = arranged {
+            self.arrange(how);
         }
         if !selected.is_empty()
             && ui

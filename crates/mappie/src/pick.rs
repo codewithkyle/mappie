@@ -7,7 +7,7 @@ use glam::Vec2;
 use mappie_doc::edit::{Element, ElementRef, Kind};
 use mappie_doc::{Level, Transform, geom};
 use mappie_render::AlphaMask;
-use mappie_render::mesh::path_centerline;
+use mappie_render::mesh::{WALL_LAYER, path_centerline};
 
 /// What picking needs to know about a loaded texture.
 #[derive(Clone, Copy)]
@@ -23,9 +23,6 @@ const MISSING_SIZE: Vec2 = Vec2::splat(256.0);
 
 /// Sprite texels at least this opaque count as a hit.
 const ALPHA_THRESHOLD: u8 = 64;
-
-/// Same draw-order layer the renderer uses for walls and portals.
-const WALL_LAYER: i32 = 600;
 
 /// Which kinds of element can be picked.
 #[derive(Debug, Clone, Copy, PartialEq)]

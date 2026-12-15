@@ -2928,6 +2928,109 @@ fn the_pattern_tool_offers_the_packs_patterns() {
 }
 
 #[test]
+fn a_selection_is_arranged_and_moved_between_layers() {
+    let Some(mut h) = bare_app() else { return };
+    wait_until(&mut h, |app| app.catalog.is_some());
+    let art = |h: &Harness<App>, i: usize| {
+        let assets = &h.state().catalog.as_ref().unwrap().assets;
+        assets[i * assets.len() / 4].path.clone()
+    };
+    // Three things piled on one spot and a fourth far off, all on the
+    // usual layer.
+    let object = |id: u64, cell: f32, texture: String| mappie_doc::Object {
+        glow: Default::default(),
+        id,
+        transform: mappie_doc::Transform {
+            position: Vec2::splat(cell * 256.0),
+            ..Default::default()
+        },
+        mirror: false,
+        texture,
+        layer: 100,
+        shadow: false,
+        blocks: Blocks::None,
+        custom_color: None,
+        height: Default::default(),
+    };
+    let mut doc = mappie_doc::Document::new(10, 10);
+    doc.levels[0].objects = vec![
+        object(1, 5.0, art(&h, 0)),
+        object(2, 5.1, art(&h, 1)),
+        object(3, 5.2, art(&h, 2)),
+        object(4, 1.0, art(&h, 3)),
+    ];
+    doc.next_id = 10;
+    h.state_mut().show_document(doc, None, Vec::new());
+    h.run_steps(3);
+    no_art_failed(&h);
+    let order =
+        |h: &Harness<App>| -> Vec<u64> { current_level(h).objects.iter().map(|o| o.id).collect() };
+    let one = ElementRef {
+        kind: Kind::Object,
+        id: 1,
+    };
+    h.state_mut().doc.as_mut().unwrap().selection = [one].into();
+    h.run_steps(2);
+    shot(&mut h, "arrange-start");
+
+    // A step forward goes over the next thing on top of it.
+    button(&mut h, "Bring Forward");
+    assert_eq!(order(&h), [2, 1, 3, 4]);
+    assert_eq!(undo_label(&h).as_deref(), Some("Bring Forward"));
+    assert_eq!(selection(&h), [one]);
+    // And the keys do the same. The one far off isn't in its way.
+    key(&mut h, Modifiers::COMMAND, Key::CloseBracket);
+    assert_eq!(order(&h), [2, 3, 1, 4]);
+    shot(&mut h, "arrange-forward");
+    assert!(h.state().notice.is_none());
+    key(&mut h, Modifiers::COMMAND, Key::CloseBracket);
+    assert_eq!(order(&h), [2, 3, 1, 4]);
+    let notice = h.state().notice.clone().unwrap_or_default();
+    assert!(notice.starts_with("Already in front"), "{notice}");
+
+    // All the way back, and the notice goes once something moves.
+    let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+    key(&mut h, shift, Key::OpenBracket);
+    assert_eq!(order(&h), [1, 2, 3, 4]);
+    assert!(h.state().notice.is_none());
+    // With Shift the key arrives as a curly bracket on most keyboards.
+    key(&mut h, shift, Key::CloseCurlyBracket);
+    assert_eq!(order(&h), [2, 3, 4, 1]);
+    key(&mut h, Modifiers::COMMAND, Key::OpenBracket);
+    assert_eq!(order(&h), [2, 1, 3, 4]);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(order(&h), [2, 3, 4, 1]);
+    assert_eq!(selection(&h), [one]);
+
+    // The Edit menu has them too.
+    button(&mut h, "Edit");
+    button(&mut h, "Send to Back");
+    assert_eq!(order(&h), [1, 2, 3, 4]);
+
+    // Several things go to another layer together, picked by its name.
+    let three = ElementRef {
+        kind: Kind::Object,
+        id: 3,
+    };
+    h.state_mut().doc.as_mut().unwrap().selection = [one, three].into();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::ComboBox, "Layer").click();
+    h.run_steps(2);
+    shot(&mut h, "arrange-layers");
+    h.get_by_label("Above Walls").click();
+    h.run_steps(3);
+    let layers: Vec<i32> = current_level(&h).objects.iter().map(|o| o.layer).collect();
+    assert_eq!(layers, [700, 100, 700, 100]);
+    assert_eq!(undo_label(&h).as_deref(), Some("Edit layer"));
+    // Now on a layer of their own, the two have only each other to pass.
+    h.state_mut().doc.as_mut().unwrap().selection = [three].into();
+    h.run_steps(2);
+    button(&mut h, "Send Backward");
+    assert_eq!(order(&h), [3, 1, 2, 4]);
+    shot(&mut h, "arrange-above-walls");
+}
+
+#[test]
 fn the_room_tool_offers_the_packs_patterns_as_floors() {
     let Some(mut h) = harness() else { return };
     h.state_mut().open_new_map();

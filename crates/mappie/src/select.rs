@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Stroke};
 use glam::Vec2;
+use mappie_doc::arrange::{self, Arrange};
 use mappie_doc::cave::CaveChange;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind, Similarity};
 use mappie_doc::points::{self, Vertex};
@@ -310,6 +311,22 @@ impl Target<'_> {
         if !copies.is_empty() {
             *self.selection = copies;
         }
+        let edit = b.finish();
+        self.commit(edit)
+    }
+
+    /// Moves the selection in the drawing order, among the others of its
+    /// kind on its layer. `sprites` gives the size of each piece of art,
+    /// for telling what overlaps what.
+    pub fn arrange(&mut self, how: Arrange, sprites: &Sprites) -> Changed {
+        let cell = self.doc.grid.cell_size;
+        let selection = &*self.selection;
+        let bounds = |e: &Element| {
+            let q = Quad::aabb(Shape::of(e, cell, sprites).extent())?;
+            Some((q.center - q.half, q.center + q.half))
+        };
+        let mut b = EditBuilder::new(self.doc, self.level, how.label());
+        arrange::arrange(&mut b, &|r| selection.contains(&r), how, &bounds);
         let edit = b.finish();
         self.commit(edit)
     }

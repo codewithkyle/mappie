@@ -1,6 +1,6 @@
 # Mappie: handoff notes
 
-Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-14: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), and the room tool offers the packs' patterns as floors (item 44). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
+Status, decisions and roadmap for whoever picks this up next. Last updated 2026-12-14: v0.5.0, with the audit and cleanup before levels and roofs (item 42); since then the Map tab became Global, in groups that fold away (item 43), the room tool offers the packs' patterns as floors (item 44), and a selection can be arranged and moved between layers (item 45). v0.3.0 (`7110d5f`) has the water tool (item 29, `6d64bb5`), copy/paste and prefabs (item 28, `3522f9c`) and the cave tool (item 27, `81fc135`).
 
 ## What this is
 
@@ -389,6 +389,14 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Nothing changed in the renderer: floors and patterns already draw through the same `mesh::filled`, so a `Tiles` with a pattern's path as its `tileset` just works. Mappie-only: DD wouldn't offer that floor, which is fine since Mappie never writes DD maps.
    - `App::tilesets` (simple tilesets alone) is kept for what the tools start with and for cave floors. The cave tool's Floor list still has no patterns; nobody has asked.
    - Still out everywhere: smart tilesets (can't be drawn), terrain textures (user's choice), DD's own `textures/materials/`.
+
+45. **Arranging, and layers on a selection** (2026-12-14; the user had been duplicating things to get them on top). Three parts:
+   - **Order**: Bring to Front / Forward / Send Backward / to Back, as four icon buttons in an "Order" row of the Selected section, in the Edit menu, and on Ctrl+Shift+] / Ctrl+] / Ctrl+[ / Ctrl+Shift+[ in any tool (`App::arrange`; with Shift the key arrives as a curly bracket, so both are matched). Rules in `mappie-doc/src/arrange.rs`: draw order is (layer, kind, place in the collection), so arranging only moves an element within its own collection, among those on its layer; it never passes another kind or layer. Forward and Backward step past the next thing **whose box overlaps it** (as Inkscape does), since one place in a list of thousands of objects would show nothing. A group keeps its own order. Everything but lights can be arranged (floors and walls too, among themselves).
+   - Nothing is recorded when it's already there; the status bar says "Already in front…" / "Already at the back…" with a hint to change Layer, and that notice goes when the next arrange does something.
+   - Undo: `EditBuilder::move_to(r, index)` records a move as a remove and an insert, so the edit model didn't need a new kind of change. Timed on 5,000 objects with half selected: 11 to 17 ms; 20,000 with half selected: 0.2 to 0.3 s.
+   - **Layer picker** (`objects::layer_ui`, shared by the object, path and pattern tools and by a selection): the level's named layers, topmost first, with a "Walls and doors" marker where walls draw (`mesh::WALL_LAYER`, now the one constant, also used by `pick.rs`), and a number box beside it for a layer between the named ones (shows "Custom"). A selection used to get only the number.
+   - **Groups**: `inspector::group_ui` now shows Layer for any group with layered things in it, mixed kinds included ("Mixed" when they differ); the rest of the group rows are still for one kind only.
+   - Not done: no layer for floors or walls; no list of the level's layers to rename, add or hide; the object inspector's Scale, Flipped and Shadow widgets have no accessible names (a small-harness test of an object trips kittest's check, so the typed-layer test uses a pattern).
 
 ## Format knowledge (learned the hard way)
 

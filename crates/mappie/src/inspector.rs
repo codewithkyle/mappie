@@ -4,8 +4,11 @@
 use eframe::egui;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Element, Kind};
-use mappie_doc::{BlockedSide, Blocks, Color, Glow, Height, Lighting, PortalKind, Transform};
+use mappie_doc::{
+    BlockedSide, Blocks, Color, Glow, Height, Layer, Lighting, PortalKind, Transform,
+};
 
+use crate::objects::layer_ui;
 use crate::theme;
 
 /// An edited copy of the element, the undo label, and whether it continues
@@ -46,13 +49,15 @@ pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>
 }
 
 /// Shows `e`'s properties. Positions, ranges and heights are in grid cells;
-/// `lighting` is the map's, for the heights lights hang at and walls stand.
+/// `lighting` is the map's, for the heights lights hang at and walls stand,
+/// and `layers` its level's named layers.
 /// `glow_start` gives the colour a glow starts with ([`glow_start`]).
 pub fn ui(
     ui: &mut egui::Ui,
     e: &Element,
     cell: f32,
     lighting: &Lighting,
+    layers: &[Layer],
     glow_start: &dyn Fn(&Element) -> Color,
 ) -> Option<Edited> {
     let mut out = e.clone();
@@ -118,12 +123,7 @@ pub fn ui(
             }
             Element::Object(o) => {
                 transform(ui, &mut o.transform, cell, &mut n);
-                ui.label("Layer");
-                n.note(
-                    ui.add(egui::DragValue::new(&mut o.layer).speed(1.0)),
-                    "Edit layer",
-                );
-                ui.end_row();
+                layer_row(ui, &mut o.layer, layers, &mut n);
                 ui.label("Flipped");
                 n.note(ui.checkbox(&mut o.mirror, ""), "Flip");
                 ui.end_row();
@@ -166,12 +166,7 @@ pub fn ui(
             }
             Element::Path(p) => {
                 transform(ui, &mut p.transform, cell, &mut n);
-                ui.label("Layer");
-                n.note(
-                    ui.add(egui::DragValue::new(&mut p.layer).speed(1.0)),
-                    "Edit layer",
-                );
-                ui.end_row();
+                layer_row(ui, &mut p.layer, layers, &mut n);
                 ui.label("Width");
                 n.note(
                     ui.add(
@@ -190,12 +185,7 @@ pub fn ui(
             }
             Element::Pattern(p) => {
                 position(ui, &mut p.transform.position, cell, &mut n);
-                ui.label("Layer");
-                n.note(
-                    ui.add(egui::DragValue::new(&mut p.layer).speed(1.0)),
-                    "Edit layer",
-                );
-                ui.end_row();
+                layer_row(ui, &mut p.layer, layers, &mut n);
                 glow_row(ui, &mut p.glow, &|| glow_start(e), &mut n);
             }
         }
@@ -214,6 +204,28 @@ pub fn ui(
 }
 
 /// Chooses what a portal is; gives the choice if it changed.
+/// The undo label for moving something to another layer.
+const LAYER_UNDO: &str = "Edit layer";
+
+fn layer_row(ui: &mut egui::Ui, layer: &mut i32, layers: &[Layer], n: &mut Notes) {
+    let label = ui.label("Layer");
+    if let Some((z, merge)) = layer_ui(ui, "layer", Some(*layer), layers, label.id) {
+        *layer = z;
+        n.edit = Some((LAYER_UNDO, merge));
+    }
+    ui.end_row();
+}
+
+/// The layer `e` draws on, if its kind has them.
+fn layer_of(e: &mut Element) -> Option<&mut i32> {
+    match e {
+        Element::Pattern(p) => Some(&mut p.layer),
+        Element::Path(p) => Some(&mut p.layer),
+        Element::Object(o) => Some(&mut o.layer),
+        _ => None,
+    }
+}
+
 fn kind_ui(ui: &mut egui::Ui, current: PortalKind, label: egui::Id) -> Option<PortalKind> {
     let mut chosen = None;
     egui::ComboBox::from_id_salt("portal kind")
@@ -569,22 +581,40 @@ impl Toggle {
     }
 }
 
-/// Shows the toggles a group of elements of the same kind share, and what
-/// they block. A toggle that's on for only some of them shows as mixed;
-/// clicking it sets it for all. Returns the edited copies and the undo
+/// Shows the layer a group of elements is on (one of `layers`, or a
+/// number) and, if they're all of one kind, the toggles they share and
+/// what they block. A setting only some of them have shows as mixed;
+/// changing it sets it for all. Returns the edited copies and the undo
 /// label.
 pub fn group_ui(
     ui: &mut egui::Ui,
     group: &[Element],
     wall_height: f32,
+    layers: &[Layer],
     glow_start: &dyn Fn(&Element) -> Color,
 ) -> Option<(Vec<Element>, &'static str, bool)> {
     let kind = group.first()?.kind();
-    if group.iter().any(|e| e.kind() != kind) {
-        return None;
-    }
     let mut edited = None;
     theme::form(ui, "group inspector", |ui| {
+        let mut copies = group.to_vec();
+        let on: Vec<i32> = copies.iter_mut().filter_map(layer_of).map(|l| *l).collect();
+        if let Some(&first) = on.first() {
+            let shared = on.iter().all(|&l| l == first).then_some(first);
+            let label = ui.label("Layer");
+            if let Some((z, merge)) = layer_ui(ui, "group layer", shared, layers, label.id) {
+                for e in &mut copies {
+                    if let Some(l) = layer_of(e) {
+                        *l = z;
+                    }
+                }
+                edited = Some((copies, LAYER_UNDO, merge));
+            }
+            ui.end_row();
+        }
+        // The rest is for groups of one kind.
+        if group.iter().any(|e| e.kind() != kind) {
+            return;
+        }
         for &toggle in Toggle::of(kind) {
             let mut copies = group.to_vec();
             let on = copies
@@ -1011,7 +1041,7 @@ mod tests {
         let group = vec![wall(1, LightAndVision), wall(2, None), wall(3, Vision)];
         let mut h = Harness::new_ui_state(
             |ui, group: &mut Vec<Element>| {
-                if let Some((edited, label, _)) = group_ui(ui, group, 2.5, &|_| Color::WHITE) {
+                if let Some((edited, label, _)) = group_ui(ui, group, 2.5, &[], &|_| Color::WHITE) {
                     assert_eq!(label, BLOCKS_UNDO);
                     *group = edited;
                 }
@@ -1035,7 +1065,7 @@ mod tests {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
                 if let Some((edited, label, _)) =
-                    super::ui(ui, e, 256.0, &Lighting::default(), &|_| Color::WHITE)
+                    super::ui(ui, e, 256.0, &Lighting::default(), &[], &|_| Color::WHITE)
                 {
                     assert_eq!(label, BLOCKS_UNDO);
                     *e = edited;
@@ -1070,7 +1100,7 @@ mod tests {
         let mut h = Harness::new_ui_state(
             |ui, e: &mut Element| {
                 if let Some((edited, label, _)) =
-                    super::ui(ui, e, 256.0, &Lighting::default(), &|_| Color::WHITE)
+                    super::ui(ui, e, 256.0, &Lighting::default(), &[], &|_| Color::WHITE)
                 {
                     assert_eq!(label, "Edit kind");
                     *e = edited;
@@ -1090,28 +1120,97 @@ mod tests {
         assert_eq!(p.kind, Some(PortalKind::Window));
     }
 
-    #[test]
-    fn mixed_kinds_share_nothing() {
-        let object = Element::Object(mappie_doc::Object {
+    fn object(id: u64, layer: i32) -> Element {
+        Element::Object(mappie_doc::Object {
             glow: Default::default(),
-            id: 2,
+            id,
             transform: Transform::default(),
             mirror: false,
             texture: "crate".into(),
-            layer: 100,
+            layer,
             shadow: false,
             blocks: Blocks::None,
             custom_color: None,
             height: Default::default(),
-        });
-        let h = Harness::new_ui(|ui| {
-            assert!(
-                group_ui(ui, &[wall(1, Blocks::None), object.clone()], 2.5, &|_| {
-                    Color::WHITE
-                })
-                .is_none()
-            );
-        });
+        })
+    }
+
+    fn layers() -> Vec<Layer> {
+        [(100, "User Layer 1"), (700, "Above Walls")]
+            .map(|(z, name)| Layer {
+                z,
+                name: name.to_owned(),
+            })
+            .to_vec()
+    }
+
+    fn layers_of(group: &[Element]) -> Vec<i32> {
+        let mut group = group.to_vec();
+        group.iter_mut().filter_map(layer_of).map(|l| *l).collect()
+    }
+
+    #[test]
+    fn mixed_kinds_share_only_their_layer() {
+        // The wall has no layer, and what it blocks isn't offered either.
+        let group = vec![wall(1, Blocks::None), object(2, 100), object(3, 250)];
+        let mut h = Harness::new_ui_state(
+            |ui, group: &mut Vec<Element>| {
+                if let Some((edited, label, _)) =
+                    group_ui(ui, group, 2.5, &layers(), &|_| Color::WHITE)
+                {
+                    assert_eq!(label, LAYER_UNDO);
+                    *group = edited;
+                }
+            },
+            group,
+        );
         assert!(h.query_by_label("Blocks").is_none());
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Layer");
+        assert_eq!(combo.value().as_deref(), Some("Mixed"));
+        combo.click();
+        h.run();
+        // Walls are marked in the list, between the layers either side.
+        assert!(h.query_by_label("Walls and doors").is_some());
+        h.get_by_label("Above Walls").click();
+        h.run();
+        assert_eq!(layers_of(h.state()), [700, 700]);
+        assert!(matches!(&h.state()[0], Element::Wall(_)));
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Layer");
+        assert_eq!(combo.value().as_deref(), Some("Above Walls"));
+    }
+
+    #[test]
+    fn a_layer_between_the_named_ones_can_be_typed() {
+        let mut h = Harness::new_ui_state(
+            |ui, e: &mut Element| {
+                if let Some((edited, label, _)) =
+                    super::ui(ui, e, 256.0, &Lighting::default(), &layers(), &|_| {
+                        Color::WHITE
+                    })
+                {
+                    assert_eq!(label, LAYER_UNDO);
+                    *e = edited;
+                }
+            },
+            Element::Pattern(mappie_doc::Pattern {
+                id: 2,
+                transform: Transform::default(),
+                shape_rotation: 0.0,
+                points: Vec::new(),
+                layer: 100,
+                color: Color::WHITE,
+                outline: false,
+                texture: "rug".into(),
+                glow: None,
+            }),
+        );
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Layer");
+        assert_eq!(combo.value().as_deref(), Some("User Layer 1"));
+        h.get_by_role_and_label(Role::SpinButton, "Layer")
+            .set_value_accesskit(101.0);
+        h.run_steps(3);
+        assert_eq!(layers_of(std::slice::from_ref(h.state())), [101]);
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Layer");
+        assert_eq!(combo.value().as_deref(), Some("Custom"));
     }
 }

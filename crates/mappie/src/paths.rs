@@ -9,7 +9,7 @@ use mappie_doc::{AssetPath, Level, PathElement, Transform};
 use mappie_render::mesh::path_centerline;
 
 use crate::line::{self, Finished, Line};
-use crate::objects::{DEFAULT_LAYER, layer_ui};
+use crate::objects::{DEFAULT_LAYER, layer_row};
 use crate::room::{Asset, picker};
 use crate::select::{Changed, Target};
 use crate::theme;
@@ -112,9 +112,7 @@ impl PathTool {
                 self.width = Some(width);
             }
             ui.end_row();
-            ui.label("Layer");
-            layer_ui(ui, &mut self.layer, level);
-            ui.end_row();
+            layer_row(ui, &mut self.layer, level);
         });
         ui.checkbox(&mut self.smooth, "Smooth")
             .on_hover_text("Curve through the points. Off joins them with straight lines.");

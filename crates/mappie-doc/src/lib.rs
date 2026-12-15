@@ -8,6 +8,7 @@
 //! against the same asset packs.
 
 pub mod area;
+pub mod arrange;
 pub mod cave;
 pub mod clip;
 mod color;

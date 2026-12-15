@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use mappie_assets::AssetLibrary;
-use mappie_doc::edit::History;
+use mappie_doc::arrange::{self, Arrange};
+use mappie_doc::edit::{History, Kind};
 use mappie_doc::resize::Margins;
 use mappie_doc::{Document, PackRef};
 use mappie_render::{LoadReport, Renderer, ViewOptions};
@@ -666,6 +667,60 @@ impl App {
             selection: &mut open.selection,
         });
         self.refresh(changed);
+    }
+
+    /// Moves the selection in the drawing order, or says that it's already
+    /// there.
+    pub(crate) fn arrange(&mut self, how: Arrange) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(open) = &mut self.doc else { return };
+        let level = &open.doc.levels[self.level];
+        let kinds: BTreeSet<Kind> = open
+            .selection
+            .iter()
+            .filter(|&&r| arrange::has_order(r.kind) && level.index_of(r).is_some())
+            .map(|r| r.kind)
+            .collect();
+        if kinds.is_empty() {
+            return;
+        }
+        let rs = self.render_state.clone();
+        let changed = {
+            // Let go of the renderer before the redraw, which changes it.
+            let guard = rs.renderer.read();
+            let Some(r) = guard.callback_resources.get::<Renderer>() else {
+                return;
+            };
+            let sprites = |p: &str| {
+                r.sprite(p).map(|t| Sprite {
+                    size: t.size.as_vec2(),
+                    alpha: None,
+                })
+            };
+            let mut target = Target {
+                doc: &mut open.doc,
+                level: self.level,
+                history: &mut open.history,
+                selection: &mut open.selection,
+            };
+            target.arrange(how, &sprites)
+        };
+        let ours = |n: &mut String| n.starts_with(IN_FRONT) || n.starts_with(AT_BACK);
+        if changed.geometry {
+            self.notice.take_if(ours);
+            self.refresh(changed);
+            return;
+        }
+        let up = matches!(how, Arrange::ToFront | Arrange::Forward);
+        let layered = [Kind::Pattern, Kind::Path, Kind::Object];
+        self.notice = Some(match (up, layered.iter().any(|k| kinds.contains(k))) {
+            (true, true) => format!("{IN_FRONT} on its layer. To go over more, change Layer."),
+            (false, true) => format!("{AT_BACK} on its layer. To go under more, change Layer."),
+            (true, false) => format!("{IN_FRONT}."),
+            (false, false) => format!("{AT_BACK}."),
+        });
     }
 
     pub(crate) fn undo(&mut self, redo: bool) {
@@ -1448,6 +1503,21 @@ impl App {
             self.open_export(false);
         }
         self.clipboard_shortcuts(ctx);
+        // The longer ones first: Ctrl+] would match Ctrl+Shift+] too. With
+        // Shift the key comes as a curly bracket on most keyboards.
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        for (m, k, how) in [
+            (shift, Key::CloseBracket, Arrange::ToFront),
+            (shift, Key::CloseCurlyBracket, Arrange::ToFront),
+            (shift, Key::OpenBracket, Arrange::ToBack),
+            (shift, Key::OpenCurlyBracket, Arrange::ToBack),
+            (Modifiers::COMMAND, Key::CloseBracket, Arrange::Forward),
+            (Modifiers::COMMAND, Key::OpenBracket, Arrange::Backward),
+        ] {
+            if key(m, k) {
+                self.arrange(how);
+            }
+        }
         if key(Modifiers::NONE, Key::F1) {
             self.shortcuts_open = true;
         }
@@ -1545,6 +1615,10 @@ const UNTITLED: &str = "Untitled";
 
 /// How long the status bar says an export finished.
 pub(crate) const EXPORTED_NOTICE: Duration = Duration::from_secs(10);
+
+/// How the notices start that say there was nothing to arrange.
+const IN_FRONT: &str = "Already in front";
+const AT_BACK: &str = "Already at the back";
 
 fn open_document(path: &Path) -> Result<(Document, Vec<String>)> {
     if path.extension().is_some_and(|e| e == "dungeondraft_map") {

@@ -55,7 +55,7 @@ const MISSING_SIZE: UVec2 = UVec2::new(256, 256);
 
 /// Draw-order layer for walls and portals. Dungeondraft's "Above Walls"
 /// layer is 700 and user layers top out at 400, so walls sit in between.
-const WALL_LAYER: i32 = 600;
+pub const WALL_LAYER: i32 = 600;
 
 /// Dungeondraft's "Below Water" layer: it and the layers under it draw
 /// beneath water.

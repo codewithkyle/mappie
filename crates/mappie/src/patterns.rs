@@ -13,7 +13,7 @@ use mappie_doc::edit::{EditBuilder, Element};
 use mappie_doc::{AssetPath, Color, Level, Pattern, Transform};
 
 use crate::line;
-use crate::objects::{DEFAULT_LAYER, layer_ui};
+use crate::objects::{DEFAULT_LAYER, layer_row};
 use crate::polygon::Polygon;
 use crate::room::{Asset, picker};
 use crate::select::{ACCENT, Changed, Target};
@@ -98,9 +98,7 @@ impl PatternTool {
     pub fn options_ui(&mut self, ui: &mut egui::Ui, level: &Level) {
         theme::section(ui, "Drawing");
         theme::form(ui, "pattern options", |ui| {
-            ui.label("Layer");
-            layer_ui(ui, &mut self.layer, level);
-            ui.end_row();
+            layer_row(ui, &mut self.layer, level);
         });
         ui.checkbox(&mut self.snap, "Snap to grid")
             .on_hover_text("Snap corners to half grid cells. Hold Ctrl to invert.");

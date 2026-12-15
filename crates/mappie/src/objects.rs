@@ -8,7 +8,8 @@ use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef};
-use mappie_doc::{AssetPath, Level, Object, Transform};
+use mappie_doc::{AssetPath, Layer, Level, Object, Transform};
+use mappie_render::mesh::WALL_LAYER;
 
 use crate::browser::{self, GAP};
 use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
@@ -440,9 +441,7 @@ impl ObjectTool {
                 self.rotation = degrees.rem_euclid(360.0).to_radians();
             }
             ui.end_row();
-            ui.label("Layer");
-            layer_ui(ui, &mut self.layer, level);
-            ui.end_row();
+            layer_row(ui, &mut self.layer, level);
         });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.shadow, "Shadow");
@@ -853,27 +852,75 @@ fn wheel_rotation(rotation: f32, steps: f32) -> f32 {
         .to_radians()
 }
 
-/// Picks one of the level's layers by name, or edits the number if the
-/// level doesn't name any.
-pub fn layer_ui(ui: &mut egui::Ui, layer: &mut i32, level: &Level) {
-    if level.layers.is_empty() {
-        ui.add(egui::DragValue::new(layer).speed(1.0));
-        return;
-    }
-    let name = |z: i32| {
-        level
-            .layers
-            .iter()
-            .find(|l| l.z == z)
-            .map_or_else(|| z.to_string(), |l| l.name.clone())
-    };
-    egui::ComboBox::from_id_salt("object layer")
-        .selected_text(name(*layer))
-        .show_ui(ui, |ui| {
-            for l in &level.layers {
-                ui.selectable_value(layer, l.z, &l.name);
+/// Picks the layer something draws on: one of the level's by name, or any
+/// number typed beside it, for a place between the named ones. `current`
+/// is `None` for a group on different layers. Returns the new layer when
+/// it's changed, and whether it's a drag going on (to fold into one undo
+/// step). `label` names it for screen readers.
+pub fn layer_ui(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: Option<i32>,
+    layers: &[Layer],
+    label: egui::Id,
+) -> Option<(i32, bool)> {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        if !layers.is_empty() {
+            let named = |z: i32| layers.iter().find(|l| l.z == z);
+            let text = match current {
+                None => "Mixed",
+                Some(z) => named(z).map_or("Custom", |l| l.name.as_str()),
+            };
+            let mut picked = current;
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(text)
+                // Room for every layer a map starts with, without scrolling.
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    // Topmost first, as they're stacked on the map.
+                    let mut above_walls = true;
+                    for l in layers.iter().rev() {
+                        if above_walls && l.z < WALL_LAYER {
+                            above_walls = false;
+                            ui.weak("Walls and doors");
+                        }
+                        ui.selectable_value(&mut picked, Some(l.z), &l.name);
+                    }
+                })
+                .response
+                .labelled_by(label);
+            if picked != current
+                && let Some(z) = picked
+            {
+                chosen = Some((z, false));
             }
-        });
+        }
+        // A group on different layers has no one number to show.
+        if let Some(mut z) = current {
+            let r = ui
+                .add(egui::DragValue::new(&mut z).speed(1.0))
+                .on_hover_text(format!(
+                    "Higher layers draw over lower ones; walls and doors are at \
+                     {WALL_LAYER}. On one layer, patterns are under paths and paths \
+                     under objects."
+                ))
+                .labelled_by(label);
+            if r.changed() {
+                chosen = Some((z, r.dragged() && !r.drag_started()));
+            }
+        }
+    });
+    chosen
+}
+
+/// The "Layer" row of a tool's options: where what it makes next will go.
+pub fn layer_row(ui: &mut egui::Ui, layer: &mut i32, level: &Level) {
+    let label = ui.label("Layer");
+    if let Some((z, _)) = layer_ui(ui, "tool layer", Some(*layer), &level.layers, label.id) {
+        *layer = z;
+    }
+    ui.end_row();
 }
 
 #[cfg(test)]
