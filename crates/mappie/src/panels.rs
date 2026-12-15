@@ -1445,6 +1445,9 @@ fn art_menu(
         .width(ART_MENU_WIDTH)
         .show(|ui| {
             ui.set_width(ART_MENU_WIDTH);
+            // A popup only gets the room it took last frame, so without this
+            // a search with few results would leave it too short for more.
+            ui.set_max_height(ART_MENU_HEIGHT);
             // Not on the click that opened it: egui takes focus back from
             // anything that wasn't under that click.
             if *focus && !button.clicked() {

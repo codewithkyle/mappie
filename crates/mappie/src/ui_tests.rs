@@ -2748,6 +2748,41 @@ fn a_selected_floors_art_can_be_changed() {
     assert_eq!(current_level(&h).tiles, start.tiles);
 }
 
+/// How tall the open art menu is.
+fn art_menu_height(h: &Harness<App>) -> f32 {
+    h.ctx.memory(|m| {
+        m.areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|l| l.order == egui::Order::Foreground)
+            .filter_map(|l| m.area_rect(l.id))
+            .map(|r| r.height())
+            .fold(0.0, f32::max)
+    })
+}
+
+#[test]
+fn the_art_menu_grows_back_after_a_narrow_search() {
+    let Some(mut h) = harness() else { return };
+    select_kind(&mut h, Kind::Wall);
+    open_art_menu(&mut h);
+    h.state_mut().art_query = "wall".to_owned();
+    h.run_steps(3);
+    let full = art_menu_height(&h);
+
+    h.state_mut().art_query = "no such wall anywhere".to_owned();
+    h.run_steps(3);
+    let empty = art_menu_height(&h);
+    assert!(
+        empty < full - 100.0,
+        "it fits fewer results: {empty} vs {full}"
+    );
+
+    h.state_mut().art_query = "wall".to_owned();
+    h.run_steps(3);
+    assert_eq!(art_menu_height(&h), full, "and grows back for more");
+}
+
 #[test]
 fn the_art_menu_gets_out_of_the_way() {
     let Some(mut h) = harness() else { return };
