@@ -537,6 +537,17 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - `levels::settle`, in `Document::repair`, sorts out older maps and imports without changing how they look: the settings most levels have (the ground's in a tie) are the shared ones, and levels that differ get their own.
    - The faint level below is rebuilt when its sun moves (`Below::is_stale`), as drop shadows are built into its art.
    - Tests: `levels.rs` in mappie-doc, sync steps in `tests/history.rs`, `the_level_below_keeps_up_with_the_maps_shadow_settings`, UI `levels_share_their_settings_until_theyre_unsynced`.
+64. **Finding rooms** (2026-12-16; the first part of spec 5, the AI assistant, with no UI yet). `mappie_doc::spaces::Spaces::find(level, grid)` divides a level into spaces by what closes them off, whatever they were built with; `at(p)` looks one up, `mask(&[..])` gives one or several as a `Mask`, `Space` has its area and whether it reaches the map's edge.
+   - **What closes spaces off:** all walls, freestanding doors, the painted cave's edge, and paths for which `acts_as_wall` holds: those that block light or vision, or whose folder names a wall, cliff, palisade or fence (Dungeondraft's cliffs block nothing).
+   - **Openings up to 2 cells** (`DOORWAY`, the user's number) divide spaces: a line's loose end is joined to another loose end, or to the line straight ahead; and a space with no loose end is divided where it narrows (cave necks). A narrow part over 2 cells deep and 2.5 square cells is its own space (a corridor), smaller ones join what they're on.
+   - **Try it:** `ddtool rooms MAP [--out PNG] [--at x,y[,x,y...]] [--level n]`. Looked at on both sample maps: the Hideout's 4 chambers and all 7 of the Outpost's rooms and corridors come out separate (its entry between two stubs is an eighth).
+   - **Cost:** 2–5 ms on the sample maps, 165 ms at 190×190, 270 ms at 1000×1000 (the most a map can be). Meant to run once when the picker turns on.
+   - **Moved:** `path_centerline`, `smooth_curve` and `PATH_SUBDIVISIONS` went from `mappie-render/src/mesh.rs` to `mappie-doc/src/curve.rs`; `mesh` re-exports what others use.
+65. **Describing a room to the AI** (2026-12-16; the second part of spec 5). New crate `mappie-assistant`: `Room::new(doc, level, spaces, picked, added, drawn)` works a picked room out, `Room::describe(level)` is the text sent with every prompt. No coordinates or paths in it.
+   - **Sides:** the room's outline, corners squared (`sharpen`) and straightened by up to 0.35 cells, as stretches of a cell or more named by compass ("N", "SE2"), each with its doors, windows, gaps and what's free. `Spaces::ways_out` finds gaps from the map rather than from the sides, since cave necks are narrower than any side kept; such a gap gets a side of its own. A window between two indoor spaces is an "opening": the Outpost uses window frames as passages.
+   - **Items:** named from their files (`names.rs`), sized by their solid pixels (`DrawnSizes`), each on, at (seats at tables), against or somewhere in the room. Shading is left out and rubble, sand and the like are only counted.
+   - **Style:** the level's woods by count, and the scale most things are at (0.8 in the Outpost, 0.7 in the Hideout).
+   - **See it:** `ddtool rooms MAP --at x,y`. The Outpost's hall, the fullest room there, is 43 items and about 3.5 KB of text, and took 70 ms, nearly all reading art for its sizes.
 
 ## Format knowledge (learned the hard way)
 
@@ -654,6 +665,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - Shadow softness is one global setting, not per light.
   - One bounce only.
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
+- **Known broken test, leave it for later** (the user's call, 2026-12-16): UI test `paths_throw_shadows` always fails with "No glyph for 🔥". The 🔥 is egui's warning that two widgets share an ID (`Context::check_for_id_clash`), shown with a path selected; which two isn't known yet. It isn't a sign of a new problem, so don't investigate it again unless asked. `terrain_tool_paints_and_undoes` can also miss its 3-second limit when the machine is busy; it passes alone.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
 - **Terrain limits:** at most 64 layers. Different-sized textures are resampled to one layer size, so ones smaller than the biggest are slightly softened. The brush is limited by the 4-samples-per-cell weights, as in DD.
 - **Copy/paste and prefabs:** no flip while placing; prefabs aren't linked (editing one doesn't change placed copies); the library isn't watched for outside changes; terrain, caves, water and map settings aren't copied.
@@ -668,11 +680,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 - Each level has a height above ground (`Level::elevation`). A level affects only lower levels; levels at the same height are alternates and don't interact. Dungeondraft imports are all at 0.
 - This also covers the "roofed areas / open to the sky" exceptions brush (Roof and Opening shapes).
 
-**Spec 5, an AI assistant (`specs/05-ai-assistant.md`), is being shaped; nothing is built.** A prompt box with follow-ups, starting with "furnish this room" on a selected room. The user's decisions (2026-12-15):
+**Spec 5, an AI assistant (`specs/05-ai-assistant.md`), is agreed and being built.** A prompt box with follow-ups, starting with "furnish this room" on a picked room. The user's decisions (2026-12-15):
 - It's a bootstrap the user then tweaks, not a one-shot map designer. Ideally they almost never undo it.
 - Anthropic, OpenAI and local Ollama. Paid APIs for real work; local models (16 GB of VRAM) only to check it works.
 - Changes apply immediately, with undo as the way back. Editing is blocked while it works, and it can be cancelled.
-- The room stays selected throughout; the new objects aren't selected.
+- You pick a room by pointing at it before prompting (2026-12-16): a soft light blue animated inner glow shows it, a click confirms, and Clear in the tab resets the room and conversation. Rooms the room tool made aren't trusted. The new objects aren't selected.
+- Agreed 2026-12-16: rooms are found by filling outwards from the mouse, with openings up to 2 cells as doorways; the model places by relationship (on, around, against) and Mappie does the geometry; it sees pictures of assets before choosing; it changes the user's own things only when asked; objects and lights only. The rest is in the spec.
 - API keys go in the system's secure store (Windows Credential Manager, Secret Service), never in `settings.json`.
 - It matches the level's existing style unless the prompt says otherwise.
 - It's a third side-panel tab, "Assistant", beside Properties and Global, which points to settings until a provider is set up.

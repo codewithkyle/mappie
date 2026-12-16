@@ -837,6 +837,7 @@ dependencies = [
  "glam",
  "image",
  "mappie-assets",
+ "mappie-assistant",
  "mappie-doc",
  "mappie-render",
 ]
@@ -1910,6 +1911,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mappie-assistant"
+version = "0.6.1"
+dependencies = [
+ "glam",
+ "mappie-assets",
+ "mappie-doc",
 ]
 
 [[package]]

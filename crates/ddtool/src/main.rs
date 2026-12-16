@@ -129,6 +129,28 @@ enum Command {
         #[command(flatten)]
         lighting: LightingArgs,
     },
+    /// Find the rooms on a level, as the assistant's room picker does, and
+    /// draw them over the map.
+    Rooms {
+        map: PathBuf,
+        /// Where to write the picture; without it they're only listed.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Show only the room at this point, x,y in grid cells, and what the
+        /// assistant is told about it. Further pairs join more rooms to it.
+        #[arg(long, value_delimiter = ',')]
+        at: Option<Vec<f32>>,
+        /// Output width in pixels.
+        #[arg(long, default_value_t = 2048)]
+        width: u32,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+    },
     /// Convert a .dungeondraft_map to a .mappie file.
     Import {
         map: PathBuf,
@@ -246,6 +268,23 @@ fn main() -> Result<()> {
             packs,
             lighting,
         } => bench(&map, level, runs, no_textures, &dd, &packs, &lighting)?,
+        Command::Rooms {
+            map,
+            out,
+            at,
+            width,
+            level,
+            dd,
+            packs,
+        } => rooms(
+            &map,
+            out.as_deref(),
+            at.as_deref(),
+            width,
+            level,
+            &dd,
+            &packs,
+        )?,
         Command::Import { map, out } => {
             let dd = DdMap::open(&map).with_context(|| format!("parsing {}", map.display()))?;
             let name = map
@@ -853,4 +892,114 @@ fn render(
         .with_context(|| format!("writing {}", out.display()))?;
     println!("{}x{} -> {}", img.width(), img.height(), out.display());
     Ok(())
+}
+
+fn rooms(
+    map: &PathBuf,
+    out: Option<&Path>,
+    at: Option<&[f32]>,
+    width: u32,
+    level: usize,
+    dd: &Path,
+    packs: &Path,
+) -> Result<()> {
+    use glam::Vec2;
+    use mappie_doc::spaces::Spaces;
+    let doc = load_doc(map)?;
+    let Some(lvl) = doc.levels.get(level) else {
+        anyhow::bail!("the map has {} level(s)", doc.levels.len());
+    };
+    let cell = doc.grid.cell_size;
+    let start = Instant::now();
+    let spaces = Spaces::find(lvl, &doc.grid);
+    println!(
+        "{} spaces found in {:.2?}",
+        spaces.all().len(),
+        start.elapsed()
+    );
+    for (i, s) in spaces.all().iter().enumerate() {
+        let place = if s.outside {
+            "reaches the map's edge"
+        } else {
+            "closed in"
+        };
+        println!("{:>3}: {:>6.1} cells, {place}", i + 1, s.area);
+    }
+    let shown: Vec<usize> = match at {
+        None => (0..spaces.all().len()).collect(),
+        Some(at) if at.len() % 2 != 0 => anyhow::bail!("--at takes pairs of numbers, e.g. 4,2.5"),
+        Some(at) => at
+            .chunks(2)
+            .map(|p| {
+                spaces
+                    .at(Vec2::new(p[0], p[1]) * cell)
+                    .with_context(|| format!("there's no room at {},{}", p[0], p[1]))
+            })
+            .collect::<Result<_>>()?,
+    };
+    if at.is_some() {
+        let names: Vec<String> = shown.iter().map(|s| (s + 1).to_string()).collect();
+        println!("picked: {}\n", names.join(", "));
+    }
+    if at.is_none() && out.is_none() {
+        return Ok(());
+    }
+
+    let assets = open_assets(dd, packs)?;
+    if at.is_some() {
+        use mappie_assistant::{DrawnSizes, Room};
+        let sizes = DrawnSizes::new(&assets);
+        let start = Instant::now();
+        let room = Room::new(&doc, level, &spaces, &shown, &Default::default(), |p| {
+            sizes.get(p)
+        })
+        .context("the room is empty")?;
+        print!("{}", room.describe(lvl));
+        println!("\nworked out in {:.2?}", start.elapsed());
+    }
+    let Some(out) = out else {
+        return Ok(());
+    };
+    let size = doc.grid.world_size();
+    let zoom = width as f32 / size.x;
+    let mut headless = mappie_render::headless::Headless::new().map_err(anyhow::Error::msg)?;
+    headless.load_level(&doc, level, &assets);
+    let mut img = headless.picture(&mappie_render::backdrop::Picture {
+        doc: &doc,
+        level,
+        assets: &assets,
+        camera: mappie_render::Camera {
+            center: size * 0.5,
+            zoom,
+        },
+        size: glam::UVec2::new(width, (size.y * zoom).round().max(1.0) as u32),
+        options: mappie_render::ViewOptions {
+            show_lighting: false,
+            ..Default::default()
+        },
+        tabletop: None,
+        below: None,
+    });
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let p = (Vec2::new(x as f32, y as f32) + 0.5) / zoom;
+        let Some(space) = spaces.at(p).filter(|s| shown.contains(s)) else {
+            continue;
+        };
+        for (c, t) in px.0.iter_mut().zip(tint(space)) {
+            *c = u8::midpoint(*c, t);
+        }
+    }
+    img.save(out)
+        .with_context(|| format!("writing {}", out.display()))?;
+    println!("{}x{} -> {}", img.width(), img.height(), out.display());
+    Ok(())
+}
+
+/// A colour for the `i`th of several things, unlike those just before it.
+fn tint(i: usize) -> [u8; 3] {
+    let hue = (i as f32 * 0.618_034).fract() * 6.0;
+    [5.0, 3.0, 1.0].map(|shift| {
+        let k = (shift + hue) % 6.0;
+        (255.0 * (1.0 - k.min(4.0 - k).clamp(0.0, 1.0))) as u8
+    })
 }

@@ -359,7 +359,7 @@ const COVERED_SAMPLES: u32 = 1536;
 
 /// Marks the samples whose centres lie within a sample of segment `a`–`b`
 /// (in samples).
-fn mark_segment(marks: &mut [bool], w: usize, h: usize, a: Vec2, b: Vec2) {
+pub(crate) fn mark_segment(marks: &mut [bool], w: usize, h: usize, a: Vec2, b: Vec2) {
     let lo = (a.min(b) - 1.5).floor().max(Vec2::ZERO);
     let hi = (a.max(b) + 1.5).ceil().min(Vec2::new(w as f32, h as f32));
     let ab = b - a;
