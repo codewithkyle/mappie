@@ -7,6 +7,9 @@
 //! darkest winning, and that's laid under the paths in one go: so where
 //! paths meet or cross, or one bends back on itself, the shade joins up
 //! instead of piling up.
+//!
+//! The art itself is shaded as it's drawn (sprite.wgsl's `fs_path`), as far
+//! in from its outline as the shade beside it reaches out.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -69,6 +72,30 @@ fn reach(shadow: &PathShadow, cell: f32) -> f32 {
 pub(crate) fn textures(level: &Level) -> BTreeSet<&str> {
     let throwing = level.paths.iter().filter(|p| shade(p).is_some());
     throwing.map(|p| p.texture.as_str()).collect()
+}
+
+/// The shade on `p`'s own art, as `fs_path` takes it: -1 for only from the
+/// left, 1 for only from the right or 0 for both; how far in it reaches, in
+/// heights of the art; and how dark it is. `None` if it has none.
+pub(crate) fn on_art(p: &PathElement, cell: f32) -> Option<[f32; 4]> {
+    let shadow = p.shadow.filter(|s| s.on_art > 0.0 && s.reach > 0.0)?;
+    let reach = reach(&shadow, cell) / p.width.max(1e-3);
+    Some([side(shadow.side), reach, shadow.on_art.min(1.0), 0.0])
+}
+
+/// The textures of paths with shade on their own art.
+pub(crate) fn shaded_textures(level: &Level) -> BTreeSet<&str> {
+    let shaded = level.paths.iter().filter(|p| on_art(p, 1.0).is_some());
+    shaded.map(|p| p.texture.as_str()).collect()
+}
+
+/// Which side that is for the shaders.
+fn side(side: ShadowSide) -> f32 {
+    match side {
+        ShadowSide::Both => 0.0,
+        ShadowSide::Left => -1.0,
+        ShadowSide::Right => 1.0,
+    }
 }
 
 /// The level's stacks of paths that throw shade, in draw order. Stacks far
@@ -298,11 +325,7 @@ fn shapes<'a>(
             width: p.width,
             repeat: (size.x * p.width / size.y.max(1.0)).max(1e-3),
             reach: reach(&shadow, cell),
-            side: match shadow.side {
-                ShadowSide::Both => 0.0,
-                ShadowSide::Left => -1.0,
-                ShadowSide::Right => 1.0,
-            },
+            side: side(shadow.side),
             strength: stack.channel().map(|c| c * shadow.strength.clamp(0.0, 1.0)),
             ..Vertex::default()
         };
@@ -483,18 +506,9 @@ const COLUMNS: f32 = 1024.0;
 /// a height of the art to the left, all a height to the right. It repeats
 /// along, as the art does.
 pub(crate) fn bake_outline(img: &RgbaImage) -> RgbaImage {
-    let (w, h) = (img.width().max(1) as f32, img.height().max(1) as f32);
-    let shrink = (ROWS / h).min(COLUMNS / w).min(1.0);
-    let cols = ((w * shrink).round() as u32).max(1);
-    let rows = ((h * shrink).round() as u32).max(1);
-    let filter = image::imageops::FilterType::Triangle;
-    let small = image::imageops::resize(img, cols, rows, filter);
-    // Faint art is as good as opaque where it's at its most.
-    let most = small.pixels().map(|p| p[3]).max().unwrap_or(0).max(1);
-    let solid = |x: u32, y: u32| {
-        let a = u32::from(small.get_pixel(x, y)[3]) * 255 / u32::from(most);
-        a as u8
-    };
+    let small = Solid::new(img);
+    let Solid { cols, rows, .. } = small;
+    let solid = |x: u32, y: u32| small.at(x, y);
 
     // Its middle is where half of what there is of it is on either side.
     let sums: Vec<u64> = (0..rows)
@@ -550,6 +564,90 @@ pub(crate) fn bake_outline(img: &RgbaImage) -> RgbaImage {
         // Blending texels keeps the two parts' sum right.
         let steps = (d / furthest).clamp(0.0, 1.0) * 255.0;
         image::Rgba([across, byte(steps.fract()), 0, steps as u8])
+    })
+}
+
+/// How solid a path's art is, as small as shade needs.
+struct Solid {
+    cols: u32,
+    rows: u32,
+    data: Vec<u8>,
+}
+
+impl Solid {
+    fn new(img: &RgbaImage) -> Self {
+        let (w, h) = (img.width().max(1) as f32, img.height().max(1) as f32);
+        let shrink = (ROWS / h).min(COLUMNS / w).min(1.0);
+        let cols = ((w * shrink).round() as u32).max(1);
+        let rows = ((h * shrink).round() as u32).max(1);
+        let filter = image::imageops::FilterType::Triangle;
+        let small = image::imageops::resize(img, cols, rows, filter);
+        // Faint art is as good as opaque where it's at its most.
+        let most = small.pixels().map(|p| p[3]).max().unwrap_or(0).max(1);
+        let solid = |a: u8| (u32::from(a) * 255 / u32::from(most)) as u8;
+        Self {
+            cols,
+            rows,
+            data: small.pixels().map(|p| solid(p[3])).collect(),
+        }
+    }
+
+    fn at(&self, x: u32, y: u32) -> u8 {
+        self.data[(y * self.cols + x) as usize]
+    }
+}
+
+/// How deep into a path's art each spot is from its left edge (red) and
+/// from its right (green), in 255ths of the art's height. Gaps in the art
+/// aren't edges. It's as big as the art, and repeats along it as it does.
+pub(crate) fn bake_depths(img: &RgbaImage) -> RgbaImage {
+    let small = Solid::new(img);
+    let Solid { cols, rows, .. } = small;
+    // As far as the art is across, so that the ends match up, and a row
+    // past it on either side.
+    let beside = rows;
+    let width = cols + 2 * beside;
+    let depths = |right: bool| {
+        let row = |y: u32| if right { rows - 1 - y } else { y };
+        let mut data = vec![255; (width * (rows + 2)) as usize];
+        for x in 0..width {
+            let from = (x + cols * beside.div_ceil(cols) - beside) % cols;
+            let edge = (0..rows).find(|&y| small.at(from, row(y)) >= 128);
+            // Nothing there: to the middle, as what's beside it has an edge
+            // somewhere.
+            let edge = edge.unwrap_or(rows / 2);
+            for y in 0..=edge {
+                let outside = 255 - small.at(from, row(y));
+                let outside = if y < edge { outside.max(128) } else { outside };
+                data[((y + 1) * width + x) as usize] = outside;
+            }
+            for y in edge + 1..=rows {
+                data[((y + 1) * width + x) as usize] = 0;
+            }
+        }
+        let mask = Mask {
+            samples_per_cell: 1,
+            width,
+            height: rows + 2,
+            data,
+        };
+        let mut distances = mask.signed_distance(rows as f32);
+        for line in distances.chunks_exact_mut(width as usize) {
+            for d in line.iter_mut() {
+                *d = (-*d).max(0.0);
+            }
+            even_out(line);
+            even_out(line);
+        }
+        distances
+    };
+    let (left, right) = (depths(false), depths(true));
+    RgbaImage::from_fn(cols, rows, |x, y| {
+        let byte = |from: &[f32], y: u32| {
+            let d = from[((y + 1) * width + x + beside) as usize];
+            (d / rows as f32 * 255.0).round().min(255.0) as u8
+        };
+        image::Rgba([byte(&left, y), byte(&right, rows - 1 - y), 0, 255])
     })
 }
 
@@ -742,5 +840,40 @@ mod tests {
         // Nothing at all throws nothing.
         let clear = bake_outline(&RgbaImage::new(64, 64));
         assert!(clear.pixels().all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn depths_are_from_each_edge_and_go_past_gaps() {
+        // Art from 8 to 40 with a gap in it, and on to 48 from x = 96.
+        let (w, h) = (128, 64);
+        let img = RgbaImage::from_fn(w, h, |x, y| {
+            let bottom = if x < 96 { 40 } else { 48 };
+            let gap = (20..28).contains(&y) && (40..56).contains(&x);
+            let a = if (8..bottom).contains(&y) && !gap {
+                255
+            } else {
+                0
+            };
+            image::Rgba([90, 90, 90, a])
+        });
+        let out = bake_depths(&img);
+        assert_eq!(out.dimensions(), (w, h));
+        let at = |x: u32, y: u32| {
+            let p = out.get_pixel(x, y);
+            [p[0], p[1]].map(|d| f32::from(d) / 255.0 * h as f32)
+        };
+        for (x, y, left, right) in [
+            (48, 10, 2.5, 29.5),
+            (48, 24, 16.5, 15.5),
+            (48, 38, 30.5, 1.5),
+            (112, 46, 38.5, 1.5),
+        ] {
+            let got = at(x, y);
+            let near = (got[0] - left).abs() < 1.5 && (got[1] - right).abs() < 1.5;
+            assert!(near, "{x},{y}: {got:?}, not {left} {right}");
+        }
+        // None past the edges.
+        assert_eq!(at(48, 4)[0], 0.0);
+        assert_eq!(at(48, 50)[1], 0.0);
     }
 }

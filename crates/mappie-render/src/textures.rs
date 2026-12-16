@@ -14,7 +14,7 @@ use image::RgbaImage;
 use mappie_assets::AssetLibrary;
 use wgpu::util::DeviceExt;
 
-use crate::path_shadows::bake_outline;
+use crate::path_shadows::{bake_depths, bake_outline};
 
 /// How a texture repeats when sampled outside 0..1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,6 +40,13 @@ pub enum TextureKind {
     /// Distances from the asset's outline, for the shade a path with it
     /// throws ([`crate::path_shadows::bake_outline`]).
     Outline,
+    /// How deep into the asset's outline each spot is, for the shade on the
+    /// art of a path with it ([`crate::path_shadows::bake_depths`]).
+    Depths,
+    /// Not a texture of its own: [`TextureKind::Color`] and
+    /// [`TextureKind::Depths`] together, to draw a path's art with shade on
+    /// it.
+    ShadedPath,
     /// Not an asset's: how dark paths' shade is, drawn over the view
     /// beforehand, by which of those textures it is.
     PathShade(usize),
@@ -118,6 +125,8 @@ pub struct TextureCache {
     built_in: Vec<(&'static str, GpuTexture)>,
     /// The outline of art that's opaque all over.
     solid: GpuTexture,
+    /// The depths of it.
+    solid_depths: GpuTexture,
 }
 
 /// Plain white, for areas drawn in a plain colour.
@@ -194,6 +203,18 @@ impl TextureCache {
             "solid outline",
             &prepare(RgbaImage::clone(&white), 64, TextureKind::Outline),
         );
+        let solid_depths = upload(
+            device,
+            queue,
+            &layout,
+            &samplers,
+            "solid depths",
+            &prepare(
+                RgbaImage::from_pixel(1, 64, image::Rgba([255; 4])),
+                64,
+                TextureKind::Depths,
+            ),
+        );
         let built_in = [(WHITE, white), (EDGE_SHADE, shade)]
             .into_iter()
             .map(|(name, img)| {
@@ -217,6 +238,7 @@ impl TextureCache {
             neutral,
             built_in,
             solid,
+            solid_depths,
         }
     }
 
@@ -242,6 +264,12 @@ impl TextureCache {
     /// of it's opaque.
     pub(crate) fn outline(&self, path: &str) -> &GpuTexture {
         self.get(TextureKind::Outline, path).unwrap_or(&self.solid)
+    }
+
+    /// `path`'s depths, in the same way.
+    pub(crate) fn depths(&self, path: &str) -> &GpuTexture {
+        let depths = self.get(TextureKind::Depths, path);
+        depths.unwrap_or(&self.solid_depths)
     }
 
     /// Drops shadow textures baked with a different blur than `keep`.
@@ -402,7 +430,11 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
     match kind {
         TextureKind::Shadow(radius) => img = bake_shadow(&img, radius),
         TextureKind::Outline => img = bake_outline(&img),
-        TextureKind::Color | TextureKind::Data | TextureKind::PathShade(_) => {}
+        TextureKind::Depths => img = bake_depths(&img),
+        TextureKind::Color
+        | TextureKind::Data
+        | TextureKind::ShadedPath
+        | TextureKind::PathShade(_) => {}
     }
     if img.width() > max_dim || img.height() > max_dim {
         let scale = max_dim as f32 / img.width().max(img.height()) as f32;
@@ -410,7 +442,10 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
         let h = ((img.height() as f32 * scale) as u32).max(1);
         img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     }
-    if !matches!(kind, TextureKind::Data | TextureKind::Outline) {
+    if !matches!(
+        kind,
+        TextureKind::Data | TextureKind::Outline | TextureKind::Depths
+    ) {
         for p in img.pixels_mut() {
             let a = p[3] as u16;
             for c in &mut p.0[..3] {

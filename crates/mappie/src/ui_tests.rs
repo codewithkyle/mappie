@@ -2644,7 +2644,7 @@ fn the_path_tool_draws_a_cliff_edge() {
 
 #[test]
 fn paths_throw_shadows() {
-    use crate::inspector::{PATH_SHADOW, PATH_SHADOW_REACH};
+    use crate::inspector::{PATH_SHADOW, PATH_SHADOW_ON_ART, PATH_SHADOW_REACH};
     use mappie_doc::{PathShadow, ShadowSide};
     let Some(mut h) = harness() else { return };
     let start = current_level(&h);
@@ -2668,6 +2668,18 @@ fn paths_throw_shadows() {
     tick(&mut h);
     assert_eq!(shadows(&h), [Some(PathShadow::default()), None]);
     assert!(h.query_all_by_label(PATH_SHADOW_REACH).next().is_some());
+
+    // How dark the path itself gets is its own setting.
+    h.get_by_role_and_label(Role::Slider, PATH_SHADOW_ON_ART)
+        .set_value_accesskit(30.0);
+    h.run_steps(3);
+    let on_art = PathShadow {
+        on_art: 0.3,
+        ..PathShadow::default()
+    };
+    assert_eq!(shadows(&h)[0], Some(on_art));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(shadows(&h)[0], Some(PathShadow::default()));
 
     // One side, then the other.
     let side = |h: &Harness<App>| shadows(h)[0].unwrap().side;

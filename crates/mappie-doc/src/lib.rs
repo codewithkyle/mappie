@@ -741,9 +741,10 @@ impl ShadowSide {
 }
 
 /// The shade a path throws on what's beneath it, for the look of height:
-/// darkest along its art's outline, then fading out. It's the same in any
-/// light, unlike the shadows lights and the sun cast, and falls under the
-/// path and whatever it's joined to. Only Mappie draws it.
+/// darkest along its art's outline, then fading out. Its own art gets darker
+/// towards that outline too, as a cliff does towards its foot. It's the same
+/// in any light, unlike the shadows lights and the sun cast, and falls under
+/// the path and whatever it's joined to. Only Mappie draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PathShadow {
     #[serde(default)]
@@ -752,11 +753,19 @@ pub struct PathShadow {
     pub strength: f32,
     /// How far from the outline it has faded away, in cells.
     pub reach: f32,
+    /// How dark the path's own art is at the outline, 0 to 1 (black). Maps
+    /// from before there was any get the usual amount.
+    #[serde(default = "PathShadow::default_on_art")]
+    pub on_art: f32,
 }
 
 impl PathShadow {
     pub const MIN_REACH: f32 = 0.05;
     pub const MAX_REACH: f32 = 4.0;
+
+    fn default_on_art() -> f32 {
+        0.6
+    }
 }
 
 impl Default for PathShadow {
@@ -765,6 +774,7 @@ impl Default for PathShadow {
             side: ShadowSide::Both,
             strength: 0.6,
             reach: 0.5,
+            on_art: Self::default_on_art(),
         }
     }
 }
@@ -1403,6 +1413,11 @@ mod tests {
         assert_eq!(json["shadow"]["side"], "left");
         let back: PathElement = serde_json::from_value(json).unwrap();
         assert_eq!(back, path);
+        // From before it could fall on the path too.
+        let old = serde_json::json!({ "side": "right", "strength": 0.6, "reach": 0.5 });
+        let old: PathShadow = serde_json::from_value(old).unwrap();
+        assert_eq!(old.on_art, PathShadow::default().on_art);
+        assert!(old.on_art > 0.0);
         assert_eq!(ShadowSide::Left.flipped(), ShadowSide::Right);
         assert_eq!(ShadowSide::Both.flipped(), ShadowSide::Both);
     }

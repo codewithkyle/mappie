@@ -37,13 +37,14 @@ fn map(paths: Vec<PathElement>) -> Document {
 }
 
 /// A white path half a cell wide through `points` (cells), which throws
-/// all the shade there can be for a cell around it.
+/// all the shade there can be for a cell around it, and has none on it.
 fn path(id: u64, points: &[[f32; 2]]) -> PathElement {
     PathElement {
         shadow: Some(PathShadow {
             side: ShadowSide::Both,
             strength: 1.0,
             reach: 1.0,
+            on_art: 0.0,
         }),
         glow: None,
         id,
@@ -187,4 +188,53 @@ fn shade_falls_on_whats_beneath_the_path_only() {
     low.layer = 200;
     let apart = draw(&mut gpu, &map(vec![high, low]));
     assert!(shade(&apart, 6.0, 4.4) > 0.8);
+}
+
+#[test]
+fn the_path_itself_darkens_towards_the_side_the_shade_is_on() {
+    let Some(mut gpu) = gpu() else { return };
+    // Two cells across, from 3 to 5, with shade reaching half a cell in.
+    let line = |side, reach, on_art| {
+        let mut p = path(1, &[[3.0, 4.0], [9.0, 4.0]]);
+        p.width = CELL * 2.0;
+        p.shadow = Some(PathShadow {
+            side,
+            strength: 0.0,
+            reach,
+            on_art,
+        });
+        p
+    };
+    // Of the path's own white, not the floor's grey.
+    let dark = |img: &RgbaImage, y: f32| {
+        let p = (Vec2::new(6.0, y) * PX).as_uvec2();
+        1.0 - f32::from(img.get_pixel(p.x, p.y)[0]) / 255.0
+    };
+    let lit = |y: f32, img: &RgbaImage| assert!(dark(img, y) < 0.01, "{y}: {}", dark(img, y));
+    let close = |got: f32, want: f32| assert!((got - want).abs() < 0.08, "{got} {want}");
+
+    // Right is down, going right.
+    let right = draw(&mut gpu, &map(vec![line(ShadowSide::Right, 0.5, 0.8)]));
+    close(dark(&right, 4.95), 0.8);
+    close(dark(&right, 4.75), 0.4);
+    for y in [3.05, 4.0, 4.4] {
+        lit(y, &right);
+    }
+    assert!(shade(&right, 6.0, 5.1).abs() < 0.01, "only the path is");
+    let left = draw(&mut gpu, &map(vec![line(ShadowSide::Left, 0.5, 0.8)]));
+    close(dark(&left, 3.05), 0.8);
+    lit(4.95, &left);
+
+    // However far it reaches, the middle or the far side stays as it was.
+    let both = draw(&mut gpu, &map(vec![line(ShadowSide::Both, 4.0, 0.8)]));
+    close(dark(&both, 3.05), 0.8);
+    close(dark(&both, 4.95), 0.8);
+    lit(4.0, &both);
+    let far = draw(&mut gpu, &map(vec![line(ShadowSide::Right, 4.0, 0.8)]));
+    close(dark(&far, 4.0), 0.4);
+    lit(3.05, &far);
+
+    // At none, the path is left as it was.
+    let none = draw(&mut gpu, &map(vec![line(ShadowSide::Both, 0.5, 0.0)]));
+    lit(4.95, &none);
 }

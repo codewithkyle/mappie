@@ -540,6 +540,8 @@ pub struct Renderer {
     bake_globals: wgpu::Buffer,
     bake_globals_bind_group: wgpu::BindGroup,
     sprite_pipeline: wgpu::RenderPipeline,
+    /// Sprites, for paths with shade on their own art.
+    shaded_path_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     covered_pipeline: wgpu::RenderPipeline,
     overhead_pipeline: wgpu::RenderPipeline,
@@ -672,6 +674,16 @@ impl Renderer {
             &sprite_shader,
             &vertex_layout,
             ("vs_main", "fs_main"),
+            &MAP_TARGETS,
+            premultiplied,
+        );
+        let shaded_path_pipeline = pipeline(
+            device,
+            "shaded path",
+            &[&globals_layout, &textures.layout, &textures.layout],
+            &sprite_shader,
+            &vertex_layout,
+            ("vs_main", "fs_path"),
             &MAP_TARGETS,
             premultiplied,
         );
@@ -1010,6 +1022,7 @@ impl Renderer {
             bake_globals,
             bake_globals_bind_group,
             sprite_pipeline,
+            shaded_path_pipeline,
             mask_pipeline,
             covered_pipeline,
             overhead_pipeline,
@@ -1390,13 +1403,17 @@ impl Renderer {
             .load_all(device, queue, assets, shadow_kind, casters);
 
         // Art that failed to load, or is our own, is taken as solid.
-        let outlines = path_shadows::textures(level)
-            .into_iter()
-            .filter(|&p| self.textures.get(TextureKind::Color, p).is_some())
-            .filter(|p| !p.starts_with(textures::BUILT_IN))
-            .collect::<Vec<_>>();
-        self.textures
-            .load_all(device, queue, assets, TextureKind::Outline, outlines);
+        for (kind, paths) in [
+            (TextureKind::Outline, path_shadows::textures(level)),
+            (TextureKind::Depths, path_shadows::shaded_textures(level)),
+        ] {
+            let paths: Vec<_> = paths
+                .into_iter()
+                .filter(|&p| self.textures.get(TextureKind::Color, p).is_some())
+                .filter(|p| !p.starts_with(textures::BUILT_IN))
+                .collect();
+            self.textures.load_all(device, queue, assets, kind, paths);
+        }
 
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
         let rule = |p: &str| assets.recolor_rule(p);
@@ -1880,7 +1897,7 @@ impl Renderer {
     }
 
     /// Draws `mesh` with the current pipeline, which is the sprites' if
-    /// there are any of paths' `shades` in it.
+    /// there are any of paths' `shades`, or paths with shade on them, in it.
     fn draw_mesh(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -1899,14 +1916,28 @@ impl Renderer {
                 }
                 continue;
             }
-            let Some(tex) = self.textures.get(batch.kind, &batch.texture).or_else(|| {
+            let shaded = batch.kind == TextureKind::ShadedPath;
+            let kind = if shaded {
+                TextureKind::Color
+            } else {
+                batch.kind
+            };
+            let Some(tex) = self.textures.get(kind, &batch.texture).or_else(|| {
                 // A missing asset shows as the checker; its shadow is just skipped.
-                (batch.kind == TextureKind::Color).then_some(&self.textures.missing)
+                (kind == TextureKind::Color).then_some(&self.textures.missing)
             }) else {
                 continue;
             };
             pass.set_bind_group(1, tex.bind_group(batch.wrap), &[]);
+            if shaded {
+                let depths = self.textures.depths(&batch.texture);
+                pass.set_pipeline(&self.shaded_path_pipeline);
+                pass.set_bind_group(2, depths.bind_group(batch.wrap), &[]);
+            }
             pass.draw_indexed(batch.indices.clone(), 0, 0..1);
+            if shaded {
+                pass.set_pipeline(&self.sprite_pipeline);
+            }
         }
     }
 

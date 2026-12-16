@@ -1,6 +1,10 @@
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 
+/// How deep into a path's art each spot is (`path_shadows::bake_depths`).
+@group(2) @binding(0) var depths: texture_2d<f32>;
+@group(2) @binding(1) var depths_samp: sampler;
+
 struct VsIn {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
@@ -86,6 +90,29 @@ fn fs_main(v: VsOut) -> MapOut {
     // Texture and tint are both premultiplied.
     let c = recolor(sample, v.recolor, v.rule) * v.color;
     return MapOut(c, sprite_glow(v, c, dx, dy));
+}
+
+/// How dark the shade on a path's own art is (`path_shadows::on_art`):
+/// darkest at its outline, and gone by the far side of it or, with shade from
+/// both, by the middle, however narrow it is.
+fn on_art(uv: vec2<f32>, side: f32, reach: f32, strength: f32) -> f32 {
+    let d = textureSample(depths, depths_samp, uv).rg;
+    var depth = min(d.r, d.g);
+    var room = (d.r + d.g) * 0.5;
+    if side != 0.0 {
+        depth = select(d.r, d.g, side > 0.0);
+        room = d.r + d.g;
+    }
+    return strength * (1.0 - smoothstep(0.0, 1.0, depth / max(min(reach, room), 1e-3)));
+}
+
+/// A path's art with shade on it, which doesn't hide glows.
+@fragment
+fn fs_path(v: VsOut) -> MapOut {
+    let c = textureSample(tex, samp, v.uv) * v.color;
+    let shade = on_art(v.uv, v.rule.x, v.rule.y, v.rule.z);
+    let glow = sprite_glow(v, c, dpdx(v.uv), dpdy(v.uv));
+    return MapOut(vec4(c.rgb * (1.0 - shade), c.a), glow);
 }
 
 /// What of the sprite glows, where it shows as `c`; `dx` and `dy` are

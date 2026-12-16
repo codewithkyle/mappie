@@ -716,10 +716,11 @@ pub const PATH_SHADOW: &str = "Shadow";
 pub const PATH_SHADOW_SIDE: &str = "Falls on";
 pub const PATH_SHADOW_STRENGTH: &str = "Darkness";
 pub const PATH_SHADOW_REACH: &str = "Reach";
+pub const PATH_SHADOW_ON_ART: &str = "On the path";
 
 /// Rows of a form for the shade paths throw (`shadows`, one for each):
-/// whether they do, and if they all do, the side, darkness and reach of the
-/// first's, which changing sets for all. Returns the undo label and
+/// whether they do, and if they all do, the side, darkness (beside the path
+/// and on it) and reach of the first's, which changing sets for all. Returns the undo label and
 /// whether it continues the last frame's edit.
 pub fn path_shadow_rows(
     ui: &mut egui::Ui,
@@ -733,8 +734,9 @@ pub fn path_shadow_rows(
         .add(egui::Checkbox::without_text(&mut all).indeterminate(on > 0 && on < shadows.len()))
         .labelled_by(label.id)
         .on_hover_text(
-            "Darkens what's beneath it along its outline, fading out, to make it look \
-             tall: for cliffs and walls. The same in any light. Only Mappie draws this.",
+            "Darkens what's beneath it along its outline, fading out, and the path itself \
+             towards that side, to make it look tall: for cliffs and walls. The same in any \
+             light. Only Mappie draws this.",
         );
     if r.changed() {
         for s in shadows.iter_mut() {
@@ -813,6 +815,27 @@ pub fn path_shadow_rows(
     }
     ui.end_row();
 
+    let label = ui.label(PATH_SHADOW_ON_ART);
+    let mut percent = first.on_art * 100.0;
+    let r = ui
+        .add(
+            egui::Slider::new(&mut percent, 0.0..=100.0)
+                .max_decimals(0)
+                .suffix("%"),
+        )
+        .labelled_by(label.id)
+        .on_hover_text(
+            "How dark the path itself gets towards its edge, on the side the shadow falls: \
+             a cliff's face towards its foot. None at 0%.",
+        );
+    if r.changed() {
+        for s in shadows.iter_mut().flatten() {
+            s.on_art = percent / 100.0;
+        }
+        edit = Some(("Edit shadow on the path", r.dragged() && !r.drag_started()));
+    }
+    ui.end_row();
+
     let label = ui.label(PATH_SHADOW_REACH);
     let mut reach = first.reach;
     let r = ui
@@ -823,7 +846,9 @@ pub fn path_shadow_rows(
                 .suffix(" cells"),
         )
         .labelled_by(label.id)
-        .on_hover_text("How far from the path it fades out. Further looks taller.");
+        .on_hover_text(
+            "How far from the path's edge it fades out, both ways. Further looks taller.",
+        );
     if r.changed() {
         for s in shadows.iter_mut().flatten() {
             s.reach = reach;

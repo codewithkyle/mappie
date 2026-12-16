@@ -27,7 +27,8 @@ pub struct Vertex {
     /// texture's own colors.
     pub recolor: [f32; 4],
     /// Which pixels `recolor` replaces: `RecolorRule`'s min redness, min
-    /// saturation and red tolerance.
+    /// saturation and red tolerance. For [`TextureKind::ShadedPath`], the
+    /// shade on it ([`path_shadows::on_art`]).
     pub rule: [f32; 4],
     /// How it glows ([`mappie_doc::Glow`]): its colour (sRGB) and
     /// strength; a strength of 0 doesn't glow.
@@ -194,7 +195,14 @@ pub fn build_level_parts(
         let first = mesh.vertices.len();
         match item {
             Item::Pattern(p) => pattern(mesh, p, size(&p.texture)),
-            Item::Path(p) => path(mesh, p, size(&p.texture), Color::WHITE),
+            Item::Path(p) => {
+                let shade = path_shadows::on_art(p, cell);
+                let kind = shade.map_or(TextureKind::Color, |_| TextureKind::ShadedPath);
+                path(mesh, kind, p, size(&p.texture), Color::WHITE);
+                for v in &mut mesh.vertices[first..] {
+                    v.rule = shade.unwrap_or_default();
+                }
+            }
             Item::Shadow(o) => {
                 let kind = shadow_kind(shadow);
                 let TextureKind::Shadow(pad) = kind else {
@@ -302,7 +310,13 @@ pub fn build_occluders(
     }
     for p in level.paths.iter().filter(|p| p.blocks.light()) {
         if !p.blocked_side.one_way() {
-            path(&mut mesh, p, size(&p.texture), occluder_color(p.height));
+            path(
+                &mut mesh,
+                TextureKind::Color,
+                p,
+                size(&p.texture),
+                occluder_color(p.height),
+            );
         }
     }
     for o in level.objects.iter().filter(|o| o.blocks.light()) {
@@ -554,7 +568,7 @@ pub fn build_level_above(
     for p in above.paths.iter().filter(|p| p.blocks.light()) {
         let top = base + p.height.cells_with(wall_height);
         out.add(base, top, |mesh| {
-            path(mesh, p, size(&p.texture), COVERED);
+            path(mesh, TextureKind::Color, p, size(&p.texture), COVERED);
         });
     }
     for o in above.objects.iter().filter(|o| o.blocks.light()) {
@@ -674,6 +688,7 @@ pub fn build_cave(
         );
         for (run, closed) in &edges {
             mesh.strip(
+                TextureKind::Color,
                 EDGE_SHADE,
                 run,
                 *closed,
@@ -688,6 +703,7 @@ pub fn build_cave(
     let (wall, width, repeat) = cave_wall(cave, cell_size, &size);
     for (run, closed) in &edges {
         mesh.strip(
+            TextureKind::Color,
             wall,
             run,
             *closed,
@@ -718,6 +734,7 @@ pub fn build_cave_occluders(
     let width = (width * CAVE_OCCLUDER_SHARE).max(cell_size * 0.25);
     for (run, closed) in cave_edges(cave, &loops, cell_size) {
         mesh.strip(
+            TextureKind::Color,
             WHITE,
             &run,
             closed,
@@ -1046,6 +1063,7 @@ impl SceneMesh {
     #[allow(clippy::too_many_arguments)]
     fn strip(
         &mut self,
+        kind: TextureKind,
         texture: &str,
         points: &[Vec2],
         closed: bool,
@@ -1063,7 +1081,7 @@ impl SceneMesh {
         if pts.len() < 2 {
             return;
         }
-        self.begin(TextureKind::Color, texture, Wrap::RepeatU);
+        self.begin(kind, texture, Wrap::RepeatU);
         let color = premultiplied(tint);
         let half = width * 0.5;
         let n = pts.len();
@@ -1342,11 +1360,12 @@ pub fn blocked_on_right(mut points: Vec<Vec2>, side: BlockedSide) -> Vec<Vec2> {
     points
 }
 
-fn path(mesh: &mut SceneMesh, p: &PathElement, tex_size: Vec2, color: Color) {
+fn path(mesh: &mut SceneMesh, kind: TextureKind, p: &PathElement, tex_size: Vec2, color: Color) {
     let pts = path_centerline(p);
     // The texture's height spans the path width; keep its aspect along the length.
     let repeat_len = tex_size.x * (p.width / tex_size.y);
     mesh.strip(
+        kind,
         &p.texture,
         &pts,
         p.closed,
@@ -1419,6 +1438,7 @@ fn wall(mesh: &mut SceneMesh, w: &Wall, portals: &[Portal], tex_size: Vec2, colo
     let merged = wall_gaps(w, portals);
     // Walls draw at the texture's native thickness, repeating along their length.
     mesh.strip(
+        TextureKind::Color,
         &w.texture,
         &w.points,
         w.closed,
@@ -2074,7 +2094,17 @@ mod tests {
             })
             .collect();
         let mut mesh = SceneMesh::default();
-        mesh.strip("p", &pts, false, 100.0, 100.0, Color::WHITE, &[], false);
+        mesh.strip(
+            TextureKind::Color,
+            "p",
+            &pts,
+            false,
+            100.0,
+            100.0,
+            Color::WHITE,
+            &[],
+            false,
+        );
         // The inside (v = 1, toward the bend's center) collapses to one point.
         let inner: Vec<Vec2> = mesh
             .vertices
@@ -2103,7 +2133,17 @@ mod tests {
         let back: Vec<Vec2> = cross.iter().rev().copied().collect();
         for line in [cross.to_vec(), back, smooth_curve(&cross, false, 1.0)] {
             let mut mesh = SceneMesh::default();
-            mesh.strip("a", &line, false, 60.0, 60.0, Color::WHITE, &[], false);
+            mesh.strip(
+                TextureKind::Color,
+                "a",
+                &line,
+                false,
+                60.0,
+                60.0,
+                Color::WHITE,
+                &[],
+                false,
+            );
             assert_eq!(mesh.vertices.len(), (line.len() - 1) * 6);
             for v in mesh.vertices.chunks_exact(6) {
                 let at = |i: usize| Vec2::from(v[i].pos);
