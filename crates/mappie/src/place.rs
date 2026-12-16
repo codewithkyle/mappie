@@ -69,7 +69,7 @@ pub struct Placer {
     pub rotation: f32,
     pub scale: f32,
     /// Snap to the grid: whole cells if there's floor in it, so its tiles
-    /// stay on the grid, otherwise half cells. Ctrl inverts it.
+    /// stay on the grid, otherwise half cells. Moving with Ctrl held inverts it.
     pub snap: bool,
     wheel: Wheel,
 }
@@ -93,13 +93,13 @@ impl Placer {
     }
 
     /// Where `clip`'s anchor goes with the pointer at `p`.
-    fn at(&self, clip: &Clip, p: Vec2, cell: f32, modifiers: Modifiers) -> Vec2 {
+    fn at(&self, clip: &Clip, p: Vec2, cell: f32) -> Vec2 {
         let step = if clip.elements.has_ground() {
             cell
         } else {
             cell * 0.5
         };
-        if self.snap != modifiers.command {
+        if self.wheel.snaps(self.snap) {
             (p / step).round() * step
         } else {
             p
@@ -138,7 +138,7 @@ impl Placer {
             }
         }
         let place_at = |p: Pos2| {
-            let at = self.at(clip, view.to_world(p), cell, modifiers);
+            let at = self.at(clip, view.to_world(p), cell);
             clip.placement(cell, at, self.rotation, self.scale)
         };
         let placed = (!panning && response.clicked_by(PointerButton::Primary))

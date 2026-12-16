@@ -59,7 +59,7 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Click", "Put it down (prefabs: again for more)"),
                 ("R / Shift+R", "Turn it 90° / −90°"),
                 ("Ctrl/Alt+wheel", "Scale / turn it"),
-                ("Ctrl", "Place it off the grid"),
+                ("Ctrl+move", "Place it off the grid"),
                 ("Esc", "Drop a paste"),
             ],
         ),

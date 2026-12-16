@@ -472,7 +472,7 @@ impl ObjectTool {
                     .on_hover_text(IN_WATER_HINT);
             }
             ui.checkbox(&mut self.snap, "Snap")
-                .on_hover_text("Snap to half grid cells. Hold Ctrl to invert.");
+                .on_hover_text("Snap to half grid cells. Hold Ctrl while moving to invert.");
         });
         self.scatter_ui(ui);
     }
@@ -569,7 +569,6 @@ impl ObjectTool {
         thumbs: &mut Thumbnails,
     ) -> Changed {
         let mut changed = Changed::default();
-        let modifiers = ui.input(|i| i.modifiers);
         if !panning && response.hovered() {
             self.wheel_ui(ui);
         }
@@ -593,7 +592,7 @@ impl ObjectTool {
 
         let cell = t.doc.grid.cell_size;
         let step = cell * 0.5;
-        let snapping = self.snap != modifiers.command;
+        let snapping = self.wheel.snaps(self.snap);
         let snap = |p: Vec2| {
             if snapping {
                 (p / step).round() * step
@@ -790,7 +789,27 @@ pub struct Wheel {
     /// The wheel is ours until the scroll it started dies down, so egui's
     /// smoothing doesn't zoom the map after Ctrl or Alt is let go.
     held: bool,
+    ctrl: Ctrl,
 }
+
+/// What holding Ctrl/Cmd is for, as it both scales with the wheel and
+/// inverts Snap. Inverting moves the preview by up to half a step, far from
+/// the cursor when zoomed in, so it waits until it's clearly what's wanted.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Ctrl {
+    #[default]
+    Up,
+    /// Held since the pointer was here, and not used for anything yet.
+    Held(Option<Pos2>),
+    /// The pointer moved with it held, so it inverts Snap.
+    Snap,
+    /// The wheel turned with it held, so it only scales until it's let go.
+    Scale,
+}
+
+/// How far the pointer moves, in points, with Ctrl held before that inverts
+/// Snap: more than a hand drifts while turning the wheel.
+const CTRL_MOVE: f32 = 6.0;
 
 impl Wheel {
     /// Whether these keys make the wheel scale or turn.
@@ -839,7 +858,42 @@ impl Wheel {
                 self.notches += notches;
             }
         }
+        self.follow_ctrl(ui);
         self.held
+    }
+
+    /// Works out what Ctrl is being held for, after this frame's notches.
+    fn follow_ctrl(&mut self, ui: &egui::Ui) {
+        let (command, pointer, dragging) = ui.input(|i| {
+            let p = &i.pointer;
+            (
+                i.modifiers.command,
+                p.latest_pos(),
+                p.is_decidedly_dragging(),
+            )
+        });
+        if !command {
+            self.ctrl = Ctrl::Up;
+            return;
+        }
+        if self.ctrl == Ctrl::Up {
+            self.ctrl = Ctrl::Held(pointer);
+        }
+        if self.notches != 0.0 {
+            self.ctrl = Ctrl::Scale;
+        } else if let Ctrl::Held(from) = self.ctrl {
+            let moved = from
+                .zip(pointer)
+                .is_some_and(|(a, b)| a.distance(b) > CTRL_MOVE);
+            if moved || dragging {
+                self.ctrl = Ctrl::Snap;
+            }
+        }
+    }
+
+    /// Whether what's about to be placed snaps, given its Snap setting.
+    pub fn snaps(&self, setting: bool) -> bool {
+        setting != (self.ctrl == Ctrl::Snap)
     }
 
     /// Turns the notches claimed into changes: Ctrl/Cmd scales by 0.1 a

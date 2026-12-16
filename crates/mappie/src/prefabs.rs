@@ -683,7 +683,7 @@ pub fn placer_ui(ui: &mut egui::Ui, placer: &mut Placer) {
     });
     ui.checkbox(&mut placer.snap, "Snap").on_hover_text(
         "Snap to half cells, or whole cells when there's floor in it, so its tiles stay on \
-         the grid. Hold Ctrl to invert.",
+         the grid. Hold Ctrl while moving to invert.",
     );
 }
 

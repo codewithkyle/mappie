@@ -1524,7 +1524,7 @@ impl App {
     fn hint(&self) -> &'static str {
         if self.pasting.is_some() {
             return "Click to put it down  ·  R turn  ·  Ctrl+wheel scale  ·  Alt+wheel turn  ·  \
-                    Hold Ctrl to place off the grid  ·  Esc cancels";
+                    Ctrl+move to place off the grid  ·  Esc cancels";
         }
         match self.tool {
             Tool::Select if self.select.editing_points().is_some() => {
@@ -1589,7 +1589,7 @@ impl App {
             }
             Tool::Prefab => {
                 "Click to place, again for more  ·  R turn  ·  Ctrl+wheel scale  ·  Alt+wheel \
-                 turn  ·  Hold Ctrl to place off the grid"
+                 turn  ·  Ctrl+move to place off the grid"
             }
             Tool::Cave => match self.caves.mode {
                 crate::caves::Mode::Shape => {

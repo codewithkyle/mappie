@@ -1603,6 +1603,87 @@ fn the_wheel_scales_and_turns_the_object_to_place() {
     assert_eq!(h.state().objects.scale, 1.2);
 }
 
+/// Holding Ctrl to scale with the wheel also flipped Snap, which threw the
+/// preview onto the grid: half a screen from the cursor, zoomed in close.
+#[test]
+fn scaling_with_ctrl_keeps_the_object_under_the_cursor() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    let app = h.state_mut();
+    let barrel = app
+        .catalog
+        .as_ref()
+        .unwrap()
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().contains("barrel"))
+        .map(|a| a.path.clone())
+        .unwrap();
+    app.objects.chosen = Some(barrel);
+    assert!(!app.objects.snap);
+
+    // Zoomed in close, pointing a quarter of a cell off the half-cell grid
+    // each way.
+    let step = app.doc.as_ref().unwrap().doc.grid.cell_size * 0.5;
+    let camera = &mut app.viewport.camera;
+    camera.zoom = 8.0;
+    camera.center = (camera.center / step).round() * step + Vec2::splat(step * 0.5);
+    h.run_steps(2);
+    let view = h.state().viewport.last_view.unwrap();
+    let at = view.rect.center();
+    let (under, on_grid) = (view.to_world(at), |p: Vec2| (p / step).round() * step);
+    assert!(view.to_screen(on_grid(under)).distance(at) > 200.0);
+
+    // A click with the keys as they are lands where the preview is.
+    let place = |h: &mut Harness<App>, p: Pos2| {
+        press(h, p, true, Modifiers::COMMAND);
+        h.step();
+        press(h, p, false, Modifiers::COMMAND);
+        h.step();
+        let placed = current_level(h).objects.last().unwrap().transform;
+        h.state_mut().doc.as_mut().unwrap().selection.clear();
+        placed
+    };
+    let near = |a: Vec2, b: Vec2| a.distance(b) < 0.5;
+
+    // Ctrl alone doesn't move it, nor does turning the wheel, nor the hand
+    // drifting while it turns.
+    h.hover_at(at);
+    h.step();
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    h.run_steps(2);
+    assert!(near(place(&mut h, at).position, under));
+    wheel_holding(&mut h, at, Modifiers::COMMAND, 1.0);
+    let placed = place(&mut h, at);
+    assert!(near(placed.position, under));
+    assert_eq!(placed.scale, Vec2::splat(1.1));
+    let drifted = at + egui::vec2(30.0, 0.0);
+    h.hover_at(drifted);
+    h.step();
+    shot(&mut h, "object-wheel-close");
+    assert!(near(
+        place(&mut h, drifted).position,
+        view.to_world(drifted)
+    ));
+
+    // Let go and held again, moving with it still snaps.
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    h.step();
+    h.hover_at(at);
+    h.step();
+    assert!(near(place(&mut h, at).position, on_grid(under)));
+
+    // Snapped already, it stays on the grid while it's scaled.
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    h.state_mut().objects.snap = true;
+    wheel_holding(&mut h, at, Modifiers::COMMAND, 1.0);
+    assert!(near(place(&mut h, at).position, on_grid(under)));
+}
+
 #[test]
 fn q_and_the_button_reroll_the_object_to_place() {
     let Some(mut h) = harness() else { return };
