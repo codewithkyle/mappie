@@ -57,7 +57,7 @@ pub struct Placement {
     pub name: String,
     /// Its id, from a search.
     pub asset: Option<String>,
-    /// A light instead of an asset.
+    /// A light, on the asset if there is one.
     pub light: Option<LightKind>,
     pub on: Option<String>,
     pub around: Option<String>,
@@ -112,6 +112,8 @@ pub struct Report {
     pub done: &'static str,
     /// What it was done to.
     pub placed: Vec<ElementId>,
+    /// The lights it put on those.
+    pub lit: Vec<ElementId>,
     pub asked: usize,
     /// Something worth knowing about where it went.
     pub note: Option<String>,
@@ -129,6 +131,10 @@ impl fmt::Display for Report {
                 write!(f, "only {n} of {asked} {} ({})", self.done, ids.join(", "))?;
             }
             _ => write!(f, "{} ({})", self.done, ids.join(", "))?,
+        }
+        if !self.lit.is_empty() {
+            let ids: Vec<String> = self.lit.iter().map(|i| format!("#{i}")).collect();
+            write!(f, "; lit ({})", ids.join(", "))?;
         }
         for more in self.note.iter().chain(&self.problem) {
             write!(f, "; {more}")?;
@@ -319,12 +325,16 @@ impl Placer<'_> {
         }
         let at = p.at.as_deref().map(part).transpose()?;
         let asset = match (&p.asset, p.light) {
-            (Some(asset), None) => asset,
+            (Some(asset), _) => asset,
             (None, Some(light)) => return self.light(p, light, at, report),
-            _ => return Err("give either an asset or a light".into()),
+            _ => return Err("give an asset, a light or both".into()),
         };
         let thing = self.thing(asset, self.scale)?;
-        self.arrange(&thing, p, at, report)
+        let result = self.arrange(&thing, p, at, report);
+        if let Some(kind) = p.light {
+            self.light_up(kind, false, report);
+        }
+        result
     }
 
     /// Puts as many of `thing` as `report` asks for where `p` says.
@@ -1105,15 +1115,41 @@ impl Placer<'_> {
         let positions = self.light_positions(p, at)?;
         report.asked = positions.len();
         for position in positions {
-            let placed = self.edit.add(Element::Light(kind.at(position)));
-            report.placed.push(placed.id);
-            self.room.lights.push(Lamp {
-                id: placed.id,
-                position,
-                added: true,
-            });
+            report.placed.push(self.add_light(kind, position));
         }
         Ok(())
+    }
+
+    fn add_light(&mut self, kind: LightKind, position: Vec2) -> ElementId {
+        let id = self.edit.add(Element::Light(kind.at(position))).id;
+        self.room.lights.push(Lamp {
+            id,
+            position,
+            added: true,
+        });
+        id
+    }
+
+    /// Lights what `report` has placed, or changes the light it has: the
+    /// user's own only if `users`.
+    fn light_up(&mut self, kind: LightKind, users: bool, report: &mut Report) {
+        for &id in &report.placed {
+            let Some(item) = self.room.item(id).cloned() else {
+                continue;
+            };
+            let lamps = self.lights_on(std::iter::once(&item));
+            for l in &lamps {
+                if !l.added && !users {
+                    report.note = Some(format!("the user's light #{} is on it already", l.id));
+                    continue;
+                }
+                self.move_light(l.id, l.position, Some(kind));
+                report.lit.push(l.id);
+            }
+            if lamps.is_empty() {
+                report.lit.push(self.add_light(kind, item.shape.center));
+            }
+        }
     }
 
     /// Where lights go: on each thing named, or at a part of the room.
@@ -1458,6 +1494,33 @@ mod tests {
                 {{"name": "candle", "asset": "{CANDLE}", "on": "table", "at": "W"}},
                 {{"name": "glow", "light": "candle", "on": "candle"}}]"#
         )
+    }
+
+    #[test]
+    fn candles_come_lit_and_can_be_lit_later() {
+        let mut doc = full_size(vec![object(10, TABLE, 6.0, 6.0)]);
+        let mut lamp = LightKind::Torch.at(Vec2::splat(6.0 * CELL));
+        lamp.id = 11;
+        doc.levels[0].lights.push(lamp.clone());
+        let batch = format!(
+            r##"[{{"name": "lit", "asset": "{CANDLE}", "corner": "NW", "light": "candle"}},
+                {{"name": "dark", "asset": "{CANDLE}", "corner": "SE"}},
+                {{"name": "theirs", "asset": "{CANDLE}", "on": "#10", "light": "candle"}}]"##
+        );
+        let changes = r#"[{"what": "dark", "light": "candle"}, {"what": "lit", "light": "torch"},
+            {"what": "lit", "corner": "NE", "light": "hearth"}]"#;
+        let (r, named, said, mut edit) = rerun(&mut doc, &batch, changes);
+        assert!(said[0].starts_with("dark: changed (#"), "{}", said[0]);
+        assert!(said[0].contains("; lit (#"), "{}", said[0]);
+        // One light each, whatever was done to it, and the user's as it was.
+        let lights = &doc.levels[0].lights;
+        assert_eq!(lights.len(), 3);
+        assert!(lights.contains(&lamp));
+        let lit = shape(&r, named["lit"][0]).center;
+        let on = lights.iter().find(|l| l.position.distance(lit) < 1.0);
+        assert_eq!(on.unwrap().range, 6.0);
+        edit.undo(&mut doc);
+        assert_eq!(doc.levels[0].lights.len(), 2);
     }
 
     fn shape(r: &Room, id: ElementId) -> Block {

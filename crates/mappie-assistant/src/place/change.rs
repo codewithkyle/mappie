@@ -14,7 +14,7 @@ pub struct Change {
     pub remove: bool,
     /// Another asset for it.
     pub asset: Option<String>,
-    /// Another kind of light, for a light.
+    /// Another kind of light for a light, or one to put on a thing.
     pub light: Option<LightKind>,
     pub on: Option<String>,
     pub around: Option<String>,
@@ -115,28 +115,6 @@ impl Frame {
 
 impl Placer<'_> {
     fn change(&mut self, c: &Change) -> Report {
-        let mut report = Report {
-            name: c.what.clone(),
-            done: match c {
-                _ if c.remove => "removed",
-                _ if c.asset.is_some() || c.light.is_some() => "swapped",
-                _ => "moved",
-            },
-            asked: 1,
-            ..Default::default()
-        };
-        if let Err(problem) = self.try_change(c, &mut report) {
-            report.problem = Some(problem);
-        }
-        // What couldn't go anywhere goes back.
-        while let Some(m) = self.moving.pop_front() {
-            self.put_back(m);
-        }
-        self.refresh();
-        report
-    }
-
-    fn try_change(&mut self, c: &Change, report: &mut Report) -> Result<(), String> {
         let to = Placement {
             on: c.on.clone(),
             around: c.around.clone(),
@@ -148,14 +126,41 @@ impl Placer<'_> {
             ..Default::default()
         };
         let moves = to != Placement::default();
+        let mut report = Report {
+            name: c.what.clone(),
+            done: match c {
+                _ if c.remove => "removed",
+                _ if c.asset.is_some() && moves => "moved and swapped",
+                _ if c.asset.is_some() => "swapped",
+                _ if !moves && c.light.is_some() => "changed",
+                _ => "moved",
+            },
+            asked: 1,
+            ..Default::default()
+        };
+        if let Err(problem) = self.try_change(c, &to, moves, &mut report) {
+            report.problem = Some(problem);
+        }
+        // What couldn't go anywhere goes back.
+        while let Some(m) = self.moving.pop_front() {
+            self.put_back(m);
+        }
+        self.refresh();
+        report
+    }
+
+    fn try_change(
+        &mut self,
+        c: &Change,
+        to: &Placement,
+        moves: bool,
+        report: &mut Report,
+    ) -> Result<(), String> {
         if c.remove && (moves || c.asset.is_some() || c.light.is_some()) {
             return Err("it can't be removed and changed at once".into());
         }
         if let Some(lamps) = self.lamps(&c.what) {
-            return self.change_lights(c, &to, moves, &lamps, report);
-        }
-        if c.light.is_some() {
-            return Err("it isn't a light".into());
+            return self.change_lights(c, to, moves, &lamps, report);
         }
         let ids = self.find(&c.what)?;
         report.asked = ids.len();
@@ -171,9 +176,14 @@ impl Placer<'_> {
             return self.remove(&ids, c.users, report);
         }
         if !moves && c.asset.is_none() {
-            return Err("say what to change: remove, asset, or where to move it".into());
+            let Some(kind) = c.light else {
+                return Err("say what to change: remove, asset, light, or where to move it".into());
+            };
+            report.placed = ids;
+            self.light_up(kind, c.users, report);
+            return Ok(());
         }
-        self.goes_to_itself(&to, &ids)?;
+        self.goes_to_itself(to, &ids)?;
         let at = to.at.as_deref().map(part).transpose()?;
         let same = |a: &ElementId, b: &ElementId| {
             let texture = |i: &ElementId| self.room.item(*i).map(|i| i.texture.clone());
@@ -204,10 +214,13 @@ impl Placer<'_> {
             if let Some(name) = by.into_iter().flatten().next() {
                 part.asked = part.asked.div_ceil(self.find(name)?.len());
             }
-            let result = self.arrange(&thing, &to, at, &mut part);
+            let result = self.arrange(&thing, to, at, &mut part);
             report.placed.extend(part.placed);
             report.note = report.note.take().or(part.note);
             result?;
+        }
+        if let Some(kind) = c.light {
+            self.light_up(kind, c.users, report);
         }
         Ok(())
     }
@@ -287,7 +300,7 @@ impl Placer<'_> {
     }
 
     /// The lights over any of `items`, rugs aside.
-    fn lights_on<'i>(&self, items: impl Iterator<Item = &'i Item> + Clone) -> Vec<Lamp> {
+    pub(super) fn lights_on<'i>(&self, items: impl Iterator<Item = &'i Item> + Clone) -> Vec<Lamp> {
         let on = |l: &&Lamp| {
             let mut items = items.clone().filter(|i| !names::is_flat(&i.texture));
             items.any(|i| i.shape.distance(l.position) <= 0.0)
@@ -523,7 +536,7 @@ impl Placer<'_> {
         Ok(())
     }
 
-    fn move_light(&mut self, id: ElementId, position: Vec2, kind: Option<LightKind>) {
+    pub(super) fn move_light(&mut self, id: ElementId, position: Vec2, kind: Option<LightKind>) {
         if let Some(Element::Light(mut l)) = self.edit.level().element(light(id)) {
             if let Some(kind) = kind {
                 l = kind.at(position);

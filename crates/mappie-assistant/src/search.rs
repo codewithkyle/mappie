@@ -117,7 +117,8 @@ const LESSER: [&str; 9] = [
 ];
 
 /// Words for the same thing, where packs use one and people the other.
-const SAME: [&[&str]; 7] = [
+const SAME: [&[&str]; 8] = [
+    &["wood", "wooden"],
     &["round", "circle", "circular"],
     &["couch", "sofa", "settee"],
     &["bookcase", "bookshelf"],
@@ -125,6 +126,11 @@ const SAME: [&[&str]; 7] = [
     &["rug", "carpet"],
     &["gray", "grey"],
     &["trash", "garbage", "rubbish"],
+];
+
+/// Words that say nothing about what's looked for.
+const FILLER: [&str; 10] = [
+    "an", "and", "for", "in", "of", "on", "or", "some", "the", "with",
 ];
 
 /// How many kinds a search lists, and colours for each.
@@ -285,7 +291,8 @@ impl Assets {
 
     /// The kinds that best match `query`'s words, those in `style` first.
     pub fn search(&self, query: &str, style: &Style) -> Results {
-        let query = words(query);
+        let mut query = words(query);
+        query.retain(|w| !FILLER.contains(&&**w));
         if query.is_empty() {
             return Results::default();
         }
@@ -295,6 +302,12 @@ impl Assets {
         for (i, kind) in self.kinds.iter().enumerate() {
             if let Some(mut score) = kind.score(&query) {
                 if maker.is_some_and(|m| m != kind.maker) {
+                    score.worth -= 1.5;
+                }
+                // Art for recolouring is a glaring red as it is.
+                if !score.colours.is_empty()
+                    && score.colours.iter().all(|c| c.contains("colorable"))
+                {
                     score.worth -= 1.5;
                 }
                 matches.push((score, i));
@@ -645,6 +658,7 @@ mod tests {
         assert_eq!(names("bookshelf"), ["bookcase wood"]);
         assert_eq!(names("carpet")[0], "rug large");
         assert_eq!(names("red rug")[0], "rug large");
+        assert_eq!(names("the wooden bookcase with a"), ["bookcase wood"]);
         assert!(names("gold").is_empty(), "a colour says nothing alone");
         assert!(names("").is_empty());
     }

@@ -5,11 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 glam = "0.34.2"
-image = { version = "0.25.10", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 mappie-assets = { version = "0.6.1", path = "../mappie-assets" }
 mappie-doc = { version = "0.6.1", path = "../mappie-doc" }
 serde = { version = "1.0.229", features = ["derive"] }
-
-[dev-dependencies]
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+ureq = { version = "3.6.0", features = ["json"] }

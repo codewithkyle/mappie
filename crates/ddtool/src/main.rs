@@ -151,6 +151,35 @@ enum Command {
         #[arg(long, default_value = "samples")]
         packs: PathBuf,
     },
+    /// Ask the AI assistant to furnish a room. This costs money: it uses the
+    /// Anthropic API key in ANTHROPIC_API_KEY, or API_KEY in ./.env.
+    Assist {
+        map: PathBuf,
+        /// What to ask for. Further ones follow up on it.
+        #[arg(required = true)]
+        prompts: Vec<String>,
+        /// The .mappie file to write; follow-ups' get a number added.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// A point in the room, x,y in grid cells.
+        #[arg(long, value_delimiter = ',', required = true)]
+        at: Vec<f32>,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        #[arg(long, default_value = "claude-haiku-5-5")]
+        model: String,
+        /// How hard it thinks: low, medium or high.
+        #[arg(long, default_value = "medium")]
+        effort: String,
+        /// Show every tool call and its answer.
+        #[arg(long)]
+        verbose: bool,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+    },
     /// Search for objects as the assistant does.
     Search {
         /// What to look for: "walnut bed".
@@ -331,6 +360,34 @@ fn main() -> Result<()> {
             &dd,
             &packs,
         )?,
+        Command::Assist {
+            map,
+            prompts,
+            out,
+            at,
+            level,
+            model,
+            effort,
+            verbose,
+            dd,
+            packs,
+        } => {
+            let &[x, y] = &at[..] else {
+                anyhow::bail!("--at takes one x,y pair");
+            };
+            anyhow::ensure!(
+                out.extension().is_some_and(|e| e == "mappie"),
+                "the output has to be a .mappie file"
+            );
+            let mut doc = load_doc(&map)?;
+            anyhow::ensure!(level < doc.levels.len(), "there's no such level");
+            let at = glam::Vec2::new(x, y) * doc.grid.cell_size;
+            let mut model = Claude::new(&model, &effort)?;
+            let lib = open_assets(&dd, &packs)?;
+            assist(
+                &mut doc, &prompts, &out, at, level, &mut model, verbose, &lib,
+            )?;
+        }
         Command::Search {
             query,
             style,
@@ -690,6 +747,101 @@ fn place(
         room.describe(&doc.levels[level])
     );
     doc.save(out)?;
+    Ok(())
+}
+
+/// Claude, and what it charges.
+struct Claude {
+    provider: mappie_assistant::Anthropic,
+    /// Dollars for a million tokens: new input, cached input and output.
+    prices: Option<[f64; 3]>,
+}
+
+impl Claude {
+    fn new(model: &str, effort: &str) -> Result<Self> {
+        // As of 2026-11-03. Haiku's are for prompts up to 100,000 tokens.
+        let prices = match model {
+            "claude-haiku-5-5" => Some([0.10, 0.01, 0.50]),
+            "claude-sonnet-5-5" => Some([2.0, 0.10, 10.0]),
+            "claude-opus-5-5" => Some([4.0, 0.20, 20.0]),
+            _ => None,
+        };
+        Ok(Self {
+            provider: mappie_assistant::Anthropic::new(api_key()?, model, effort),
+            prices,
+        })
+    }
+
+    fn cost(&self, u: mappie_assistant::Usage) -> Option<f64> {
+        let [input, cached, output] = self.prices?;
+        // Writing to the cache costs a quarter more than plain input.
+        let new = u.input as f64 + u.cache_write as f64 * 1.25;
+        Some((new * input + u.cache_read as f64 * cached + u.output as f64 * output) / 1e6)
+    }
+}
+
+/// The Anthropic key, which must never be printed.
+fn api_key() -> Result<String> {
+    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+        return Ok(key);
+    }
+    let file = std::fs::read_to_string(".env").unwrap_or_default();
+    let key = file.lines().find_map(|l| {
+        let (name, value) = l.trim().split_once('=')?;
+        let name = name.trim().trim_start_matches("export ");
+        ["ANTHROPIC_API_KEY", "API_KEY"]
+            .contains(&name)
+            .then(|| value.trim().trim_matches(['"', '\'']).to_owned())
+    });
+    key.filter(|k| !k.is_empty())
+        .context("set ANTHROPIC_API_KEY, or put API_KEY=… in .env")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assist(
+    doc: &mut mappie_doc::Document,
+    prompts: &[String],
+    out: &Path,
+    at: glam::Vec2,
+    level: usize,
+    claude: &mut Claude,
+    verbose: bool,
+    lib: &mappie_assets::AssetLibrary,
+) -> Result<()> {
+    use mappie_assistant::{Assets, Assistant, DrawnSizes, assistant::Event};
+    let (assets, sizes) = (Assets::new(lib), DrawnSizes::new(lib));
+    let mut assistant = Assistant::new(lib, &assets, &sizes, level, vec![at]);
+    for (i, prompt) in prompts.iter().enumerate() {
+        println!("> {prompt}");
+        let start = Instant::now();
+        let done = assistant.run(doc, &mut claude.provider, prompt, |e| match e {
+            Event::Said(text) => println!("  {text}"),
+            Event::Called { call, answer } if verbose => {
+                println!("[{}] {}\n{answer}", call.name, call.input);
+            }
+            Event::Called { call, .. } => println!("  [{}]", call.name),
+        });
+        let u = done.usage;
+        println!(
+            "= {} steps, {:.0} s, {} new + {} cached in, {} out{}",
+            done.steps,
+            start.elapsed().as_secs_f32(),
+            u.input + u.cache_write,
+            u.cache_read,
+            u.output,
+            claude
+                .cost(u)
+                .map_or_else(String::new, |c| format!(", ${c:.4}")),
+        );
+        if let Some(problem) = done.problem {
+            println!("! {problem}");
+        }
+        let file = match i {
+            0 => out.to_owned(),
+            _ => out.with_extension(format!("{}.mappie", i + 1)),
+        };
+        doc.save(&file)?;
+    }
     Ok(())
 }
 
