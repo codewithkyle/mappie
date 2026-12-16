@@ -1,13 +1,10 @@
 //! Claude, through Anthropic's Messages API.
 
-use std::io::Cursor;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
-use image::{ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 
+use crate::http::{Server, png};
 use crate::provider::{Answer, Call, Next, Provider, Reply, Tool, Usage};
 
 const URL: &str = "https://api.anthropic.com/v1/messages";
@@ -16,30 +13,26 @@ const VERSION: &str = "2026-10-21";
 const MAX_TOKENS: u32 = 16_000;
 /// A long answer takes minutes, as it isn't streamed.
 const TIMEOUT: Duration = Duration::from_secs(300);
-/// How often a busy or failing server is tried again.
-const RETRIES: u32 = 4;
 
 pub struct Anthropic {
-    key: String,
+    server: Server,
     model: String,
     /// How hard it thinks: "low", "medium" or "high".
     effort: String,
     messages: Vec<Value>,
-    agent: ureq::Agent,
 }
 
 impl Anthropic {
     pub fn new(key: impl Into<String>, model: impl Into<String>, effort: &str) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(TIMEOUT))
-            // Errors come with a body that says what's wrong.
-            .http_status_as_error(false);
+        let headers = vec![
+            ("x-api-key", key.into()),
+            ("anthropic-version", VERSION.into()),
+        ];
         Self {
-            key: key.into(),
+            server: Server::new("Anthropic", TIMEOUT, headers),
             model: model.into(),
             effort: effort.into(),
             messages: Vec::new(),
-            agent: config.build().into(),
         }
     }
 
@@ -64,54 +57,6 @@ impl Anthropic {
             "messages": messages,
         })
     }
-
-    fn post(&self, body: &Value) -> Result<Value, String> {
-        let mut wait = Duration::from_secs(2);
-        for attempt in 0.. {
-            let sent = self
-                .agent
-                .post(URL)
-                .header("x-api-key", &self.key)
-                .header("anthropic-version", VERSION)
-                .send_json(body);
-            let mut response = match sent {
-                Ok(r) => r,
-                // Never shown with the request, which has the key.
-                Err(_) if attempt < RETRIES => {
-                    std::thread::sleep(wait);
-                    wait *= 2;
-                    continue;
-                }
-                Err(e) => return Err(format!("couldn't reach Anthropic: {e}")),
-            };
-            let status = response.status().as_u16();
-            let after = response.headers().get("retry-after");
-            let after = after.and_then(|v| v.to_str().ok()?.parse().ok());
-            if matches!(status, 429 | 500..) && attempt < RETRIES {
-                std::thread::sleep(
-                    after
-                        .map_or(wait, Duration::from_secs)
-                        .min(Duration::from_secs(60)),
-                );
-                wait *= 2;
-                continue;
-            }
-            let value: Value = response
-                .body_mut()
-                .with_config()
-                .limit(32 << 20)
-                .read_json()
-                .map_err(|e| format!("Anthropic's answer ({status}) can't be read: {e}"))?;
-            if status != 200 {
-                let why = value["error"]["message"]
-                    .as_str()
-                    .unwrap_or("no reason given");
-                return Err(format!("Anthropic said no ({status}): {why}"));
-            }
-            return Ok(value);
-        }
-        unreachable!("the last attempt returns")
-    }
 }
 
 impl Provider for Anthropic {
@@ -122,7 +67,9 @@ impl Provider for Anthropic {
         };
         let mut messages = self.messages.clone();
         messages.push(json!({"role": "user", "content": content}));
-        let response = self.post(&self.body(system, tools, &messages))?;
+        let response = self
+            .server
+            .post(URL, &self.body(system, tools, &messages))?;
         let reply = read(&response)?;
         // Sent back as it came: thinking in it can't be changed or left out.
         messages.push(json!({"role": "assistant", "content": response["content"]}));
@@ -150,14 +97,6 @@ fn result(a: &Answer) -> Result<Value, String> {
         "content": content,
         "is_error": a.failed,
     }))
-}
-
-fn png(picture: &RgbaImage) -> Result<String, String> {
-    let mut out = Cursor::new(Vec::new());
-    picture
-        .write_to(&mut out, ImageFormat::Png)
-        .map_err(|e| format!("a picture couldn't be packed: {e}"))?;
-    Ok(BASE64_STANDARD.encode(out.into_inner()))
 }
 
 fn read(response: &Value) -> Result<Reply, String> {
@@ -194,6 +133,7 @@ fn read(response: &Value) -> Result<Reply, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::RgbaImage;
 
     #[test]
     fn replies_are_read_by_what_their_blocks_are() {
@@ -221,6 +161,7 @@ mod tests {
         assert!(!body.contains("secret-key"));
         let answer = Answer {
             id: "t1".into(),
+            name: "see_assets".into(),
             text: "1 = 2/3".into(),
             picture: Some(RgbaImage::new(2, 2)),
             failed: false,

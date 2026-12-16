@@ -298,6 +298,11 @@ impl Placer<'_> {
             asked: p.count.unwrap_or(1).clamp(1, MOST),
             ..Default::default()
         };
+        // Some models send all of a batch again when part of it didn't fit.
+        if let Some(there) = self.there(&p.name) {
+            report.problem = Some(there);
+            return report;
+        }
         if let Err(problem) = self.try_place(p, &mut report) {
             report.problem = Some(problem);
         }
@@ -307,8 +312,50 @@ impl Placer<'_> {
         report
     }
 
+    /// `p` without a second place that only says more about the first: the rug
+    /// something by the wall is on, or the wall that what it goes by is at.
+    fn one_place(&self, p: &Placement, report: &mut Report) -> Placement {
+        let mut p = p.clone();
+        let others = [&p.around, &p.beside, &p.in_front_of, &p.against, &p.corner];
+        let is_rug = |name: &String| {
+            let ids = self.find(name).unwrap_or_default();
+            let mut items = ids.iter().filter_map(|&i| self.room.item(i)).peekable();
+            items.peek().is_some() && items.all(|i| names::is_flat(&i.texture))
+        };
+        if others.iter().any(|o| o.is_some()) && p.on.as_ref().is_some_and(is_rug) {
+            p.on = None;
+            report.note = Some("placed by the other place given, not by the rug".into());
+        }
+        let by = p.beside.is_some() || p.in_front_of.is_some();
+        if by && p.against.take().is_some() {
+            report.note = Some("placed by the thing it goes with, not by the wall".into());
+        }
+        p
+    }
+
+    /// What to say if something called `name` is in the room already.
+    fn there(&self, name: &str) -> Option<String> {
+        let room = &self.room;
+        let ids = self.named.get(name)?;
+        let is_there =
+            |i: &&ElementId| room.item(**i).is_some() || room.lights.iter().any(|l| l.id == **i);
+        let there: Vec<String> = ids
+            .iter()
+            .filter(is_there)
+            .map(|i| format!("#{i}"))
+            .collect();
+        (!there.is_empty()).then(|| {
+            format!(
+                "\"{name}\" is in the room already ({}). Use change to alter it, or \
+                 another name for one more",
+                there.join(", ")
+            )
+        })
+    }
+
     /// Adds what it places to `report`, and says why if that's not all.
     fn try_place(&mut self, p: &Placement, report: &mut Report) -> Result<(), String> {
+        let p = &self.one_place(p, report);
         let ways = [
             &p.on,
             &p.around,
@@ -354,13 +401,19 @@ impl Placer<'_> {
                 .into_iter()
                 .try_for_each(|t| self.around(thing, t, count, report));
         }
-        if let Some(wall) = &p.against {
+        // "Against SE" in a room without such a wall means the corner.
+        let walls = &self.room.sides;
+        let cornered = p.against.as_ref().filter(|a| {
+            let way = part(a).ok().flatten().filter(|w| w % 2 == 1);
+            way.is_some_and(|w| !walls.iter().any(|s| s.name.starts_with(COMPASS[w])))
+        });
+        if let Some(wall) = p.against.as_ref().filter(|_| cornered.is_none()) {
             let aims = self.aims(wall, at)?;
             return self
                 .several(thing, count, report, |me| Ok(me.by_wall(thing, &aims)))
                 .map_err(|why| format!("{why}. {}", self.walls_with_room(thing)));
         }
-        if let Some(corner) = &p.corner {
+        if let Some(corner) = p.corner.as_ref().or(cornered) {
             let way = match part(corner)? {
                 Some(way) if way % 2 == 1 => way,
                 _ => return Err("a corner is NE, SE, SW or NW".into()),
@@ -1447,7 +1500,7 @@ mod tests {
                 {{"name": "a", "asset": "{RUG}", "on": "table"}},
                 {{"name": "b", "asset": "{BED}", "on": "shelf"}},
                 {{"name": "c", "asset": "gone.webp"}},
-                {{"name": "d", "asset": "{BED}", "against": "NE"}},
+                {{"name": "d", "asset": "{BED}", "against": "door"}},
                 {{"name": "e", "asset": "{BED}", "on": "table", "against": "N"}},
                 {{"name": "f", "asset": "{BED}", "against": "N", "count": 12}},
                 {{"name": "g", "asset": "{BED}", "beside": "a"}}]"#
@@ -1494,6 +1547,49 @@ mod tests {
                 {{"name": "candle", "asset": "{CANDLE}", "on": "table", "at": "W"}},
                 {{"name": "glow", "light": "candle", "on": "candle"}}]"#
         )
+    }
+
+    #[test]
+    fn loose_wording_still_finds_the_place() {
+        let mut doc = full_size(Vec::new());
+        let batch = format!(
+            r#"[{{"name": "rug", "asset": "{RUG}", "at": "middle"}},
+                {{"name": "bed", "asset": "{BED}", "on": "rug", "against": "N"}},
+                {{"name": "chair", "asset": "{CHAIR}", "beside": "bed", "against": "N"}},
+                {{"name": "table", "asset": "{TABLE}", "against": "SE"}}]"#
+        );
+        let (r, reports, _) = run(&mut doc, &batch);
+        assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+        assert!(at(&r, &reports[1], 0).center.y < 4.0);
+        assert!(reports[1].note.is_some() && reports[2].note.is_some());
+        let table = at(&r, &reports[3], 0).center;
+        assert!(table.x > 8.0 && table.y > 8.0, "{table}");
+    }
+
+    #[test]
+    fn a_batch_sent_again_adds_only_whats_missing() {
+        let mut doc = full_size(Vec::new());
+        let mut r = room_with(&doc, &[], drawn);
+        let mut named = Names::new();
+        let mut send = |batch: &str, r: &mut Room| {
+            let batch: Vec<Placement> = serde_json::from_str(batch).unwrap();
+            place(&mut doc, 0, r, &mut named, &batch, &asset, &drawn).1
+        };
+        let bad = r#"{"name": "chair", "asset": "gone.webp"}"#;
+        let good = format!(r#"{{"name": "chair", "asset": "{CHAIR}"}}"#);
+        let batch = |chair: &str| {
+            format!(
+                r#"[{{"name": "table", "asset": "{TABLE}"}}, {chair},
+                    {{"name": "glow", "light": "candle", "on": "table"}}]"#
+            )
+        };
+        send(&batch(bad), &mut r);
+        let said = send(&batch(&good), &mut r);
+        let why = said[0].problem.as_deref().unwrap();
+        assert!(why.contains("in the room already (#"), "{why}");
+        assert_eq!(said[1].placed.len(), 1);
+        assert!(said[2].placed.is_empty());
+        assert_eq!((r.items.len(), r.lights.len()), (2, 1));
     }
 
     #[test]
@@ -1628,7 +1724,7 @@ mod tests {
                 {{"what": "#10", "users": true}},
                 {{"what": "#10", "users": true, "on": "#11"}},
                 {{"what": "#11", "users": true, "asset": "{RUG}"}},
-                {{"what": "#10", "users": true, "against": "NE"}}]"##
+                {{"what": "#10", "users": true, "against": "door"}}]"##
         );
         let (r, _, said, _) = rerun(&mut doc, "[]", &changes);
         assert!(said[0].contains("(#10) is the user's"), "{}", said[0]);

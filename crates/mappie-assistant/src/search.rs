@@ -346,8 +346,10 @@ impl Assets {
     /// The assets `id` covers, with their own full ids: all of a kind's
     /// colours, all of one colour, or just one.
     pub fn covered(&self, id: &str, style: &Style) -> Result<Vec<(String, &AssetPath)>, String> {
-        let unknown = || format!("there's no asset \"{id}\"");
-        let mut parts = id.trim().split('/');
+        let unknown =
+            || format!("there's no asset \"{id}\"; give its number from a search, such as \"812\"");
+        // Some models give the name after it.
+        let mut parts = id.split_whitespace().next().unwrap_or_default().split('/');
         let number = parts.next().unwrap_or_default();
         let kind = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
         let kind = kind.and_then(|n| self.kinds.get(n)).ok_or_else(unknown)?;
@@ -480,6 +482,14 @@ impl Results {
             if let Some(d) = drawn(&f.example) {
                 let size: Vec2 = d.size * scale / cell;
                 let _ = write!(out, ", {:.1} x {:.1}", size.x, size.y);
+            }
+            // Their names sound like whole beds.
+            if f.name.contains("bed") {
+                if f.name.contains("headboard") {
+                    out.push_str(" (only a headboard)");
+                } else if f.name.contains("frame") {
+                    out.push_str(" (bare slats without a mattress)");
+                }
             }
             let place: Vec<&str> = f.folder.rsplit('/').take(2).collect();
             let place: Vec<&str> = place.into_iter().rev().collect();

@@ -151,8 +151,14 @@ enum Command {
         #[arg(long, default_value = "samples")]
         packs: PathBuf,
     },
-    /// Ask the AI assistant to furnish a room. This costs money: it uses the
-    /// Anthropic API key in ANTHROPIC_API_KEY, or API_KEY in ./.env.
+    /// List the models an Ollama server has, and what they can do.
+    Models {
+        #[arg(long)]
+        ollama: Option<String>,
+    },
+    /// Ask the AI assistant to furnish a room. Claude and GPT cost money. They
+    /// take their keys from ANTHROPIC_API_KEY and OPENAI_API_KEY, in the
+    /// environment or ./.env.
     Assist {
         map: PathBuf,
         /// What to ask for. Further ones follow up on it.
@@ -167,8 +173,12 @@ enum Command {
         /// Which level, counting from 0.
         #[arg(long, default_value_t = 0)]
         level: usize,
+        /// A claude-… or gpt-… model, or else one of Ollama's.
         #[arg(long, default_value = "claude-haiku-5-5")]
         model: String,
+        /// Where Ollama is, if not in OLLAMA_HOST.
+        #[arg(long)]
+        ollama: Option<String>,
         /// How hard it thinks: low, medium or high.
         #[arg(long, default_value = "medium")]
         effort: String,
@@ -360,6 +370,28 @@ fn main() -> Result<()> {
             &dd,
             &packs,
         )?,
+        Command::Models { ollama } => {
+            let models =
+                mappie_assistant::ollama::models(&ollama_at(ollama)).map_err(anyhow::Error::msg)?;
+            for m in models {
+                println!(
+                    "{}: {}, {}{}",
+                    m.name,
+                    if m.tools {
+                        "tools"
+                    } else {
+                        "NO TOOLS, so no use here"
+                    },
+                    if m.sees {
+                        "sees pictures"
+                    } else {
+                        "no pictures"
+                    },
+                    m.remote
+                        .map_or_else(String::new, |r| format!(", runs on {r}")),
+                );
+            }
+        }
         Command::Assist {
             map,
             prompts,
@@ -367,6 +399,7 @@ fn main() -> Result<()> {
             at,
             level,
             model,
+            ollama,
             effort,
             verbose,
             dd,
@@ -382,7 +415,7 @@ fn main() -> Result<()> {
             let mut doc = load_doc(&map)?;
             anyhow::ensure!(level < doc.levels.len(), "there's no such level");
             let at = glam::Vec2::new(x, y) * doc.grid.cell_size;
-            let mut model = Claude::new(&model, &effort)?;
+            let mut model = Model::new(&model, &effort, &ollama_at(ollama))?;
             let lib = open_assets(&dd, &packs)?;
             assist(
                 &mut doc, &prompts, &out, at, level, &mut model, verbose, &lib,
@@ -750,26 +783,39 @@ fn place(
     Ok(())
 }
 
-/// Claude, and what it charges.
-struct Claude {
-    provider: mappie_assistant::Anthropic,
+/// A model, and what it charges.
+struct Model {
+    provider: Box<dyn mappie_assistant::Provider>,
     /// Dollars for a million tokens: new input, cached input and output.
     prices: Option<[f64; 3]>,
 }
 
-impl Claude {
-    fn new(model: &str, effort: &str) -> Result<Self> {
-        // As of 2026-11-03. Haiku's are for prompts up to 100,000 tokens.
+impl Model {
+    fn new(model: &str, effort: &str, ollama: &str) -> Result<Self> {
+        use mappie_assistant::{Anthropic, Ollama, OpenAi};
+        // Claude's as of 2026-11-03, GPT's of 2026-12-16. The cheapest ones'
+        // are for prompts up to 100,000 tokens, and GPT's up to 272,000.
         let prices = match model {
-            "claude-haiku-5-5" => Some([0.10, 0.01, 0.50]),
-            "claude-sonnet-5-5" => Some([2.0, 0.10, 10.0]),
+            "claude-haiku-5-5" | "gpt-6-luna" => Some([0.10, 0.01, 0.50]),
+            "claude-sonnet-5-5" | "gpt-6.2-sol" => Some([2.0, 0.10, 10.0]),
             "claude-opus-5-5" => Some([4.0, 0.20, 20.0]),
+            "gpt-6.1-terra" => Some([1.0, 0.05, 5.0]),
+            "gpt-6.3-astra" => Some([8.0, 0.40, 40.0]),
             _ => None,
         };
-        Ok(Self {
-            provider: mappie_assistant::Anthropic::new(api_key()?, model, effort),
-            prices,
-        })
+        let provider: Box<dyn mappie_assistant::Provider> = if model.starts_with("claude-") {
+            let key = api_key(&["ANTHROPIC_API_KEY", "ANT_API_KEY"])?;
+            Box::new(Anthropic::new(key, model, effort))
+        } else if model.starts_with("gpt-") && !model.contains(':') {
+            Box::new(OpenAi::new(&api_key(&["OPENAI_API_KEY"])?, model, effort))
+        } else {
+            let all = mappie_assistant::ollama::models(ollama).map_err(anyhow::Error::msg)?;
+            let found = all.into_iter().find(|m| m.name == model);
+            let found = found.with_context(|| format!("Ollama has no {model}; see `models`"))?;
+            anyhow::ensure!(found.tools, "{model} can't use tools");
+            Box::new(Ollama::new(ollama, found))
+        };
+        Ok(Self { provider, prices })
     }
 
     fn cost(&self, u: mappie_assistant::Usage) -> Option<f64> {
@@ -780,21 +826,33 @@ impl Claude {
     }
 }
 
-/// The Anthropic key, which must never be printed.
-fn api_key() -> Result<String> {
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        return Ok(key);
+/// Where Ollama is, if it isn't `given`.
+fn ollama_at(given: Option<String>) -> String {
+    let set = || setting(&["OLLAMA_HOST"]);
+    given
+        .or_else(set)
+        .unwrap_or_else(|| mappie_assistant::ollama::ADDRESS.into())
+}
+
+/// The key by one of `names`. Never print it.
+fn api_key(names: &[&str]) -> Result<String> {
+    setting(names).with_context(|| format!("there's no {} in the environment or .env", names[0]))
+}
+
+/// What the first of `names` is set to, in the environment or .env.
+fn setting(names: &[&str]) -> Option<String> {
+    if let Some(value) = names.iter().find_map(|n| std::env::var(n).ok()) {
+        return Some(value);
     }
     let file = std::fs::read_to_string(".env").unwrap_or_default();
-    let key = file.lines().find_map(|l| {
+    let value = file.lines().find_map(|l| {
         let (name, value) = l.trim().split_once('=')?;
         let name = name.trim().trim_start_matches("export ");
-        ["ANTHROPIC_API_KEY", "API_KEY"]
+        names
             .contains(&name)
             .then(|| value.trim().trim_matches(['"', '\'']).to_owned())
     });
-    key.filter(|k| !k.is_empty())
-        .context("set ANTHROPIC_API_KEY, or put API_KEY=… in .env")
+    value.filter(|v| !v.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -804,7 +862,7 @@ fn assist(
     out: &Path,
     at: glam::Vec2,
     level: usize,
-    claude: &mut Claude,
+    model: &mut Model,
     verbose: bool,
     lib: &mappie_assets::AssetLibrary,
 ) -> Result<()> {
@@ -814,7 +872,7 @@ fn assist(
     for (i, prompt) in prompts.iter().enumerate() {
         println!("> {prompt}");
         let start = Instant::now();
-        let done = assistant.run(doc, &mut claude.provider, prompt, |e| match e {
+        let done = assistant.run(doc, model.provider.as_mut(), prompt, |e| match e {
             Event::Said(text) => println!("  {text}"),
             Event::Called { call, answer } if verbose => {
                 println!("[{}] {}\n{answer}", call.name, call.input);
@@ -829,7 +887,7 @@ fn assist(
             u.input + u.cache_write,
             u.cache_read,
             u.output,
-            claude
+            model
                 .cost(u)
                 .map_or_else(String::new, |c| format!(", ${c:.4}")),
         );

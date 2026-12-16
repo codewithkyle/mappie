@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::provider::Tool;
 
-pub const SYSTEM: &str = "\
+const SYSTEM: &str = "\
 You furnish rooms on battle maps for tabletop games, inside a map editor called Mappie. The map is seen from straight above, north up, and one cell is 5 feet.
 
 Each request comes with a description of the one room you're working in. You say what goes in it and how things relate, and Mappie works out the exact positions, so never think in coordinates.
@@ -27,7 +27,27 @@ Taste:
 
 What's marked as yours you can change freely. Everything else is the user's: change it only if they ask for that.";
 
-pub fn tools() -> Vec<Tool> {
+const LOOK: &str = "\
+3. Look at the ones you're considering with see_assets, again in one call. Names mislead: a \"bed\" can be a bare mattress that needs a blanket and pillow, and a \"wardrobe\" can be just its door.";
+const GUESS: &str = "\
+3. Choose by name, folder and size, as you can't see pictures here. Prefer plain names. Leave the variant out of an id, and Mappie picks it.";
+
+/// What the model is told about its job.
+pub fn system(sees: bool) -> String {
+    match sees {
+        true => SYSTEM.into(),
+        false => SYSTEM.replace(LOOK, GUESS),
+    }
+}
+
+/// The tools for a model, without the pictures unless it `sees` them.
+pub fn tools(sees: bool) -> Vec<Tool> {
+    let mut all = all();
+    all.retain(|t| sees || t.name != "see_assets");
+    all
+}
+
+fn all() -> Vec<Tool> {
     let reference = "a name you gave earlier, or \"#12\" from the room's description";
     let at = "A part of the floor, or which end of the wall or thing to go by: \"middle\", N, NE, E, SE, S, SW, W or NW";
     let relations = json!({
@@ -74,7 +94,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "place",
-            description: "Adds things to the room, in order, so later ones can refer to earlier ones by name. Say where with one of on, around, beside, in_front_of, against or corner, or with only `at` for a part of the floor. Mappie turns things the right way, tucks chairs under tables, puts rugs beneath furniture and keeps doorways clear. What fits is kept, and for the rest it says why and what would work.",
+            description: "Adds things to the room, in order, so later ones can refer to earlier ones by name. Say where with one of on, around, beside, in_front_of, against or corner, or with only `at` for a part of the floor. Mappie turns things the right way, tucks chairs under tables, puts rugs beneath furniture and keeps doorways clear. What fits is kept, and for the rest it says why and what would work. Example: {\"things\": [{\"name\": \"table\", \"asset\": \"812/walnut\", \"at\": \"middle\"}, {\"name\": \"chairs\", \"asset\": \"90\", \"around\": \"table\", \"count\": 4}, {\"name\": \"candle\", \"asset\": \"31\", \"on\": \"table\", \"light\": \"candle\"}]}",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -97,7 +117,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "change",
-            description: "Moves, swaps or removes things already in the room. Say where to move it in the same words as place. What's on a thing, the chairs at it and their lights go along when it moves. Removing it takes what's on it too.",
+            description: "Moves, swaps or removes things already in the room. Say where to move it in the same words as place. What's on a thing, the chairs at it and their lights go along when it moves. Removing it takes what's on it too. Example: {\"changes\": [{\"what\": \"table\", \"corner\": \"NE\"}, {\"what\": \"#14\", \"remove\": true}]}",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -120,4 +140,17 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_that_cant_see_arent_told_to_look() {
+        assert!(system(true).contains("see_assets"));
+        assert!(!system(false).contains("see_assets"));
+        assert!(system(false).contains("3. Choose by name"));
+        assert_eq!((tools(true).len(), tools(false).len()), (4, 3));
+    }
 }

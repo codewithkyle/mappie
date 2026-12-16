@@ -18,7 +18,7 @@ use crate::provider::{Answer, Call, Next, Provider, Usage};
 use crate::room::{Room, usual_scale};
 use crate::search::{Assets, Style};
 use crate::sheet;
-use crate::tools::{SYSTEM, tools};
+use crate::tools::{system, tools};
 
 /// A request is stopped after this many replies, in case it goes in circles.
 const MOST_STEPS: usize = 25;
@@ -122,13 +122,13 @@ impl<'a> Assistant<'a> {
             room,
             edit: None,
         };
-        let tools = tools();
+        let (system, tools) = (system(provider.sees()), tools(provider.sees()));
         loop {
             if out.steps == MOST_STEPS {
                 out.problem = Some("it took too many steps, so it was stopped".into());
                 break;
             }
-            let reply = match provider.send(SYSTEM, &tools, next) {
+            let reply = match provider.send(&system, &tools, next) {
                 Ok(reply) => reply,
                 Err(problem) => {
                     out.problem = Some(problem);
@@ -154,6 +154,11 @@ impl<'a> Assistant<'a> {
             });
             next = Next::Answers(answers.collect());
         }
+        if out.problem.is_some() {
+            // It's been left waiting for answers, so it can't go on from
+            // there. The next request tells it how the room is anyway.
+            provider.clear();
+        }
         out.edit = work.edit;
         out
     }
@@ -171,6 +176,7 @@ impl<'a> Assistant<'a> {
         };
         Answer {
             id: call.id.clone(),
+            name: call.name.clone(),
             failed: result.is_err(),
             text: result.unwrap_or_else(|e| e),
             picture,
@@ -319,7 +325,9 @@ mod tests {
             }
         }
 
-        fn clear(&mut self) {}
+        fn clear(&mut self) {
+            self.sent.clear();
+        }
     }
 
     fn calls(calls: &[(&str, Value)]) -> Reply {
@@ -389,6 +397,7 @@ mod tests {
         model.replies = vec![reply, again];
         let second = a.run(&mut doc, &mut model, "Other side", |_| {});
         assert_eq!(second.problem.as_deref(), Some("the line went dead"));
+        assert!(model.sent.is_empty());
         assert_eq!(doc.levels[0].lights.len(), 1);
         second.edit.unwrap().undo(&mut doc);
         out.edit.unwrap().undo(&mut doc);

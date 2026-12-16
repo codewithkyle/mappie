@@ -23,6 +23,8 @@ pub struct Call {
 /// What a call came to.
 pub struct Answer {
     pub id: String,
+    /// The tool called.
+    pub name: String,
     pub text: String,
     pub picture: Option<RgbaImage>,
     /// The call made no sense, rather than having a disappointing result.
@@ -68,4 +70,8 @@ pub trait Provider {
     fn send(&mut self, system: &str, tools: &[Tool], next: Next) -> Result<Reply, String>;
     /// Starts over.
     fn clear(&mut self);
+    /// Whether the model can look at pictures.
+    fn sees(&self) -> bool {
+        true
+    }
 }
