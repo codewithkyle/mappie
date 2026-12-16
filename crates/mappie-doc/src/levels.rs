@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use crate::edit::Edit;
-use crate::{Document, ElementId, Level};
+use crate::{Color, Document, ElementId, Level, Look, Sky, Sun};
 
 /// Heights closer together than this, in cells, are the same height.
 const SAME_HEIGHT: f32 = 0.01;
@@ -105,10 +105,108 @@ pub fn is_blank(level: &Level) -> bool {
         && level.smoke.as_ref().is_none_or(|s| s.is_empty())
 }
 
+/// What a level shares with the others, unless it has
+/// [its own](Level::own_settings): all that's set for a whole level at once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    ambient_light: Color,
+    sun: Sun,
+    sky: Sky,
+    look: Look,
+}
+
+impl Settings {
+    pub fn of(level: &Level) -> Self {
+        Self {
+            ambient_light: level.ambient_light,
+            sun: level.sun,
+            sky: level.sky,
+            look: level.look,
+        }
+    }
+
+    fn give(self, level: &mut Level) {
+        let Self {
+            ambient_light,
+            sun,
+            sky,
+            look,
+        } = self;
+        level.ambient_light = ambient_light;
+        level.sun = sun;
+        level.sky = sky;
+        level.look = look;
+    }
+
+    /// What the levels of `levels` that share their settings have.
+    fn shared(levels: &[Level]) -> Option<Self> {
+        levels.iter().find(|l| !l.own_settings).map(Self::of)
+    }
+}
+
+/// Gives the settings of `doc`'s level `from`, which have just been changed,
+/// to every level it shares them with.
+pub fn share(doc: &mut Document, from: usize) {
+    let Some(level) = doc.levels.get(from).filter(|l| !l.own_settings) else {
+        return;
+    };
+    let settings = Settings::of(level);
+    for l in doc.levels.iter_mut().filter(|l| !l.own_settings) {
+        settings.give(l);
+    }
+}
+
+/// The other levels that have the same settings as `doc`'s level `level`
+/// because they share them.
+pub fn sharing_with(doc: &Document, level: usize) -> Vec<usize> {
+    if doc.levels.get(level).is_none_or(|l| l.own_settings) {
+        return Vec::new();
+    }
+    let shares = |&i: &usize| i != level && !doc.levels[i].own_settings;
+    (0..doc.levels.len()).filter(shares).collect()
+}
+
+/// Has `doc`'s level `index` share its settings with the others that do,
+/// taking theirs if there are any, or gives it its own, which start as they
+/// are.
+pub fn set_synced(doc: &mut Document, index: usize, synced: bool) -> Option<Edit> {
+    if doc.levels.get(index)?.own_settings != synced {
+        return None;
+    }
+    let mut change = LevelsChange::Synced { index, held: None };
+    change.apply(doc, false);
+    let label = match synced {
+        true => "Sync level settings",
+        false => "Unsync level settings",
+    };
+    Some(Edit::levels(label, index, change))
+}
+
+/// Makes it so that levels that share their settings have the same ones,
+/// without changing how any of them looks. Maps made elsewhere, or before
+/// levels shared anything, have levels that differ: those most of them have
+/// (or the level a map opens on, if it's a tie) are the shared ones, and
+/// the rest are levels' own.
+pub(crate) fn settle(doc: &mut Document) {
+    let synced: Vec<usize> = (0..doc.levels.len())
+        .filter(|&i| !doc.levels[i].own_settings)
+        .collect();
+    let of = |i: usize| Settings::of(&doc.levels[i]);
+    let alike = |i: usize| synced.iter().filter(|&&j| of(j) == of(i)).count();
+    let first = first_shown(doc);
+    let Some(&most) = synced.iter().max_by_key(|&&i| (alike(i), i == first)) else {
+        return;
+    };
+    let settings = of(most);
+    for i in synced {
+        doc.levels[i].own_settings = Settings::of(&doc.levels[i]) != settings;
+    }
+}
+
 /// Makes an empty level beside `doc`'s level `beside`, a wall's height over
-/// or under it and next to it in the list. It's lit as that one is, so the
-/// floors of a building share their daylight. The step's level is the new
-/// one's index.
+/// or under it and next to it in the list. It's lit as that one is, and
+/// shares its settings if that one does, so the floors of a building have
+/// the same daylight. The step's level is the new one's index.
 pub fn add(doc: &mut Document, beside: usize, side: Side) -> Edit {
     let beside = beside.min(doc.levels.len().saturating_sub(1));
     let from = &doc.levels[beside];
@@ -128,15 +226,14 @@ pub fn add(doc: &mut Document, beside: usize, side: Side) -> Edit {
             "Ground"
         },
     );
-    let level = Level {
+    let mut level = Level {
         id: fresh_id(doc),
         elevation,
-        ambient_light: from.ambient_light,
-        sun: from.sun,
-        sky: from.sky,
-        look: from.look,
+        // An only level's settings are its own to nobody (`put_in`).
+        own_settings: from.own_settings && doc.levels.len() > 1,
         ..Level::named(name)
     };
+    Settings::of(from).give(&mut level);
     let label = match side {
         Side::Above => "Add level above",
         Side::Below => "Add level below",
@@ -145,11 +242,14 @@ pub fn add(doc: &mut Document, beside: usize, side: Side) -> Edit {
 }
 
 /// Copies `doc`'s level `index` to just above it in the list, at the same
-/// height: another version of it. What's on the copy gets ids of its own.
+/// height: another version of it. What's on the copy gets ids of its own,
+/// and its settings are its own too: lighting one version differently, as
+/// by night, mustn't change the other.
 pub fn duplicate(doc: &mut Document, index: usize) -> Option<Edit> {
     let mut copy = doc.levels.get(index)?.clone();
     copy.id = fresh_id(doc);
     copy.name = unused_name(doc, &format!("{} copy", copy.name));
+    copy.own_settings = true;
     let mut next = doc.next_id;
     renumber(&mut copy, &mut next);
     doc.next_id = next;
@@ -207,6 +307,7 @@ fn put_in(doc: &mut Document, index: usize, level: Level, label: &str) -> Edit {
     let mut change = LevelsChange::Added {
         index,
         held: Some(Box::new(level)),
+        joined: matches!(doc.levels.as_slice(), [only] if only.own_settings),
     };
     change.apply(doc, false);
     Edit::levels(label, index, change)
@@ -277,13 +378,16 @@ fn renumber(level: &mut Level, next: &mut ElementId) {
 
 /// What a step did to the list of levels. Each keeps what isn't in the map
 /// at the time: a level that's been taken out (with anything about it that
-/// isn't a step of its own, like its sun, as it was then), or the name or
-/// height it doesn't have now.
+/// isn't a step of its own, like its sun, as it was then), or the name,
+/// height or settings it doesn't have now.
 #[derive(Debug, Clone)]
 pub enum LevelsChange {
     Added {
         index: usize,
         held: Option<Box<Level>>,
+        /// The only level there was had settings of its own, left from when
+        /// there were others; it shares them with this one.
+        joined: bool,
     },
     Removed {
         index: usize,
@@ -301,6 +405,12 @@ pub enum LevelsChange {
         index: usize,
         elevation: f32,
     },
+    /// Whether it shares its settings went from one to the other. Holds its
+    /// own ones while it's sharing, if it has had any.
+    Synced {
+        index: usize,
+        held: Option<Box<Settings>>,
+    },
 }
 
 impl LevelsChange {
@@ -310,14 +420,26 @@ impl LevelsChange {
         // As in `Level::put`, losing track of the levels is a bug to find in
         // testing but not worth the user's unsaved map.
         let n = levels.len();
+        if let Self::Added { joined: true, .. } = self
+            && !undo
+            && let [only] = levels.as_mut_slice()
+        {
+            only.own_settings = false;
+        }
         match self {
-            Self::Added { index, held } | Self::Removed { index, held } if held.is_some() => {
+            Self::Added { index, held, .. } | Self::Removed { index, held } if held.is_some() => {
                 debug_assert!(*index <= n);
-                if let Some(level) = held.take() {
+                if let Some(mut level) = held.take() {
+                    // The shared settings may have changed while it was out.
+                    if !level.own_settings
+                        && let Some(settings) = Settings::shared(levels)
+                    {
+                        settings.give(&mut level);
+                    }
                     levels.insert((*index).min(n), *level);
                 }
             }
-            Self::Added { index, held } | Self::Removed { index, held } => {
+            Self::Added { index, held, .. } | Self::Removed { index, held } => {
                 debug_assert!(*index < n && n > 1);
                 if *index < n && n > 1 {
                     *held = Some(Box::new(levels.remove(*index)));
@@ -343,13 +465,38 @@ impl LevelsChange {
                     std::mem::swap(&mut l.elevation, elevation);
                 }
             }
+            Self::Synced { index, held } => {
+                debug_assert!(*index < n);
+                let shared = Settings::shared(levels);
+                if let Some(l) = levels.get_mut(*index) {
+                    let settings = if l.own_settings {
+                        *held = Some(Box::new(Settings::of(l)));
+                        shared
+                    } else {
+                        held.take().map(|s| *s)
+                    };
+                    l.own_settings ^= true;
+                    if let Some(settings) = settings {
+                        settings.give(l);
+                    }
+                }
+            }
+        }
+        if let Self::Added { joined: true, .. } = self
+            && undo
+            && let [only] = levels.as_mut_slice()
+        {
+            only.own_settings = true;
         }
     }
 
     /// The index of the level it has just put into the map, if it has.
     pub(crate) fn brought(&self) -> Option<usize> {
         match self {
-            Self::Added { index, held: None } | Self::Removed { index, held: None } => Some(*index),
+            Self::Added {
+                index, held: None, ..
+            }
+            | Self::Removed { index, held: None } => Some(*index),
             _ => None,
         }
     }
@@ -529,11 +676,126 @@ mod tests {
         let e = add(&mut d, 0, Side::Above);
         h.push(e);
         // Light settings aren't undo steps.
+        d.levels[0].own_settings = true;
         d.levels[0].sun.angle = 77.0;
         h.undo(&mut d);
         assert_eq!(d.levels.len(), 1);
         h.redo(&mut d);
-        assert_eq!(d.levels[0].sun.angle, 77.0);
+        assert_eq!(angles(&d), [77.0, 20.0]);
+    }
+
+    fn angles(doc: &Document) -> Vec<f32> {
+        doc.levels.iter().map(|l| l.sun.angle).collect()
+    }
+
+    fn set_angle(doc: &mut Document, level: usize, angle: f32) {
+        doc.levels[level].sun.angle = angle;
+        share(doc, level);
+    }
+
+    #[test]
+    fn levels_share_their_settings_until_one_has_its_own() {
+        let mut d = doc();
+        let mut h = History::default();
+        h.push(add(&mut d, 0, Side::Above));
+        h.push(add(&mut d, 1, Side::Below));
+        assert_eq!(sharing_with(&d, 1), [0, 2]);
+        // All of them, from whichever is changed.
+        let l = &mut d.levels[2];
+        l.sun.angle = 50.0;
+        l.ambient_light = Color::rgba(9, 9, 9, 255);
+        l.sky.intensity = 0.7;
+        l.look.bloom = 0.4;
+        let want = Settings::of(l);
+        share(&mut d, 2);
+        assert!(d.levels.iter().all(|l| Settings::of(l) == want));
+
+        // One with its own starts with what it had, and changes alone.
+        h.push(set_synced(&mut d, 0, false).unwrap());
+        assert!(set_synced(&mut d, 0, false).is_none(), "it has already");
+        assert_eq!(angles(&d), [50.0; 3]);
+        set_angle(&mut d, 0, 10.0);
+        set_angle(&mut d, 1, 60.0);
+        assert_eq!(angles(&d), [10.0, 60.0, 60.0]);
+        assert!(sharing_with(&d, 0).is_empty());
+        assert_eq!(sharing_with(&d, 1), [2]);
+
+        // Sharing again takes the others', and undoing that brings its own
+        // back.
+        h.push(set_synced(&mut d, 0, true).unwrap());
+        assert_eq!(angles(&d), [60.0; 3]);
+        set_angle(&mut d, 0, 65.0);
+        h.undo(&mut d);
+        assert_eq!(angles(&d), [10.0, 65.0, 65.0]);
+        // As does doing again what gave it its own.
+        h.undo(&mut d);
+        assert_eq!(angles(&d), [65.0; 3]);
+        set_angle(&mut d, 1, 70.0);
+        h.redo(&mut d);
+        assert_eq!(angles(&d), [10.0, 70.0, 70.0]);
+
+        // One that comes back has what the rest have by then.
+        h.push(remove(&mut d, 2).unwrap());
+        set_angle(&mut d, 1, 80.0);
+        h.undo(&mut d);
+        assert_eq!(angles(&d), [10.0, 80.0, 80.0]);
+    }
+
+    #[test]
+    fn a_copy_is_lit_on_its_own_but_new_floors_are_lit_alike() {
+        let mut d = doc();
+        let mut h = History::default();
+        h.push(duplicate(&mut d, 0).unwrap());
+        set_angle(&mut d, 0, 10.0);
+        assert_eq!(angles(&d), [10.0, 20.0]);
+        // A floor over the copy is the copy's.
+        h.push(add(&mut d, 0, Side::Above));
+        assert_eq!(angles(&d), [10.0, 10.0, 20.0]);
+        assert!(d.levels[0].own_settings);
+        h.undo(&mut d);
+        // With the copy the only one left, there's nothing for its settings
+        // to be apart from, so it shares them with the next.
+        h.push(remove(&mut d, 1).unwrap());
+        assert!(d.levels[0].own_settings);
+        h.push(add(&mut d, 0, Side::Above));
+        assert_eq!(sharing_with(&d, 0), [1]);
+        // And all the way back, and there again.
+        h.undo(&mut d);
+        h.undo(&mut d);
+        assert_eq!(angles(&d), [10.0, 20.0]);
+        let own = |d: &Document| d.levels.iter().map(|l| l.own_settings).collect::<Vec<_>>();
+        assert_eq!(own(&d), [true, false]);
+        h.redo(&mut d);
+        h.redo(&mut d);
+        assert_eq!(own(&d), [false, false]);
+        assert_eq!(angles(&d), [10.0, 10.0]);
+    }
+
+    #[test]
+    fn maps_from_before_levels_shared_anything_look_as_they_did() {
+        let mut d = doc();
+        for _ in 0..3 {
+            add(&mut d, 0, Side::Above);
+        }
+        let saved = String::from_utf8(d.to_json().unwrap()).unwrap();
+        assert!(!saved.contains("own_settings"));
+        let own = |d: &Document, angles: [f32; 4]| {
+            let mut d = d.clone();
+            for (l, a) in d.levels.iter_mut().zip(angles) {
+                l.sun.angle = a;
+            }
+            let d = Document::from_json(&d.to_json().unwrap()).unwrap();
+            assert_eq!(self::angles(&d), angles);
+            d.levels.iter().map(|l| l.own_settings).collect::<Vec<_>>()
+        };
+        assert_eq!(own(&d, [5.0; 4]), [false; 4]);
+        // Most of them, or else the ground, which is last.
+        assert_eq!(own(&d, [5.0, 6.0, 5.0, 7.0]), [false, true, false, true]);
+        assert_eq!(own(&d, [5.0, 6.0, 7.0, 8.0]), [true, true, true, false]);
+        assert_eq!(own(&d, [5.0, 5.0, 8.0, 8.0]), [true, true, false, false]);
+        // One that has its own keeps them, even when they're the same.
+        d.levels[1].own_settings = true;
+        assert_eq!(own(&d, [5.0; 4]), [false, true, false, false]);
     }
 
     #[test]

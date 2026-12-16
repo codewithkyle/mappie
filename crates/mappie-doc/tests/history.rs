@@ -9,7 +9,7 @@
 use glam::Vec2;
 use mappie_doc::area::MaskChange;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef, History, Kind};
-use mappie_doc::levels::{self, Side};
+use mappie_doc::levels::{self, Settings, Side};
 use mappie_doc::resize::Margins;
 use mappie_doc::smoke::SmokeChange;
 use mappie_doc::water::WaterChange;
@@ -149,7 +149,7 @@ fn any_of(doc: &Document, level: usize, kind: Kind, rng: &mut Rng) -> Option<Ele
 fn change(doc: &mut Document, rng: &mut Rng) -> Option<Edit> {
     let level = rng.below(doc.levels.len());
     let at = rng.cells(doc);
-    match rng.below(20) {
+    match rng.below(22) {
         0..=3 => {
             let mut b = EditBuilder::new(doc, level, "Add object");
             b.add(object(at));
@@ -204,6 +204,10 @@ fn change(doc: &mut Document, rng: &mut Rng) -> Option<Edit> {
         }
         14 => levels::rename(doc, level, ["Attic", "Cellar", "Night", " "][rng.below(4)]),
         15 => levels::set_elevation(doc, level, rng.below(9) as f32 * 1.25 - 5.0),
+        19 | 20 => {
+            let synced = doc.levels[level].own_settings;
+            levels::set_synced(doc, level, synced)
+        }
         16 => {
             // Water coming, or going.
             let before = doc.levels[level].water.clone();
@@ -269,6 +273,9 @@ fn every_step_comes_back_exactly_however_they_are_mixed() {
     for seed in 1..=24u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut doc = Document::new(6, 5);
+        // And another level, lit in its own way.
+        levels::duplicate(&mut doc, 0);
+        doc.levels[0].sun.angle = 12.0;
         let mut history = History::default();
         // The map as it was after each step still on the books; `now` is
         // the one the map should match.
@@ -317,6 +324,11 @@ fn every_step_comes_back_exactly_however_they_are_mixed() {
             }
             same(&doc, &states[now], &what.to_string());
             assert!(!doc.levels.is_empty(), "{what}: no levels left");
+            let mut lit = doc.levels.iter().filter(|l| !l.own_settings);
+            if let Some(first) = lit.next().map(Settings::of) {
+                let alike = lit.all(|l| Settings::of(l) == first);
+                assert!(alike, "{what}: synced levels differ");
+            }
         }
         // All the way back, and all the way forward again.
         while history.undo(&mut doc).is_some() {

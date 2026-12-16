@@ -7,7 +7,7 @@ use std::path::Path;
 use eframe::egui::{self, Align, Layout, RichText};
 use mappie_doc::arrange::{self, Arrange};
 use mappie_doc::edit::{Element, History, Kind};
-use mappie_doc::{AssetPath, Color, Document};
+use mappie_doc::{AssetPath, Color, Document, levels};
 
 use crate::app::{App, Pending, Tool};
 use crate::browser;
@@ -807,7 +807,8 @@ impl App {
         });
     }
 
-    /// Map-wide lighting settings; edits re-render live.
+    /// Map-wide lighting settings, and the ambient light of the current level
+    /// and those synced with it; edits re-render live.
     fn lighting_section(&mut self, ui: &mut egui::Ui) {
         let Some(open) = &mut self.doc else { return };
         let Some(level) = open.doc.levels.get_mut(self.level) else {
@@ -876,11 +877,13 @@ impl App {
         });
         if (*lighting, level.ambient_light) != before {
             open.settings_changed = true;
+            levels::share(&mut open.doc, self.level);
             self.relight();
         }
     }
 
-    /// The current level's sun or moon; edits relight live.
+    /// The sun or moon of the current level and those synced with it; edits
+    /// relight live.
     fn sun_section(&mut self, ui: &mut egui::Ui) {
         let Some(open) = &mut self.doc else { return };
         let lit = open.doc.lighting.enabled;
@@ -893,7 +896,7 @@ impl App {
         let sky_before = *sky;
         theme::fold(ui, "Sun and moon", off(lit && sun.enabled), false, |ui| {
             ui.add_enabled_ui(lit, |ui| {
-                ui.checkbox(&mut sun.enabled, "Sun or moon on this level")
+                ui.checkbox(&mut sun.enabled, "Sun or moon on")
                     .on_hover_text(
                         "Light from the sky on everything open to it. Inside walls \
                      that close a room off, and in caves, it's covered. For \
@@ -1054,6 +1057,7 @@ impl App {
             // Object shadows follow the sun.
             let moved = (sun.enabled, sun.direction, sun.angle)
                 != (before.enabled, before.direction, before.angle);
+            levels::share(&mut open.doc, self.level);
             self.refresh(crate::select::Changed {
                 geometry: moved,
                 lighting: true,
@@ -1062,8 +1066,8 @@ impl App {
         }
     }
 
-    /// The current level's look: exposure, colour and bloom. Edits show
-    /// live, without relighting.
+    /// The look of the current level and those synced with it: exposure,
+    /// colour and bloom. Edits show live, without relighting.
     fn look_section(&mut self, ui: &mut egui::Ui) {
         let Some(open) = &mut self.doc else { return };
         let lit = open.doc.lighting.enabled;
@@ -1170,6 +1174,7 @@ impl App {
         });
         if *look != before {
             open.settings_changed = true;
+            levels::share(&mut open.doc, self.level);
             self.update_look();
         }
     }

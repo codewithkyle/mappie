@@ -334,6 +334,8 @@ impl Importer {
             sun: Default::default(),
             sky: Default::default(),
             look: Default::default(),
+            // `Document::repair` finds which levels are lit alike.
+            own_settings: false,
             patterns: l
                 .patterns
                 .iter()

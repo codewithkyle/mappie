@@ -392,6 +392,26 @@ fn the_level_below_keeps_up_with_the_maps_shadow_settings() {
         0,
         "the level below was left stale"
     );
+
+    // So are they as the sun moves, when the levels share one.
+    doc.object_shadows.enabled = true;
+    let mut shots = Vec::new();
+    for direction in [0.0, 90.0] {
+        doc.levels[0].sun = mappie_doc::Sun {
+            enabled: true,
+            direction,
+            ..Default::default()
+        };
+        mappie_doc::levels::share(&mut doc, 0);
+        gpu.0.time_rebuilds(&doc, 0, &gpu.1, 1);
+        gpu.0.relight(&doc, 0, &gpu.1);
+        shots.push(gpu.0.render(&camera, px, &options));
+        fresh.load_level(&doc, 0, &gpu.1);
+        fresh.load_below(&doc, 0, &gpu.1);
+        let expected = fresh.render(&camera, px, &options);
+        assert_eq!(differ(&shots[shots.len() - 1], &expected), 0, "{direction}");
+    }
+    assert!(differ(&shots[0], &shots[1]) > 20, "its shadow turned");
 }
 
 #[test]

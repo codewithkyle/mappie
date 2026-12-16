@@ -15,7 +15,11 @@ use crate::theme::{self, icon};
 pub(crate) const LEVELS: &str = "Levels";
 
 const SHOW_BELOW: &str = "Show the level below faintly, to line this one up with it";
+const ROW_HINT: &str = "Click to edit this level. Double-click to rename it.";
 const NONE_BELOW: &str = "No level is lower than this one";
+
+/// What levels share when they're synced, as the hints list it.
+const SYNCED: &str = "ambient light, sun and moon, clouds, sky light, look and bloom";
 
 /// A level being given another name, by its id.
 pub(crate) struct Renaming {
@@ -224,6 +228,7 @@ impl App {
             self.level_rows(ui);
             self.level_buttons(ui);
             self.level_height(ui);
+            self.level_sync(ui);
         });
     }
 
@@ -244,14 +249,23 @@ impl App {
                 }
                 continue;
             }
+            let own = level.own_settings && open.doc.levels.len() > 1;
+            let about = match own {
+                true => format!("{}  {}", icon::LINK_BREAK, height(level)),
+                false => height(level),
+            };
+            let hint = match own {
+                true => format!("{ROW_HINT}\n{} It isn't synced.", icon::LINK_BREAK),
+                false => ROW_HINT.to_owned(),
+            };
             let button = egui::Button::selectable(i == self.level, level.name.as_str())
-                .shortcut_text(RichText::new(height(level)).weak())
+                .shortcut_text(RichText::new(about).weak())
                 .min_size(egui::vec2(ui.available_width(), 24.0))
                 .truncate();
             let r = ui
                 .push_id(level.id, |ui| ui.add(button))
                 .inner
-                .on_hover_text("Click to edit this level. Double-click to rename it.");
+                .on_hover_text(hint);
             if r.double_clicked() {
                 self.renaming = Some(Renaming {
                     id: level.id,
@@ -284,7 +298,7 @@ impl App {
                 .button(format!("{} Add above", icon::PLUS))
                 .on_hover_text(format!(
                     "A new, empty level a floor higher than this one ({wall} cells, the \
-                     height of the walls), lit the same way."
+                     height of the walls), lit the same way and synced if this one is."
                 ))
                 .clicked()
             {
@@ -294,7 +308,8 @@ impl App {
                 .button(format!("{} Add below", icon::PLUS))
                 .on_hover_text(format!(
                     "A new, empty level a floor lower than this one ({wall} cells), for a \
-                     cellar or a lower storey."
+                     cellar or a lower storey. It's lit the same way, and synced if \
+                     this one is."
                 ))
                 .clicked()
             {
@@ -325,7 +340,8 @@ impl App {
                 true,
                 "Duplicate level",
                 "Copy it, at the same height: for another version of the same place, like \
-                 by day and by night.",
+                 by day and by night. The copy isn't synced, so it can be lit \
+                 differently.",
             );
             let delete = button(
                 icon::TRASH,
@@ -382,6 +398,39 @@ impl App {
         if response.changed() {
             let merge = response.dragged() && !response.drag_started();
             self.set_elevation(elevation, merge);
+        }
+    }
+
+    /// Whether the level that's showing shares its settings with the others.
+    fn level_sync(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &self.doc else { return };
+        let levels = &open.doc.levels;
+        if levels.len() < 2 {
+            return;
+        }
+        let here = self.level;
+        let mut synced = !levels[here].own_settings;
+        let with: Vec<&str> = levels::sharing_with(&open.doc, here)
+            .into_iter()
+            .map(|i| levels[i].name.as_str())
+            .collect();
+        let note = match (synced, with.is_empty()) {
+            (true, false) => format!("With {}", with.join(", ")),
+            (true, true) => "No other level is synced".to_owned(),
+            (false, _) => "This level has settings of its own".to_owned(),
+        };
+        ui.add_space(2.0);
+        let changed = ui
+            .checkbox(&mut synced, "Sync settings with other levels")
+            .on_hover_text(format!(
+                "Synced levels share their {SYNCED}: change one's and they all change. \
+                 Untick it to set this level's apart; tick it again and it takes the \
+                 others'. The rest of this page is always the same for every level."
+            ))
+            .changed();
+        ui.weak(note);
+        if changed {
+            self.change_levels(|doc| levels::set_synced(doc, here, synced));
         }
     }
 

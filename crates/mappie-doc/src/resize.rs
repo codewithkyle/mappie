@@ -276,6 +276,7 @@ impl Resize {
                 sun: now.sun,
                 sky: now.sky,
                 look: now.look,
+                own_settings: now.own_settings,
                 unmodeled: now.unmodeled,
                 ..was.clone()
             };

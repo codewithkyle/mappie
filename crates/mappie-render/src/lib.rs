@@ -365,9 +365,27 @@ impl Covering {
 struct Below {
     /// Which level it is: its place in the map's list, and its id.
     level: (usize, i32),
-    /// The drop shadows its art was built with.
-    shadows: DropShadow,
+    /// The drop shadows its art was built with, and where its sun threw
+    /// them.
+    shadows: (DropShadow, Option<Vec2>),
     art: LevelArt,
+}
+
+impl Below {
+    /// What [`Below::shadows`] should be for `level` of `doc`.
+    fn shadows_of(doc: &Document, level: &Level) -> (DropShadow, Option<Vec2>) {
+        let shadow = doc.object_shadows;
+        let sun = level.sun.enabled;
+        let cast = sun.then(|| mesh::sun_shadow_offset(&shadow, &level.sun));
+        (shadow, cast)
+    }
+
+    /// Whether the map's shadow settings or the level's sun, which it can
+    /// share with the one being edited, have changed since it was built.
+    fn is_stale(&self, doc: &Document) -> bool {
+        let level = doc.levels.get(self.level.0);
+        level.is_none_or(|l| self.shadows != Self::shadows_of(doc, l))
+    }
 }
 
 struct Scene {
@@ -1161,10 +1179,10 @@ impl Renderer {
         match roofs::as_lit(doc, level_index) {
             Some(level) if self.scene.is_some() => {
                 let failed = self.build_geometry(device, queue, doc, &level, assets).1;
-                // The level below has the same drop shadows, built into
-                // its art.
+                // The level below has the same drop shadows, and often the
+                // same sun, built into its art.
                 let below = self.scene.as_ref().and_then(|s| s.below.as_ref());
-                if below.is_some_and(|b| b.shadows != doc.object_shadows) {
+                if below.is_some_and(|b| b.is_stale(doc)) {
                     self.load_below(device, queue, doc, level_index, assets);
                 }
                 failed
@@ -1226,7 +1244,7 @@ impl Renderer {
         let mut below = match had.filter(|b| b.level == key) {
             // Nothing changes a level while another is being edited (a
             // step undone on it loads it), so it's as it was.
-            Some(below) if below.shadows == doc.object_shadows => {
+            Some(below) if !below.is_stale(doc) => {
                 if let Some(scene) = &mut self.scene {
                     scene.below = Some(below);
                 }
@@ -1242,12 +1260,12 @@ impl Renderer {
                 failed = lost;
                 Below {
                     level: key,
-                    shadows: doc.object_shadows,
+                    shadows: Below::shadows_of(doc, level),
                     art: LevelArt::ground(device, terrain),
                 }
             }
         };
-        below.shadows = doc.object_shadows;
+        below.shadows = Below::shadows_of(doc, level);
         let more = self.build_art(
             device,
             queue,

@@ -4593,7 +4593,7 @@ fn the_sun_is_set_on_the_global_page() {
     assert!(!sun(&h).enabled);
     shot(&mut h, "sun-off");
 
-    h.get_by_label("Sun or moon on this level").click();
+    h.get_by_label("Sun or moon on").click();
     h.run_steps(3);
     assert!(sun(&h).enabled);
     assert!(h.state().doc.as_ref().unwrap().settings_changed);
@@ -4631,7 +4631,7 @@ fn the_sun_is_set_on_the_global_page() {
     // With the map's lighting off there's no sun to set.
     h.get_by_label("Lighting on").click();
     h.run_steps(2);
-    let toggle = h.get_by_label("Sun or moon on this level");
+    let toggle = h.get_by_label("Sun or moon on");
     assert!(egui_kittest::kittest::NodeT::accesskit_node(&toggle).is_disabled());
 }
 
@@ -4751,7 +4751,7 @@ fn the_look_and_clouds_are_set_on_the_global_page() {
     }
     let clouds = h.get_by_role_and_label(Role::Slider, "Clouds");
     assert!(egui_kittest::kittest::NodeT::accesskit_node(&clouds).is_disabled());
-    h.get_by_label("Sun or moon on this level").click();
+    h.get_by_label("Sun or moon on").click();
     h.run_steps(2);
     h.get_by_role_and_label(Role::Slider, "Clouds")
         .set_value_accesskit(0.5);
@@ -5294,6 +5294,68 @@ fn a_levels_height_drags_as_one_step_and_the_level_below_shows() {
     assert_eq!(at(&mut h), empty, "it stays off");
     button(&mut h, "Show level below");
     assert_eq!(at(&mut h), shown);
+}
+
+#[test]
+fn levels_share_their_settings_until_theyre_unsynced() {
+    let Some(mut h) = levels_app() else { return };
+    const SYNC: &str = "Sync settings with other levels";
+    let undo = |h: &mut Harness<App>| key(h, Modifiers::COMMAND, Key::Z);
+    let suns = |h: &Harness<App>| {
+        let levels = &h.state().doc.as_ref().unwrap().doc.levels;
+        let on = levels.iter().map(|l| l.sun.enabled);
+        on.collect::<Vec<_>>()
+    };
+    let exposures = |h: &Harness<App>| {
+        let levels = &h.state().doc.as_ref().unwrap().doc.levels;
+        levels.iter().map(|l| l.look.exposure).collect::<Vec<_>>()
+    };
+    let toggle = |h: &mut Harness<App>, name: &str| {
+        h.get_by_role_and_label(Role::CheckBox, name).click();
+        h.run_steps(3);
+    };
+    assert!(h.query_by_label(SYNC).is_none(), "there's only one level");
+    button(&mut h, &format!("{} Add above", crate::theme::icon::PLUS));
+    assert!(h.query_by_label("With Ground").is_some());
+    fold(&mut h, "Lighting");
+    fold(&mut h, "Sun and moon");
+    let sunny = suns(&h)[0];
+    toggle(&mut h, "Sun or moon on");
+    assert_eq!(suns(&h), [!sunny; 2]);
+    assert!(h.state().doc.as_ref().unwrap().settings_changed);
+    shot(&mut h, "levels-6-synced");
+
+    // Unsynced, each is changed alone.
+    toggle(&mut h, SYNC);
+    assert!(current_level(&h).own_settings);
+    assert!(
+        h.query_by_label("This level has settings of its own")
+            .is_some()
+    );
+    toggle(&mut h, "Sun or moon on");
+    assert_eq!(suns(&h), [sunny, !sunny]);
+    shot(&mut h, "levels-7-own");
+    key(&mut h, Modifiers::NONE, Key::PageDown);
+    assert!(h.query_by_label("No other level is synced").is_some());
+    key(&mut h, Modifiers::NONE, Key::PageUp);
+
+    // Synced again, it takes the other's, until that's undone.
+    toggle(&mut h, SYNC);
+    assert_eq!(suns(&h), [!sunny; 2]);
+    undo(&mut h);
+    assert_eq!(suns(&h), [sunny, !sunny]);
+    undo(&mut h);
+    assert_eq!(suns(&h), [!sunny; 2]);
+
+    // The other groups of settings are shared too.
+    fold(&mut h, "Sun and moon");
+    fold(&mut h, "Look");
+    let was = exposures(&h);
+    h.get_by_role_and_label(Role::Slider, "Exposure").focus();
+    h.run_steps(2);
+    key(&mut h, Modifiers::NONE, Key::ArrowRight);
+    let now = exposures(&h);
+    assert!(now[0] != was[0] && now[0] == now[1], "{was:?} {now:?}");
 }
 
 #[test]

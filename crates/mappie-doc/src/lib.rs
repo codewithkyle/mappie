@@ -244,6 +244,10 @@ pub struct Level {
     /// How the lit level is finished: exposure, colour and bloom.
     #[serde(skip_serializing_if = "Look::is_default")]
     pub look: Look,
+    /// Its ambient light, sun, sky and look are its own. Every level
+    /// without this has the same ones ([`levels::share`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_settings: bool,
     /// Dungeondraft level data we don't model yet (roofs, text, water...),
     /// carried along so a later version can still use it.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
@@ -1017,6 +1021,7 @@ impl Level {
             sun: _,
             sky: _,
             look: _,
+            own_settings: _,
             unmodeled: _,
         } = self;
         let mut masks = Vec::new();
@@ -1160,6 +1165,7 @@ impl Document {
         // New elements must never share an id with one that's there.
         let highest = self.levels.iter().map(Level::highest_id).max().unwrap_or(0);
         self.next_id = self.next_id.max(highest.saturating_add(1));
+        levels::settle(self);
         Ok(notes)
     }
 
