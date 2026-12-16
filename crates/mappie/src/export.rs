@@ -12,6 +12,7 @@ use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::Grid;
 use mappie_doc::vtt::Uvtt;
+use mappie_render::backdrop::MAX_BLUR;
 use mappie_render::vtt::{self, MAX_WEBP_SIDE};
 use mappie_render::{Camera, ViewOptions};
 use serde::{Deserialize, Serialize};
@@ -115,6 +116,10 @@ pub struct Settings {
     pub grid: bool,
     /// Light pictures.
     pub lighting: bool,
+    /// Show the levels under the one exported where it's empty.
+    pub lower_levels: bool,
+    /// How far out of focus they are, in cells.
+    pub lower_blur: f32,
     pub tabletop: Tabletop,
 }
 
@@ -126,6 +131,8 @@ impl Default for Settings {
             image_format: Format::Png,
             grid: false,
             lighting: true,
+            lower_levels: true,
+            lower_blur: 0.05,
             tabletop: Tabletop::default(),
         }
     }
@@ -177,8 +184,14 @@ impl Settings {
             },
             // Water and smoke hold still in pictures.
             time: 0.0,
+            // That's the editor's faint one.
             show_below: false,
         }
+    }
+
+    /// How much to blur the lower levels, if they're to be shown.
+    pub fn below(&self) -> Option<f32> {
+        self.lower_levels.then_some(self.lower_blur)
     }
 
     /// What a tabletop file holds.
@@ -233,8 +246,10 @@ impl Settings {
         (name.into(), self.format)
     }
 
-    /// The dialog's settings. `lit` is whether the map has lighting at all.
-    pub fn ui(&mut self, ui: &mut egui::Ui, grid: &Grid, lit: bool) {
+    /// The dialog's settings. `lit` is whether the map has lighting at all,
+    /// and `below` whether anything is under the level to be seen, if the
+    /// map has more than one.
+    pub fn ui(&mut self, ui: &mut egui::Ui, grid: &Grid, lit: bool, below: Option<bool>) {
         egui::Grid::new("export").num_columns(2).show(ui, |ui| {
             ui.label("Pixels per cell");
             ui.add(
@@ -276,6 +291,9 @@ impl Settings {
             self.image_format = self.format;
         }
         ui.checkbox(&mut self.grid, "Grid");
+        if let Some(below) = below {
+            self.lower_levels_ui(ui, below);
+        }
         if self.format == Format::Vtt {
             self.tabletop_ui(ui, lit);
         } else {
@@ -298,6 +316,41 @@ impl Settings {
 }
 
 impl Settings {
+    /// Whether and how the levels under this one show, if `any` can.
+    fn lower_levels_ui(&mut self, ui: &mut egui::Ui, any: bool) {
+        ui.add_enabled_ui(any, |ui| {
+            let mut on = self.lower_levels && any;
+            let shown = ui
+                .checkbox(&mut on, "Show lower levels")
+                .on_hover_text("Where this level is empty. Off, it's plain grey there.")
+                .on_disabled_hover_text(
+                    "Nothing shows under this level: it's the lowest, or its ground \
+                     covers the map.",
+                );
+            if shown.changed() {
+                self.lower_levels = on;
+            }
+            ui.indent("lower levels", |ui| {
+                ui.add_enabled_ui(on, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = ui.label("Blur");
+                        ui.add(
+                            egui::Slider::new(&mut self.lower_blur, 0.0..=MAX_BLUR)
+                                .step_by(0.01)
+                                .fixed_decimals(2)
+                                .suffix(" cells"),
+                        )
+                        .labelled_by(label.id)
+                        .on_hover_text(
+                            "How far out of focus they are. Each level further down \
+                             is blurred again.",
+                        );
+                    });
+                });
+            });
+        });
+    }
+
     /// The tabletop file's own settings.
     fn tabletop_ui(&mut self, ui: &mut egui::Ui, lit: bool) {
         let t = &mut self.tabletop;

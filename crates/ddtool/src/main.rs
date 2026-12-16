@@ -69,6 +69,10 @@ enum Command {
         /// editor can.
         #[arg(long)]
         show_below: bool,
+        /// Show the lower levels lit and blurred this many cells where this
+        /// one is empty, as exports can.
+        #[arg(long, value_name = "BLUR", conflicts_with = "show_below")]
+        lower_levels: Option<f32>,
         #[command(flatten)]
         lighting: LightingArgs,
     },
@@ -94,6 +98,10 @@ enum Command {
         /// Which level, counting from 0.
         #[arg(long, default_value_t = 0)]
         level: usize,
+        /// Show the lower levels blurred this many cells where this one is
+        /// empty.
+        #[arg(long, value_name = "BLUR")]
+        lower_levels: Option<f32>,
         #[arg(long, default_value = "dd/Dungeondraft.pck")]
         dd: PathBuf,
         #[arg(long, default_value = "samples")]
@@ -183,6 +191,7 @@ fn main() -> Result<()> {
             no_grid,
             level,
             show_below,
+            lower_levels,
             lighting,
         } => render(
             &map,
@@ -194,6 +203,7 @@ fn main() -> Result<()> {
             !no_grid,
             level,
             show_below,
+            lower_levels,
             &lighting,
         )?,
         Command::ExportVtt {
@@ -204,6 +214,7 @@ fn main() -> Result<()> {
             grid,
             leave_out_vision_only,
             level,
+            lower_levels,
             dd,
             packs,
             lighting,
@@ -214,7 +225,17 @@ fn main() -> Result<()> {
                 vision_only_as_walls: !leave_out_vision_only,
                 ..Default::default()
             };
-            export_vtt(&map, &out, &options, grid, level, &dd, &packs, &lighting)?
+            export_vtt(
+                &map,
+                &out,
+                &options,
+                grid,
+                level,
+                lower_levels,
+                &dd,
+                &packs,
+                &lighting,
+            )?
         }
         Command::Bench {
             map,
@@ -678,6 +699,7 @@ fn export_vtt(
     options: &mappie_render::vtt::Options,
     grid: bool,
     level: usize,
+    lower_levels: Option<f32>,
     dd: &Path,
     packs: &Path,
     lighting: &LightingArgs,
@@ -717,17 +739,19 @@ fn export_vtt(
         center: doc.grid.world_size() * 0.5,
         zoom: options.pixels_per_grid as f32 / doc.grid.cell_size,
     };
-    // Not baked, sunlight still is.
-    let lit = vtt::picture_lighting(&doc, level, options);
-    if let Some(std::borrow::Cow::Owned(sunlit)) = &lit {
-        headless.relight_with(sunlit, level, &assets, false);
-    }
-    let view = mappie_render::ViewOptions {
-        show_grid: grid,
-        show_lighting: lit.is_some(),
-        ..Default::default()
-    };
-    let picture = headless.render(&camera, size, &view);
+    let picture = headless.picture(&mappie_render::backdrop::Picture {
+        doc: &doc,
+        level,
+        assets: &assets,
+        camera,
+        size,
+        options: mappie_render::ViewOptions {
+            show_grid: grid,
+            ..Default::default()
+        },
+        tabletop: Some(options),
+        below: lower_levels,
+    });
     file.set_picture(&vtt::encode_webp(&picture).map_err(anyhow::Error::msg)?);
     let writer = std::io::BufWriter::new(
         std::fs::File::create(out).with_context(|| format!("writing {}", out.display()))?,
@@ -775,6 +799,7 @@ fn render(
     grid: bool,
     level: usize,
     show_below: bool,
+    lower_levels: Option<f32>,
     lighting: &LightingArgs,
 ) -> Result<()> {
     use glam::Vec2;
@@ -814,7 +839,16 @@ fn render(
         time: 0.0,
         show_below,
     };
-    let img = headless.render(&camera, px, &options);
+    let img = headless.picture(&mappie_render::backdrop::Picture {
+        doc: &doc,
+        level,
+        assets: &assets,
+        camera,
+        size: px,
+        options,
+        tabletop: None,
+        below: lower_levels,
+    });
     img.save(out)
         .with_context(|| format!("writing {}", out.display()))?;
     println!("{}x{} -> {}", img.width(), img.height(), out.display());

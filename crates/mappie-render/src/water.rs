@@ -24,12 +24,17 @@ pub(crate) struct EffectParams {
     glints: f32,
     caustic_size: f32,
     lit: f32,
-    _pad: f32,
+    see_through: f32,
 }
 
 impl EffectParams {
     /// `light_size` is the world size the light covers, if the map is lit.
-    pub(crate) fn new(effects: &WaterEffects, light_size: Option<glam::Vec2>) -> Self {
+    /// With `see_through`, what's empty under the water stays so.
+    pub(crate) fn new(
+        effects: &WaterEffects,
+        light_size: Option<glam::Vec2>,
+        see_through: bool,
+    ) -> Self {
         Self {
             light_size: light_size.unwrap_or(glam::Vec2::ONE).into(),
             refraction: effects.refraction.clamp(0.0, 1.0),
@@ -37,7 +42,7 @@ impl EffectParams {
             glints: effects.glints.clamp(0.0, 1.0),
             caustic_size: effects.caustic_size.max(0.05),
             lit: if light_size.is_some() { 1.0 } else { 0.0 },
-            _pad: 0.0,
+            see_through: if see_through { 1.0 } else { 0.0 },
         }
     }
 }

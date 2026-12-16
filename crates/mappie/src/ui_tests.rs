@@ -5297,6 +5297,80 @@ fn a_levels_height_drags_as_one_step_and_the_level_below_shows() {
 }
 
 #[test]
+fn exports_show_the_lower_levels_unless_told_not_to() {
+    let Some(mut h) = levels_app() else { return };
+    const BOX: &str = "Show lower levels";
+    let open = |h: &mut Harness<App>| key(h, Modifiers::COMMAND, Key::E);
+    let close = |h: &mut Harness<App>| key(h, Modifiers::NONE, Key::Escape);
+    open(&mut h);
+    assert!(h.query_by_label(BOX).is_none(), "there's only one level");
+    close(&mut h);
+    // Paving over all of the ground, and nothing upstairs.
+    {
+        let app = h.state_mut();
+        let doc = &mut app.doc.as_mut().unwrap().doc;
+        let size = doc.grid.world_size();
+        doc.levels[0].terrain = None;
+        doc.levels[0].tiles.push(mappie_doc::Tiles {
+            id: 90001,
+            outline: vec![
+                Vec2::ZERO,
+                Vec2::new(size.x, 0.0),
+                size,
+                Vec2::new(0.0, size.y),
+            ],
+            holes: Vec::new(),
+            tileset: "mappie:white".to_owned(),
+            color: mappie_doc::Color::rgba(200, 40, 40, 255),
+            origin: Vec2::ZERO,
+            rotation: 0.0,
+            wall: None,
+        });
+    }
+    button(&mut h, &format!("{} Add above", crate::theme::icon::PLUS));
+
+    let dir = std::env::temp_dir().join(format!("mappie-ui-lower-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let export = |h: &mut Harness<App>, name: &str| {
+        h.state_mut().export.pixels_per_cell = 16;
+        h.state_mut().export_to(dir.join(name));
+        wait_for_export(h);
+        h.run_steps(3);
+        let image = image::open(dir.join(name)).unwrap().to_rgba8();
+        image.get_pixel(image.width() / 2, image.height() / 2).0
+    };
+    let middle = map_rect(&h).center();
+    let window = |h: &mut Harness<App>| {
+        let image = h.render().expect("render");
+        image.get_pixel(middle.x as u32, middle.y as u32).0
+    };
+    let faint = window(&mut h);
+    let ground = export(&mut h, "over.png");
+    assert!(ground[0] > 150 && ground[1] < 60, "{ground:?}");
+    assert_eq!(window(&mut h), faint, "the window shows what it did");
+
+    open(&mut h);
+    assert!(h.query_by_role_and_label(Role::Slider, "Blur").is_some());
+    shot(&mut h, "export_lower_levels");
+    h.get_by_label(BOX).click();
+    h.run_steps(2);
+    assert!(!h.state().export.lower_levels);
+    close(&mut h);
+    let grey = export(&mut h, "alone.png");
+    assert!(grey[0].abs_diff(grey[1]) < 10, "{grey:?}");
+    assert_eq!(window(&mut h), faint);
+
+    // There's nothing to show under the ground.
+    h.state_mut().export.lower_levels = true;
+    key(&mut h, Modifiers::NONE, Key::PageDown);
+    open(&mut h);
+    h.get_by_label(BOX).click();
+    h.run_steps(2);
+    assert!(h.state().export.lower_levels, "it can't be clicked");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_roof_tool_draws_roofs_and_openings() {
     let Some(mut h) = levels_app() else { return };
     key(&mut h, Modifiers::NONE, Key::U);

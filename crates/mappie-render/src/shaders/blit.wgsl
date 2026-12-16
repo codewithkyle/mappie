@@ -32,8 +32,14 @@ struct Params {
     /// 1 when the level below shows through where `src` isn't opaque:
     /// only as much as is opaque is lit.
     layered: u32,
-    _pad1: u32,
-    _pad2: u32,
+    /// 1 to lay the map over `backdrop`, which shows where `src` isn't
+    /// opaque. `src` has nothing else there.
+    backed: u32,
+    _pad: u32,
+    /// Where the view's top-left corner is on `backdrop`, and how much of
+    /// it the view covers.
+    backdrop_from: vec2<f32>,
+    backdrop_span: vec2<f32>,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var light: texture_2d<f32>;
@@ -49,6 +55,8 @@ struct Params {
 /// `light`, blurred: what lights smoke, which hangs over the ground and
 /// takes in light from all around, so no sharp shadows fall on it.
 @group(0) @binding(8) var soft_light: texture_2d<f32>;
+/// A finished picture of what's behind the map, sRGB-encoded.
+@group(0) @binding(9) var backdrop: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -140,8 +148,19 @@ fn dither(p: vec2<i32>) -> f32 {
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     // The scene is blended in sRGB terms, like DD; light works in linear.
     let drawn = textureSample(src, samp, v.uv);
-    var rgb = srgb_to_linear(clamp(drawn.rgb, vec3(0.0), vec3(1.0)));
+    // Over a backdrop, the level's own colours are lit and finished first
+    // and laid over it after, so what's thin is neither lit nor dimmed by
+    // light that isn't there.
+    var cover = 1.0;
+    var thin = 1.0;
+    if params.backed == 1u {
+        cover = clamp(drawn.a, 0.0, 1.0);
+        thin = 1.0 / max(cover, 1e-3);
+    }
+    var rgb = srgb_to_linear(clamp(drawn.rgb * thin, vec3(0.0), vec3(1.0)));
     var grain = 0.0;
+    // Light that spills over the backdrop.
+    var spill = vec3(0.0);
     if params.lit == 1u {
         let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
         if all(world >= vec2(0.0)) && all(world < params.map_size) {
@@ -151,20 +170,27 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
                 let soft = textureSampleLevel(soft_light, light_sampler, at, 0.0).rgb;
                 l = mix(l, soft, textureSampleLevel(smoke, samp, v.uv, 0.0).r);
             }
-            let g = textureSampleLevel(glow, samp, v.uv, 0.0).rgb;
+            let g = textureSampleLevel(glow, samp, v.uv, 0.0).rgb * thin;
             let b = textureSampleLevel(bloom, light_sampler, at, 0.0).rgb;
             let below = rgb;
             rgb = finish((rgb * l + g) * params.exposure + b * params.bloom_strength);
             if params.layered == 1u {
                 rgb = mix(below, rgb, clamp(drawn.a, 0.0, 1.0));
             }
+            spill = clamp(finish(b * params.bloom_strength), vec3(0.0), vec3(1.0));
             grain = dither(vec2<i32>(floor(world * params.zoom)));
         }
     }
     rgb = clamp(rgb, vec3(0.0), vec3(1.0));
     // Grain of up to one level of the 256 the picture is saved with, in
     // the encoded values it's saved as.
-    let encoded = clamp(linear_to_srgb(rgb) + grain / 255.0, vec3(0.0), vec3(1.0));
+    var encoded = clamp(linear_to_srgb(rgb) + grain / 255.0, vec3(0.0), vec3(1.0));
+    if params.backed == 1u {
+        let at = params.backdrop_from + v.uv * params.backdrop_span;
+        let behind = srgb_to_linear(textureSampleLevel(backdrop, light_sampler, at, 0.0).rgb);
+        let seen = linear_to_srgb(1.0 - (1.0 - behind) * (1.0 - spill));
+        encoded = mix(seen, encoded, cover);
+    }
     if params.encode_srgb == 1u {
         return vec4(encoded, 1.0);
     }

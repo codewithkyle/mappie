@@ -20,6 +20,7 @@
 //! what's under it) says how far in `Renderer::reach`, so big exports,
 //! drawn in pieces, have no seams.
 
+pub mod backdrop;
 mod bloom;
 pub mod glow;
 pub mod headless;
@@ -42,6 +43,7 @@ use mappie_doc::terrain::Region;
 use mappie_doc::{Document, DropShadow, Level, Look, Tiles, WaterEffects, levels, roofs, sun};
 use wgpu::util::DeviceExt;
 
+use backdrop::Backdrop;
 use bloom::{Bloom, BloomKey};
 use lighting::{Baked, LightBaker, LightGrid, OverheadMap, WaterLight};
 use mesh::{Batch, SceneMesh, Vertex};
@@ -180,7 +182,10 @@ struct BlitParams {
     bloom_strength: f32,
     smoky: u32,
     layered: u32,
-    _pad: [u32; 2],
+    backed: u32,
+    _pad: u32,
+    backdrop_from: [f32; 2],
+    backdrop_span: [f32; 2],
 }
 
 /// How strongly the look's tints colour what they tint: a fully
@@ -600,6 +605,8 @@ pub struct Renderer {
     offscreen: Option<Offscreen>,
     /// What's drawn where there's nothing, sRGB-encoded.
     background: wgpu::Color,
+    /// What's shown there instead, while a picture is drawn over one.
+    backdrop: Option<Backdrop>,
 }
 
 impl Renderer {
@@ -989,6 +996,7 @@ impl Renderer {
                 texture_entry(6),
                 texture_entry(7),
                 texture_entry(8),
+                texture_entry(9),
             ],
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1062,6 +1070,7 @@ impl Renderer {
             scene: None,
             offscreen: None,
             background: BACKGROUND,
+            backdrop: None,
         }
     }
 
@@ -1635,6 +1644,7 @@ impl Renderer {
             .and_then(|l| l.bloom.as_ref())
             .filter(|_| look.has_bloom())
             .map(|(_, view)| view);
+        let backdrop = self.backdrop.as_ref();
         let params = BlitParams {
             encode_srgb: u32::from(self.encode_srgb),
             lit: u32::from(light.is_some()),
@@ -1652,7 +1662,10 @@ impl Renderer {
             bloom_strength: if bloom.is_some() { look.bloom } else { 0.0 },
             smoky: u32::from(smoky),
             layered: u32::from(below.is_some()),
-            _pad: [0; 2],
+            backed: u32::from(backdrop.is_some()),
+            _pad: 0,
+            backdrop_from: backdrop.map_or([0.0; 2], |b| b.from),
+            backdrop_span: backdrop.map_or([0.0; 2], |b| b.span),
         };
         queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&params));
         let light_view = light.map_or(&self.textures.neutral.view, |l| &l.view);
@@ -1700,12 +1713,23 @@ impl Renderer {
                     binding: 8,
                     resource: wgpu::BindingResource::TextureView(soft_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(
+                        backdrop.map_or(neutral, |b| &b.view),
+                    ),
+                },
             ],
         }));
 
         let globals = &self.globals_bind_group;
         let masks = &offscreen.masks;
         let mut background = self.background;
+        if backdrop.is_some() {
+            // The picture's alpha is then how much of it is the level's,
+            // and the blit puts the backdrop behind it.
+            background = wgpu::Color::TRANSPARENT;
+        }
         let below = below.zip(offscreen.beneath.as_ref());
         if let Some((art, [beneath, _])) = below {
             self.draw_masks(encoder, globals, masks, art);
@@ -1735,7 +1759,8 @@ impl Renderer {
             for (from, to) in [&offscreen.view, &offscreen.glow].into_iter().zip(beneath) {
                 copy(encoder, from, to);
             }
-            let effects = EffectParams::new(&self.water_effects, light.map(|l| l.world_size));
+            let light_size = light.map(|l| l.world_size);
+            let effects = EffectParams::new(&self.water_effects, light_size, backdrop.is_some());
             queue.write_buffer(&self.effects_params, 0, bytemuck::bytes_of(&effects));
             let group = self.effects_group(device, beneath, light.and_then(|l| l.water.as_ref()));
             pass = offscreen.pass(encoder, globals, "map from the water up", None, None);

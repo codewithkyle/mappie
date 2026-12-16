@@ -67,6 +67,27 @@ pub fn below(doc: &Document, level: usize) -> Option<usize> {
     best
 }
 
+/// The levels seen under `doc`'s level `level` where it's empty, from the
+/// lowest up: each right beneath the last, down to one whose ground hides
+/// the rest. Ones with nothing on them are left out.
+pub fn seen_below(doc: &Document, level: usize) -> Vec<usize> {
+    let hides = |i: usize| {
+        let terrain = doc.levels.get(i).and_then(|l| l.terrain.as_ref());
+        terrain.is_some_and(|t| t.enabled)
+    };
+    let mut seen = Vec::new();
+    let mut at = level;
+    while !hides(at)
+        && let Some(i) = below(doc, at)
+    {
+        seen.push(i);
+        at = i;
+    }
+    seen.retain(|&i| !is_blank(&doc.levels[i]));
+    seen.reverse();
+    seen
+}
+
 /// The level to show when a map is opened: the first on the ground, or the
 /// first there is.
 pub fn first_shown(doc: &Document) -> usize {
@@ -427,6 +448,22 @@ mod tests {
         assert_eq!(below(&d, 4), Some(0));
         assert_eq!(below(&d, 2), Some(5));
         assert_eq!(below(&d, 5), None);
+        // What's seen from the attic down, past empty ones, to the ground
+        // that hides the rest.
+        assert!(seen_below(&d, 1).is_empty(), "nothing's on any of them");
+        for i in [0, 3, 5] {
+            let mut water = crate::Water::new(&d.grid);
+            water.area.data.fill(255);
+            d.levels[i].water = Some(water);
+        }
+        assert_eq!(seen_below(&d, 1), [5, 0, 3]);
+        assert_eq!(seen_below(&d, 4), [5, 0]);
+        assert!(seen_below(&d, 5).is_empty());
+        let mut terrain = crate::Terrain::new(&d.grid, Vec::new());
+        terrain.enabled = true;
+        d.levels[0].terrain = Some(terrain);
+        assert_eq!(seen_below(&d, 1), [0, 3]);
+        assert!(seen_below(&d, 0).is_empty());
         // A map opens on the ground, wherever that is in the list.
         d.levels.swap(0, 1);
         assert_eq!(first_shown(&d), 1);

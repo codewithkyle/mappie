@@ -1,11 +1,12 @@
 //! Rendering to images instead of a window, for export, the CLI and visual
 //! tests.
 
-use glam::UVec2;
+use glam::{IVec2, UVec2};
 use image::RgbaImage;
 use mappie_assets::AssetLibrary;
 use mappie_doc::Document;
 
+use crate::backdrop::{Backdrop, Picture};
 use crate::{Camera, LoadReport, Renderer, ViewOptions};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -131,6 +132,13 @@ impl Headless {
             .render_image(&self.device, &self.queue, camera, size, options)
             .expect("the headless format can be read back")
     }
+
+    /// [`Renderer::picture`]
+    pub fn picture(&mut self, picture: &Picture) -> RgbaImage {
+        self.renderer
+            .picture(&self.device, &self.queue, picture)
+            .expect("the headless format can be read back")
+    }
 }
 
 impl Renderer {
@@ -143,6 +151,20 @@ impl Renderer {
         camera: &Camera,
         size: UVec2,
         options: &ViewOptions,
+    ) -> Result<RgbaImage, String> {
+        self.render_over(device, queue, camera, size, options, None)
+    }
+
+    /// [`Renderer::render_image`], over `under` where there's nothing: a
+    /// picture of the same place, of any size.
+    pub(crate) fn render_over(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        size: UVec2,
+        options: &ViewOptions,
+        under: Option<&RgbaImage>,
     ) -> Result<RgbaImage, String> {
         let swap_red_blue = match self.target_format {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => false,
@@ -165,7 +187,12 @@ impl Renderer {
                 center: camera.center + middle / camera.zoom,
                 zoom: camera.zoom,
             };
+            self.backdrop = under.map(|under| {
+                let from = corner.as_ivec2() - IVec2::splat(margin as i32);
+                Backdrop::behind(device, queue, under, size, from, part + 2 * margin)
+            });
             let mut pixels = self.render_tile(device, queue, &tile_camera, part, margin, options);
+            self.backdrop = None;
             if swap_red_blue {
                 pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
             }

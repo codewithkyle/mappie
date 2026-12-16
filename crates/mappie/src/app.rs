@@ -12,6 +12,7 @@ use mappie_doc::arrange::{self, Arrange};
 use mappie_doc::edit::{History, Kind};
 use mappie_doc::resize::Margins;
 use mappie_doc::{Document, PackRef, levels, roofs};
+use mappie_render::backdrop::Picture;
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
@@ -801,7 +802,9 @@ impl App {
                 ui.label(format!("Level: {}", doc.levels[self.level].name));
             }
             ui.add_space(4.0);
-            self.export.ui(ui, &doc.grid, doc.lighting.enabled);
+            let below =
+                (doc.levels.len() > 1).then(|| !levels::seen_below(doc, self.level).is_empty());
+            self.export.ui(ui, &doc.grid, doc.lighting.enabled, below);
             if let Some(check) = &self.tabletop_check {
                 check.ui(ui);
             }
@@ -886,30 +889,24 @@ impl App {
             let summary = export::summary(&file, &options);
             (file, summary)
         });
-        // A tabletop picture not baked still has the sun in it, lit apart
-        // from the map as shown, which is put back afterwards.
-        let picture_doc = (format == export::Format::Vtt)
-            .then(|| {
-                mappie_render::vtt::picture_lighting(&open.doc, self.level, &settings.vtt_options())
-            })
-            .flatten()
-            .filter(|d| matches!(d, std::borrow::Cow::Owned(_)));
-        let mut view = settings.view();
-        if let Some(doc) = &picture_doc {
-            r.relight_with(&rs.device, &rs.queue, doc, self.level, &self.assets, false);
-            view.show_lighting = true;
-        }
-        let drawn = r.render_image(
+        let options = settings.vtt_options();
+        let drawn = r.picture(
             &rs.device,
             &rs.queue,
-            &settings.camera(grid),
-            settings.size(grid),
-            &view,
+            &Picture {
+                doc: &open.doc,
+                level: self.level,
+                assets: &self.assets,
+                camera: settings.camera(grid),
+                size: settings.size(grid),
+                options: settings.view(),
+                tabletop: (format == export::Format::Vtt).then_some(&options),
+                below: settings.below(),
+            },
         );
-        if picture_doc.is_some() {
-            r.relight(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
-        }
         drop(renderer);
+        // Drawing the lower levels lets go of it.
+        self.load_below();
         match drawn {
             Ok(image) => {
                 self.error = None;

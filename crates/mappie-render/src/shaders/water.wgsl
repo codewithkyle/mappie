@@ -46,7 +46,9 @@ struct Effects {
     /// Whether the map is lit; if not, plain daylight makes the glints and
     /// caustics.
     lit: f32,
-    _pad: f32,
+    /// 1 when the picture is laid over another afterwards: where nothing is
+    /// under the water, that shows through it.
+    see_through: f32,
 }
 
 @group(3) @binding(0) var<uniform> effects: Effects;
@@ -376,7 +378,12 @@ fn fs_water(v: MapVarying) -> MapOut {
     );
     let pixel = v.clip.xy + (bent - p) / px;
     let at = clamp(pixel, vec2(0.5), globals.viewport - 0.5) / globals.viewport;
-    let bottom = textureSampleLevel(beneath, clamp_samp, at, 0.0).rgb;
+    let bottom_drawn = textureSampleLevel(beneath, clamp_samp, at, 0.0);
+    let bottom = bottom_drawn.rgb;
+    var solid = 1.0;
+    if effects.see_through > 0.5 {
+        solid = 1.0 - through * (1.0 - clamp(bottom_drawn.a, 0.0, 1.0));
+    }
     let bottom_glow = textureSampleLevel(beneath_glow, clamp_samp, at, 0.0).rgb;
     var c = shaded + bottom * through * (1.0 + crest);
     var glow = bottom_glow * through;
@@ -426,7 +433,8 @@ fn fs_water(v: MapVarying) -> MapOut {
     let f = max(foam_at(p, from_shore, t), foam_around(p, from_object, t));
     c = mix(c, water.foam.rgb, f);
     glow *= 1.0 - f;
+    solid = mix(solid, 1.0, f);
 
-    let color = vec4(c, 1.0) * inside + wet * (1.0 - inside);
+    let color = vec4(c, solid) * inside + wet * (1.0 - inside);
     return MapOut(color, vec4(glow * inside, color.a));
 }
