@@ -11,6 +11,7 @@ use crate::objects::{AssetBrowser, Catalog};
 use crate::pick::{self, Filter, Sprites};
 use crate::select::{ACCENT, Changed, Target};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 /// Doors find walls this many cells from the cursor.
@@ -49,13 +50,23 @@ fn usually_closed(path: &str) -> bool {
     file.contains("door") && !file.contains("frame")
 }
 
-impl DoorTool {
-    /// The asset packs changed; what was chosen may be gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+impl ToolState for DoorTool {
+    /// A click sets a door, whole.
+    fn is_changing_map(&self) -> bool {
+        false
+    }
+
+    fn cancel_drawing(&mut self) {}
+
+    fn forget_level(&mut self) {}
+
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
         self.browser.forget_results();
         self.chosen.take_if(|p| !assets.contains(p));
     }
+}
 
+impl DoorTool {
     /// The doors and windows to choose from.
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
         let before = self.chosen.clone();

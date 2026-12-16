@@ -8,6 +8,8 @@
 @group(0) @binding(6) var surface_out: texture_storage_2d<rgba16float, write>;
 /// How open the sky is, per 2x2 texels (light_sky.wgsl).
 @group(0) @binding(10) var sky_open: texture_2d<f32>;
+/// How much of the sun reaches each texel, and its surface (light_sun.wgsl).
+@group(0) @binding(11) var sun_reach: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -37,10 +39,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if grid.sun_on != 0u {
         let clouds = cloud_light(p);
-        let vis = sun_visibility(p, MAX_SKIP) * clouds;
-        let vis_surface = select(vis, sun_visibility(p, 1.5) * clouds, inside);
-        shown += grid.sun_color * vis;
-        surface += grid.sun_color * vis_surface;
+        let reach = textureLoad(sun_reach, id.xy, 0).rg;
+        shown += grid.sun_color * (reach.r * clouds);
+        surface += grid.sun_color * (reach.g * clouds);
     }
     if grid.sky_on != 0u {
         // Tops of walls see all the sky; their faces are left out of the

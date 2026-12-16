@@ -7,13 +7,15 @@ use crate::theme;
 /// A heading and the keys and what they do under it.
 type Group = (&'static str, &'static [(&'static str, &'static str)]);
 
+/// The group the keys that switch tools are shown in.
+const EVERYWHERE: &str = "Everywhere";
+
 /// Every shortcut, grouped by when it works. Each column is laid out in turn.
 const COLUMNS: [&[Group]; 3] = [
     &[
         (
-            "Everywhere",
+            EVERYWHERE,
             &[
-                ("V B A W D P O K L T C H U S", "Switch tools"),
                 ("Ctrl+N", "New map"),
                 ("Ctrl+O", "Open a map"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
@@ -177,7 +179,14 @@ pub fn shortcuts(ctx: &egui::Context) -> bool {
                 ui.columns(COLUMNS.len(), |columns| {
                     for (ui, groups) in columns.iter_mut().zip(COLUMNS) {
                         for (title, keys) in groups {
-                            group(ui, title, keys);
+                            theme::section(ui, title);
+                            if *title == EVERYWHERE {
+                                // Whatever tools there are, by their own keys.
+                                row(ui, &crate::app::Tool::keys(), "Switch tools");
+                            }
+                            for (key, what) in *keys {
+                                row(ui, key, what);
+                            }
                         }
                     }
                 });
@@ -191,23 +200,20 @@ pub fn shortcuts(ctx: &egui::Context) -> bool {
     open
 }
 
-fn group(ui: &mut egui::Ui, title: &str, keys: &[(&str, &str)]) {
-    theme::section(ui, title);
-    // Long keys and descriptions wrap within their own space instead of
-    // running into the next column.
+/// A key and what it does. Long ones wrap within their own space instead
+/// of running into the next column.
+fn row(ui: &mut egui::Ui, key: &str, what: &str) {
     let key_width = (ui.available_width() * 0.4).clamp(90.0, 180.0);
-    for (key, what) in keys {
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(key_width, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(key_width);
-                    ui.add(egui::Label::new(RichText::new(*key).weak()).wrap());
-                },
-            );
-            ui.add(egui::Label::new(*what).wrap());
-        });
-        ui.add_space(1.0);
-    }
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(key_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(key_width);
+                ui.add(egui::Label::new(RichText::new(key).weak()).wrap());
+            },
+        );
+        ui.add(egui::Label::new(what).wrap());
+    });
+    ui.add_space(1.0);
 }

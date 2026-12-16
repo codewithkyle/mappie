@@ -1,6 +1,8 @@
 //! Water on the GPU: how far each point is from the shore, as a texture,
 //! and the water's settings for `water.wgsl`.
 
+use mappie_doc::area::Difference;
+use mappie_doc::terrain::Region;
 use mappie_doc::{Color, Water, WaterEffects};
 use wgpu::util::DeviceExt;
 
@@ -104,19 +106,25 @@ impl WaterGpu {
         last: Option<WaterGpu>,
     ) -> Self {
         let mask = &water.area;
-        let shore = last
-            .filter(|l| l.water.area == water.area)
-            .map(|l| l.shore)
-            .unwrap_or_else(|| {
-                let spc = mask.samples_per_cell.max(1) as f32;
-                let distances: Vec<u16> = mask
-                    .signed_distance(REACH * spc)
-                    .into_iter()
-                    .map(|d| f16_bits(d / spc))
-                    .collect();
-                let size = glam::UVec2::new(mask.width, mask.height).max(glam::UVec2::ONE);
-                distance_texture(device, queue, size, &distances)
-            });
+        let spc = mask.samples_per_cell.max(1) as f32;
+        let cells =
+            |d: Vec<f32>| -> Vec<u16> { d.into_iter().map(|d| f16_bits(d / spc)).collect() };
+        // A stroke moves the shore only where it is, so only the
+        // distances it could have altered are worked out again.
+        let kept = last.and_then(|l| match mask.difference(&l.water.area) {
+            Difference::None => Some(l.shore),
+            Difference::Within(changed) => {
+                let (region, near) = mask.signed_distance_near(REACH * spc, changed);
+                write_distances(queue, &l.shore, region, &cells(near));
+                Some(l.shore)
+            }
+            Difference::Everywhere => None,
+        });
+        let shore = kept.unwrap_or_else(|| {
+            let distances = cells(mask.signed_distance(REACH * spc));
+            let size = glam::UVec2::new(mask.width, mask.height).max(glam::UVec2::ONE);
+            distance_texture(device, queue, size, &distances)
+        });
         let params = Params::new(water);
         Self {
             water: water.clone(),
@@ -193,6 +201,45 @@ pub(crate) fn distance_texture(
             bytemuck::cast_slice(distances),
         )
         .create_view(&Default::default())
+}
+
+/// Replaces the part of a [`distance_texture`] within `region` with
+/// `distances`, in rows.
+pub(crate) fn write_distances(
+    queue: &wgpu::Queue,
+    view: &wgpu::TextureView,
+    region: Region,
+    distances: &[u16],
+) {
+    let size = view.texture().size();
+    let fits = region.x + region.width <= size.width && region.y + region.height <= size.height;
+    if !fits || distances.len() != (region.width * region.height) as usize || distances.is_empty() {
+        debug_assert!(distances.is_empty(), "distances that aren't the texture's");
+        return;
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: view.texture(),
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: region.x,
+                y: region.y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(distances),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(region.width * 2),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: region.width,
+            height: region.height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 /// `x` as a half-precision float, for values well within its range

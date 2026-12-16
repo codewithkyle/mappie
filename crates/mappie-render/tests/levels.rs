@@ -4,7 +4,8 @@
 use glam::{UVec2, Vec2};
 use mappie_assets::AssetLibrary;
 use mappie_doc::{
-    Blocks, Color, Document, Height, Pattern, Roof, RoofKind, Terrain, Transform, Wall, levels,
+    BlockedSide, Blocks, Color, Document, Height, Pattern, Roof, RoofKind, Terrain, Transform,
+    Wall, levels,
 };
 use mappie_render::headless::Headless;
 use mappie_render::{Camera, ViewOptions};
@@ -391,4 +392,151 @@ fn the_level_below_keeps_up_with_the_maps_shadow_settings() {
         0,
         "the level below was left stale"
     );
+}
+
+#[test]
+fn what_the_sun_reaches_is_kept_only_until_something_in_its_way_changes() {
+    /// The levels of the map below, from the top.
+    const TOP: usize = 0;
+    const UPPER: usize = 1;
+    const GROUND: usize = 2;
+    let Some(mut kept) = Gpu::new() else { return };
+    // One that has lit nothing yet, so it has nothing kept.
+    let fresh = || Gpu::new().expect("the GPU there was a moment ago");
+    // Two floors with a balcony, a porch and a skylight, and sky light,
+    // which is kept the same way.
+    let mut doc = house();
+    doc.levels[0].walls.push(room(rect(4.0, 3.0, 8.0, 7.0)));
+    doc.levels[0]
+        .patterns
+        .push(floor(rect(8.0, 3.0, 10.0, 7.0)));
+    // And a third far above with something small on it, so the highest
+    // thing overhead stays where it is whatever the second does.
+    levels::add(&mut doc, 0, levels::Side::Above);
+    levels::set_elevation(&mut doc, TOP, 9.0);
+    doc.levels[TOP]
+        .patterns
+        .push(floor(rect(22.0, 8.0, 23.0, 9.0)));
+    assert_eq!(doc.levels[UPPER].elevation, 2.5);
+    let ground = &mut doc.levels[GROUND];
+    ground.sky.intensity = 0.5;
+    ground.sun.softness = 2.0;
+    let porch = roof(rect(4.0, 7.0, 8.0, 9.0), RoofKind::Roof, Height::Cells(1.5));
+    let skylight = roof(rect(5.0, 4.0, 7.0, 6.0), RoofKind::Opening, Height::Full);
+    ground.roofs.extend([porch, skylight]);
+    // Fences that stop light from one side, each from another: whichever
+    // the sun is behind, its shadow is as soft as lights are big.
+    for (side, x) in [(BlockedSide::Left, 17.0), (BlockedSide::Right, 20.0)] {
+        ground.walls.push(Wall {
+            points: vec![cells(x, 6.5), cells(x + 2.0, 9.5)],
+            closed: false,
+            blocked_side: side,
+            ..room(Vec::new())
+        });
+    }
+
+    let size = doc.grid.world_size();
+    let camera = Camera {
+        center: size * 0.5,
+        zoom: PX / CELL,
+    };
+    let px = (size * PX / CELL).as_uvec2();
+    let options = ViewOptions {
+        show_grid: false,
+        ..ViewOptions::default()
+    };
+    kept.0.load_level(&doc, GROUND, &kept.1);
+    let mut last = kept.0.render(&camera, px, &options);
+    // Each change is relit by a renderer that has lit everything before
+    // it, and must look as it does to one that hasn't. `rebuild` is for
+    // what the app rebuilds the level for.
+    type Change = (&'static str, bool, bool, fn(&mut Document));
+    let changes: [Change; 14] = [
+        ("nothing", false, false, |_| {}),
+        ("how big lights are", false, true, |d| {
+            d.lighting.light_size *= 6.0;
+        }),
+        ("the sun's colour and clouds", false, true, |d| {
+            d.levels[GROUND].sun.color = Color::rgba(255, 180, 120, 255);
+            d.levels[GROUND].sun.clouds = 0.5;
+        }),
+        ("where the sun is", false, true, |d| {
+            d.levels[GROUND].sun.direction = 200.0;
+        }),
+        ("how high the sun is", false, true, |d| {
+            d.levels[GROUND].sun.angle = 25.0;
+        }),
+        ("how soft its shadows are", false, true, |d| {
+            d.levels[GROUND].sun.softness = 6.0;
+        }),
+        ("how high walls are", false, true, |d| {
+            d.lighting.wall_height = 3.5;
+        }),
+        ("how high the floor above is", false, true, |d| {
+            levels::set_elevation(d, UPPER, 4.5);
+        }),
+        ("how high this floor is", false, true, |d| {
+            levels::set_elevation(d, GROUND, -1.0);
+        }),
+        ("a wall", true, true, |d| {
+            let wall = room(rect(14.0, 3.0, 16.0, 6.0));
+            d.levels[GROUND].walls.push(wall);
+        }),
+        ("a roof", true, true, |d| {
+            let over = roof(
+                rect(17.0, 2.0, 21.0, 5.0),
+                RoofKind::Roof,
+                Height::Cells(3.0),
+            );
+            d.levels[GROUND].roofs.push(over);
+        }),
+        ("how high that roof is", true, true, |d| {
+            d.levels[GROUND].roofs[2].height = Height::Cells(1.0);
+        }),
+        ("the porch", true, true, |d| {
+            d.levels[GROUND].roofs.remove(0);
+        }),
+        ("the sun going out and coming back", false, false, |d| {
+            d.levels[GROUND].sun.enabled = !d.levels[GROUND].sun.enabled;
+        }),
+    ];
+    for (what, rebuild, shows, change) in changes {
+        change(&mut doc);
+        if what.starts_with("the sun going") {
+            kept.0.relight(&doc, GROUND, &kept.1);
+            change(&mut doc);
+        }
+        if rebuild {
+            kept.0.time_rebuilds(&doc, GROUND, &kept.1, 1);
+        }
+        kept.0.relight(&doc, GROUND, &kept.1);
+        let now = kept.0.render(&camera, px, &options);
+        let mut fresh = fresh();
+        fresh.0.load_level(&doc, GROUND, &fresh.1);
+        let expected = fresh.0.render(&camera, px, &options);
+        assert!(now == expected, "after changing {what}");
+        assert_eq!(now != last, shows, "changing {what} shows");
+        last = now;
+    }
+    // A tabletop picture's light, then the usual again.
+    kept.0.relight_with(&doc, GROUND, &kept.1, false);
+    let picture = kept.0.render(&camera, px, &options);
+    let mut other = fresh();
+    other.0.load_level(&doc, GROUND, &other.1);
+    other.0.relight_with(&doc, GROUND, &other.1, false);
+    let expected = other.0.render(&camera, px, &options);
+    assert!(picture == expected, "a tabletop picture");
+    assert!(picture != last, "a tabletop picture is lit differently");
+    kept.0.relight(&doc, GROUND, &kept.1);
+    let back = kept.0.render(&camera, px, &options);
+    assert!(back == last, "after a tabletop picture");
+    // The floor above is taken away.
+    levels::remove(&mut doc, UPPER);
+    kept.0.relight(&doc, GROUND - 1, &kept.1);
+    let alone = kept.0.render(&camera, px, &options);
+    let mut other = fresh();
+    other.0.load_level(&doc, GROUND - 1, &other.1);
+    let expected = other.0.render(&camera, px, &options);
+    assert!(alone == expected, "without the floor above");
+    assert!(alone != last, "the floor above cast a shadow");
 }

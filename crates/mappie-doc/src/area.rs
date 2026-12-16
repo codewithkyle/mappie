@@ -710,6 +710,143 @@ fn transpose(from: &[f32], to: &mut [f32], width: usize) {
     }
 }
 
+/// How one mask differs from another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Difference {
+    /// Not at all.
+    None,
+    /// Only in samples within this.
+    Within(Region),
+    /// They aren't the same size, so there's no saying where.
+    Everywhere,
+}
+
+impl Mask {
+    /// Where its samples aren't `old`'s: what a stroke, a fill or an undo
+    /// changed, without having to be told. What's worked out from a mask
+    /// (its blur, the distances to its edge) is then redone only near there
+    /// ([`Mask::blurred_near`], [`Mask::signed_distance_near`]).
+    pub fn difference(&self, old: &Mask) -> Difference {
+        if (self.width, self.height) != (old.width, old.height)
+            || self.samples_per_cell != old.samples_per_cell
+            || self.data.len() != old.data.len()
+            || self.data.len() != (self.width * self.height) as usize
+        {
+            return Difference::Everywhere;
+        }
+        let w = self.width as usize;
+        if w == 0 {
+            return Difference::None;
+        }
+        let rows = || self.data.chunks_exact(w).zip(old.data.chunks_exact(w));
+        let Some(top) = rows().position(|(a, b)| a != b) else {
+            return Difference::None;
+        };
+        let bottom = rows().rposition(|(a, b)| a != b).unwrap_or(top);
+        let (mut left, mut right) = (w, 0);
+        for (a, b) in rows().skip(top).take(bottom - top + 1) {
+            let differ = |(x, y): (&u8, &u8)| x != y;
+            if let Some(first) = a.iter().zip(b).position(differ) {
+                let last = a.iter().zip(b).rposition(differ).unwrap_or(first);
+                left = left.min(first);
+                right = right.max(last);
+            }
+        }
+        Difference::Within(Region::spanning(
+            UVec2::new(left as u32, top as u32),
+            UVec2::new(right as u32, bottom as u32),
+        ))
+    }
+
+    /// `region` with `by` more samples all round, as far as the mask goes.
+    fn grown(&self, region: Region, by: u32) -> Region {
+        let low = UVec2::new(region.x.saturating_sub(by), region.y.saturating_sub(by));
+        let far = |from: u32, size: u32| from.saturating_add(size).saturating_add(by);
+        let high = UVec2::new(
+            far(region.x, region.width).min(self.width),
+            far(region.y, region.height).min(self.height),
+        );
+        Region::spanning(low, high.max(low + 1) - 1)
+    }
+
+    /// The part of it within `region`, as a mask of its own.
+    fn cropped(&self, region: Region) -> Mask {
+        Mask {
+            samples_per_cell: self.samples_per_cell,
+            width: region.width,
+            height: region.height,
+            data: self.read(region),
+        }
+    }
+
+    /// Works something out for the samples a change within `changed` could
+    /// have altered, when a sample's value depends on nothing more than
+    /// `reach` samples from it: from just enough of the mask around them,
+    /// which is far less than all of it on a big map. Returns where they
+    /// are, and their values in rows.
+    fn near(
+        &self,
+        changed: Region,
+        reach: u32,
+        of: impl Fn(&Mask) -> Vec<f32>,
+    ) -> (Region, Vec<f32>) {
+        // Only as much of the change as is on the mask.
+        let right = (changed.x.saturating_add(changed.width)).min(self.width);
+        let bottom = (changed.y.saturating_add(changed.height)).min(self.height);
+        if changed.x >= right || changed.y >= bottom {
+            let nowhere = Region {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            };
+            return (nowhere, Vec::new());
+        }
+        let low = UVec2::new(changed.x, changed.y);
+        let changed = Region::spanning(low, UVec2::new(right, bottom) - 1);
+        // What's altered is within reach of the change, and is right if
+        // all that's within reach of it is there to work from.
+        let altered = self.grown(changed, reach);
+        let from = self.grown(altered, reach);
+        let values = of(&self.cropped(from));
+        let (x, y) = ((altered.x - from.x) as usize, (altered.y - from.y) as usize);
+        let (w, h) = (altered.width as usize, altered.height as usize);
+        let rows = values.chunks_exact(from.width as usize).skip(y).take(h);
+        let near = rows.flat_map(|row| row[x..x + w].iter().copied()).collect();
+        (altered, near)
+    }
+
+    /// [`Mask::blurred`], for only the samples that a change within
+    /// `changed` could have altered.
+    pub fn blurred_near(&self, width: f32, changed: Region) -> (Region, Vec<f32>) {
+        // Each of the three averages reaches a sample further than its
+        // whole part, either way.
+        let each = (width / 6.0).max(0.0);
+        let reach = if each.is_finite() {
+            3 * (each as u32).saturating_add(1)
+        } else {
+            0
+        };
+        self.near(changed, reach.min(self.width.max(self.height)), |part| {
+            part.blurred(width)
+        })
+    }
+
+    /// [`Mask::signed_distance`], for only the samples that a change
+    /// within `changed` could have altered: those within `limit` of it,
+    /// as nothing further off was any nearer to what changed than `limit`.
+    pub fn signed_distance_near(&self, limit: f32, changed: Region) -> (Region, Vec<f32>) {
+        let reach = if limit.is_finite() {
+            (limit.max(0.0).ceil() as u32).saturating_add(2)
+        } else {
+            u32::MAX
+        };
+        self.near(changed, reach.min(self.width.max(self.height)), |part| {
+            part.signed_distance(limit)
+        })
+    }
+}
+
 /// Stands for "no edge anywhere near" in the distance transform.
 const FAR: f32 = 1e20;
 
@@ -843,6 +980,156 @@ mod tests {
     }
 
     use crate::geom::signed_area;
+
+    /// A mask with blobs on it, and the same after `strokes` more strokes,
+    /// all from `seed`.
+    fn worked_on(w: u32, h: u32, seed: u64, strokes: usize) -> (Mask, Mask) {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32
+        };
+        let size = Vec2::new(w as f32, h as f32) * CELL_SIZE;
+        let mut dab = |mask: &mut Mask, mode| {
+            let from = Vec2::new(next(), next()) * size * 1.2 - size * 0.1;
+            let to = from + (Vec2::new(next(), next()) - 0.5) * size * 0.5;
+            let brush = Brush {
+                radius: (0.3 + next() * 2.5) * CELL_SIZE,
+                strength: 0.4 + next() * 0.6,
+                softness: next(),
+            };
+            let mut stroke = Stroke::begin(mask, CELL_SIZE, mode);
+            stroke.paint(mask, from, to, &brush);
+        };
+        let mut mask = Mask::new(&grid(w, h));
+        for i in 0..6 {
+            let mode = [StrokeMode::Paint, StrokeMode::Paint, StrokeMode::Erase][i % 3];
+            dab(&mut mask, mode);
+        }
+        let before = mask.clone();
+        for i in 0..strokes {
+            let mode = [StrokeMode::Paint, StrokeMode::Erase, StrokeMode::Smooth][i % 3];
+            dab(&mut mask, mode);
+        }
+        (before, mask)
+    }
+
+    #[test]
+    fn a_difference_is_found_and_no_wider_than_it_is() {
+        let (before, after) = worked_on(20, 14, 3, 1);
+        assert_eq!(before.difference(&before), Difference::None);
+        let Difference::Within(r) = after.difference(&before) else {
+            panic!("a stroke changes something");
+        };
+        // Outside it they're the same, and each of its edges has a sample
+        // that isn't.
+        let differs = |x: u32, y: u32| {
+            let i = (y * after.width + x) as usize;
+            after.data[i] != before.data[i]
+        };
+        let (right, bottom) = (r.x + r.width - 1, r.y + r.height - 1);
+        for y in 0..after.height {
+            for x in 0..after.width {
+                let within = (r.x..=right).contains(&x) && (r.y..=bottom).contains(&y);
+                assert!(within || !differs(x, y), "({x}, {y}) is outside {r:?}");
+            }
+        }
+        assert!(
+            (r.x..=right).any(|x| differs(x, r.y)) && (r.x..=right).any(|x| differs(x, bottom))
+        );
+        assert!(
+            (r.y..=bottom).any(|y| differs(r.x, y)) && (r.y..=bottom).any(|y| differs(right, y))
+        );
+
+        // One sample, in a corner.
+        let mut one = before.clone();
+        *one.data.last_mut().unwrap() ^= 0xff;
+        let corner = UVec2::new(one.width - 1, one.height - 1);
+        assert_eq!(
+            one.difference(&before),
+            Difference::Within(Region::spanning(corner, corner))
+        );
+        // Another size altogether.
+        let other = Mask::new(&grid(20, 15));
+        assert_eq!(other.difference(&before), Difference::Everywhere);
+        assert_eq!(
+            Mask::default().difference(&Mask::default()),
+            Difference::None
+        );
+    }
+
+    /// Puts `values` for `region` into `all`, which is `width` across.
+    fn patch(all: &mut [f32], width: u32, region: Region, values: &[f32]) {
+        assert_eq!(values.len(), (region.width * region.height) as usize);
+        for (row, values) in values.chunks_exact(region.width as usize).enumerate() {
+            let start = ((region.y + row as u32) * width + region.x) as usize;
+            all[start..start + values.len()].copy_from_slice(values);
+        }
+    }
+
+    #[test]
+    fn distances_redone_near_a_change_are_those_of_the_whole_mask() {
+        for seed in 0..24 {
+            let (w, h) = [(24, 16), (9, 30), (40, 40)][seed as usize % 3];
+            let (before, after) = worked_on(w, h, seed, 1 + seed as usize % 3);
+            for limit in [0.0, 3.0, 17.5, 64.0, 1000.0] {
+                let mut kept = before.signed_distance(limit);
+                if let Difference::Within(changed) = after.difference(&before) {
+                    let (region, near) = after.signed_distance_near(limit, changed);
+                    patch(&mut kept, after.width, region, &near);
+                }
+                let whole = after.signed_distance(limit);
+                let wrong = kept.iter().zip(&whole).position(|(a, b)| a != b);
+                assert_eq!(wrong, None, "seed {seed}, limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_redone_near_a_change_is_that_of_the_whole_mask() {
+        for seed in 0..24 {
+            let (w, h) = [(24, 16), (9, 30), (40, 40)][seed as usize % 3];
+            let (before, after) = worked_on(w, h, seed, 1 + seed as usize % 3);
+            for width in [0.0, 0.7, 6.0, 13.0, 64.0, 500.0] {
+                let mut kept = before.blurred(width);
+                if let Difference::Within(changed) = after.difference(&before) {
+                    let (region, near) = after.blurred_near(width, changed);
+                    patch(&mut kept, after.width, region, &near);
+                }
+                // Sums that start from somewhere else round differently in
+                // their last place, and nothing more.
+                let whole = after.blurred(width);
+                let off = kept.iter().zip(&whole).map(|(a, b)| (a - b).abs());
+                let worst = off.fold(0.0, f32::max);
+                assert!(worst < 2e-6, "seed {seed}, width {width}: off by {worst}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_off_the_mask_alters_nothing() {
+        let (_, mask) = worked_on(6, 6, 1, 0);
+        let off = Region {
+            x: 500,
+            y: 2,
+            width: 3,
+            height: 3,
+        };
+        assert!(mask.blurred_near(8.0, off).1.is_empty());
+        assert!(mask.signed_distance_near(8.0, off).1.is_empty());
+        // One that's partly on it is taken as far as the mask goes.
+        let over = Region {
+            x: 40,
+            y: 40,
+            width: 4000,
+            height: u32::MAX,
+        };
+        let (region, values) = mask.signed_distance_near(f32::INFINITY, over);
+        assert_eq!((region.width, region.height), (mask.width, mask.height));
+        assert_eq!(values, mask.signed_distance(f32::INFINITY));
+    }
 
     #[test]
     fn a_run_longer_than_any_map_is_refused() {

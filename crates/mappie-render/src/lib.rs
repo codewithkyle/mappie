@@ -3,6 +3,22 @@
 //! The map is drawn into an offscreen HDR target (so lighting passes can be
 //! added between drawing and display), then [`Renderer::blit`] copies it into
 //! whatever pass the host UI provides.
+//!
+//! A level is drawn twice: into the view ([`Renderer::render`]) and, on a
+//! grid over the whole map, into what light bounces off
+//! ([`Renderer::relight_with`]). Both are put together from the same few
+//! pieces, so something new that's drawn goes where both will have it:
+//! - part of the level itself (it's there with the lights off, and light
+//!   bounces off it): a field of `LevelArt`, made in `build_art` and drawn by
+//!   `draw_ground` or `draw_over`;
+//! - something that has to be drawn first, for the rest to read: `Masks`;
+//! - something over the finished view only (smoke, the grid): a pass in
+//!   `render`, started with `Offscreen::pass`, and a target `Offscreen::fit`
+//!   makes if it needs one.
+//!
+//! What shows a pixel from somewhere other than where it is (water bends
+//! what's under it) says how far in `Renderer::reach`, so big exports,
+//! drawn in pieces, have no seams.
 
 mod bloom;
 pub mod glow;
@@ -255,9 +271,10 @@ struct TerrainGpu {
 /// What's drawn of one level, from the ground up. It's kept apart from the
 /// rest of the scene, and made by one function ([`Renderer::build_art`],
 /// with [`Renderer::load_terrain`]) and drawn by the same few
-/// ([`Renderer::draw_ground`] and [`Renderer::draw_over`], with the water
-/// between), so that a second level, such as the one below
-/// shown faintly, is drawn the same way rather than by a copy of this.
+/// ([`Renderer::draw_masks`], then [`Renderer::draw_ground`] and
+/// [`Renderer::draw_over`] with the water between, or [`Renderer::draw_still`]
+/// for all three), so that a second level, such as the one below shown
+/// faintly, is drawn the same way rather than by a copy of this.
 struct LevelArt {
     terrain: Option<TerrainGpu>,
     /// The cave's part of `under`, kept to use again.
@@ -366,6 +383,64 @@ struct Scene {
     grid_color: [f32; 4],
 }
 
+/// A texture the size of a picture, and what's drawn later reads it through.
+type Mask = (wgpu::TextureView, wgpu::BindGroup);
+
+/// What a level's art needs drawn before its picture can be, each into a
+/// texture of its own the size of the picture. It's the same whether the
+/// picture is the view or what light bounces off, so both make theirs and
+/// fill them here ([`Masks::fit`], [`Renderer::draw_masks`]): something
+/// new that has to be drawn first is added to this, and both have it.
+#[derive(Default)]
+struct Masks {
+    /// How far everything is from the objects standing in the water. Made
+    /// when there are some.
+    standing: Option<Mask>,
+    /// How dark paths' shade is, as many as are needed.
+    path_shades: Vec<Mask>,
+}
+
+impl Masks {
+    /// Makes those any of `arts` needs, `size` pixels each, and lets go of
+    /// the rest: each is as big as the picture, and a map with none of it
+    /// shouldn't keep what the last one needed.
+    fn fit<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        size: UVec2,
+        arts: impl Iterator<Item = &'a LevelArt>,
+    ) {
+        let make = |label, format| {
+            let view = map_target(device, size, label, format);
+            let group = over_view_group(device, layout, &view);
+            (view, group)
+        };
+        let (mut stands, mut shades) = (false, 0);
+        for art in arts {
+            stands |= art.standing.is_some();
+            shades = shades.max(art.path_shadows.as_ref().map_or(0, PathShadows::masks));
+        }
+        if !stands {
+            self.standing = None;
+        } else if self.standing.is_none() {
+            self.standing = Some(make("standing in water", DISTANCE_FORMAT));
+        }
+        self.path_shades.truncate(shades);
+        for _ in self.path_shades.len()..shades {
+            self.path_shades.push(make("path shade", SHADE_FORMAT));
+        }
+    }
+
+    /// What `art`'s water reads what stands in it through, if anything does.
+    fn standing_in(&self, art: &LevelArt) -> Option<&wgpu::BindGroup> {
+        let (_, group) = self.standing.as_ref().filter(|_| art.standing.is_some())?;
+        Some(group)
+    }
+}
+
+/// What the view is drawn into before it's finished onto the screen
+/// ([`Renderer::blit`]).
 struct Offscreen {
     size: UVec2,
     view: wgpu::TextureView,
@@ -374,13 +449,88 @@ struct Offscreen {
     /// What's drawn under the level's water, and what glows there, for the
     /// water to show bent. Made when there's some.
     beneath: Option<[wgpu::TextureView; 2]>,
-    /// How far everything is from the objects standing in the water, and
-    /// what water reads it through. Made when there are some.
-    standing: Option<(wgpu::TextureView, wgpu::BindGroup)>,
-    /// How dark paths' shade is, as many as have been needed.
-    path_shadows: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    masks: Masks,
     /// How much of it is smoke ([`SMOKE_FORMAT`]). Made when there's some.
     smoke: Option<wgpu::TextureView>,
+}
+
+impl Offscreen {
+    fn new(device: &wgpu::Device, size: UVec2) -> Self {
+        Self {
+            size,
+            view: map_target(device, size, "map offscreen", OFFSCREEN_FORMAT),
+            glow: map_target(device, size, "map glow", GLOW_FORMAT),
+            beneath: None,
+            masks: Masks::default(),
+            smoke: None,
+        }
+    }
+
+    /// Makes what's only sometimes needed, if it is (`smoke`, `beneath`,
+    /// and what `arts` need drawn first), and lets go of what isn't: each
+    /// is as big as the view.
+    fn fit<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        smoke: bool,
+        beneath: bool,
+        arts: impl Iterator<Item = &'a LevelArt>,
+    ) {
+        let size = self.size;
+        let target = |label, format| map_target(device, size, label, format);
+        if !smoke {
+            self.smoke = None;
+        } else if self.smoke.is_none() {
+            self.smoke = Some(target("map smoke", SMOKE_FORMAT));
+        }
+        if !beneath {
+            self.beneath = None;
+        } else if self.beneath.is_none() {
+            self.beneath = Some([
+                target("under water", OFFSCREEN_FORMAT),
+                target("glow under water", GLOW_FORMAT),
+            ]);
+        }
+        self.masks.fit(device, layout, size, arts);
+    }
+
+    /// Starts drawing into the picture and its glow with `globals` bound:
+    /// from `background` all over, or over what's there. `cover`, if there
+    /// is one, is drawn into as well, from nothing.
+    fn pass<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        globals: &wgpu::BindGroup,
+        label: &str,
+        background: Option<wgpu::Color>,
+        cover: Option<&wgpu::TextureView>,
+    ) -> wgpu::RenderPass<'e> {
+        let into = |view, color: Option<wgpu::Color>| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: color.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+        let nothing = wgpu::Color::TRANSPARENT;
+        let mut attachments = vec![
+            into(&self.view, background),
+            into(&self.glow, background.map(|_| nothing)),
+        ];
+        attachments.extend(cover.map(|view| into(view, Some(nothing))));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &attachments,
+            ..Default::default()
+        });
+        pass.set_bind_group(0, globals, &[]);
+        pass
+    }
 }
 
 pub struct Renderer {
@@ -439,8 +589,9 @@ pub struct Renderer {
     look: Look,
     /// How water plays with light, set like `look`.
     water_effects: WaterEffects,
-    /// Counts geometry rebuilds, so the lighting knows when what blocks
-    /// light may have changed.
+    /// Counts rebuilds of the level's geometry and of what's over it
+    /// ([`Renderer::cover`]), so the lighting knows when what blocks light
+    /// may have changed and keeps what it worked out from it until then.
     geometry_generation: u64,
     light: Option<LightMap>,
     scene: Option<Scene>,
@@ -1408,63 +1559,23 @@ impl Renderer {
             .as_ref()
             .is_none_or(|o| o.size != viewport_px)
         {
-            let target = |label, format| map_target(device, viewport_px, label, format);
-            self.offscreen = Some(Offscreen {
-                size: viewport_px,
-                view: target("map offscreen", OFFSCREEN_FORMAT),
-                glow: target("map glow", GLOW_FORMAT),
-                beneath: None,
-                standing: None,
-                path_shadows: Vec::new(),
-                smoke: None,
-            });
+            self.offscreen = Some(Offscreen::new(device, viewport_px));
         }
+        let art = self.scene.as_ref().map(|s| &s.art);
         let below = self.scene.as_ref().and_then(|s| s.below.as_ref());
         let below = below.filter(|_| options.show_below).map(|b| &b.art);
         // Ground hides all of it.
-        let grounded = self.scene.as_ref().is_some_and(|s| s.art.terrain.is_some());
-        let below = below.filter(|_| !grounded);
-        let wet = self.scene.as_ref().is_some_and(|s| s.art.water.is_some());
-        let smoky = self.scene.as_ref().is_some_and(|s| s.art.smoke.is_some());
-        // Each of these is as big as the view, so they're made when
-        // they're first needed and let go of when they no longer are: a
-        // map with none of it shouldn't keep what the last one needed.
-        let offscreen = self.offscreen.as_mut().unwrap();
-        if !smoky {
-            offscreen.smoke = None;
-        } else if offscreen.smoke.is_none() {
-            offscreen.smoke = Some(map_target(device, viewport_px, "map smoke", SMOKE_FORMAT));
-        }
-        // The level below is faded through it as well.
-        if !(wet || below.is_some()) {
-            offscreen.beneath = None;
-        } else if offscreen.beneath.is_none() {
-            let target = |label, format| map_target(device, viewport_px, label, format);
-            offscreen.beneath = Some([
-                target("under water", OFFSCREEN_FORMAT),
-                target("glow under water", GLOW_FORMAT),
-            ]);
-        }
-        let stands = self
-            .scene
-            .as_ref()
-            .is_some_and(|s| s.art.standing.is_some());
-        if !stands {
-            offscreen.standing = None;
-        } else if offscreen.standing.is_none() {
-            let view = map_target(device, viewport_px, "standing in water", DISTANCE_FORMAT);
-            let group = over_view_group(device, &self.over_view_layout, &view);
-            offscreen.standing = Some((view, group));
-        }
-        let shades = self.scene.as_ref().map(|s| &s.art).into_iter().chain(below);
-        let shades = shades.filter_map(|art| art.path_shadows.as_ref());
-        let shades = shades.map(PathShadows::masks).max().unwrap_or(0);
-        offscreen.path_shadows.truncate(shades);
-        for _ in offscreen.path_shadows.len()..shades {
-            let view = map_target(device, viewport_px, "path shade", SHADE_FORMAT);
-            let group = over_view_group(device, &self.over_view_layout, &view);
-            offscreen.path_shadows.push((view, group));
-        }
+        let below = below.filter(|_| art.is_none_or(|a| a.terrain.is_none()));
+        let wet = art.is_some_and(|a| a.water.is_some());
+        let smoky = art.is_some_and(|a| a.smoke.is_some());
+        // The level below is faded through what water is bent through.
+        self.offscreen.as_mut().unwrap().fit(
+            device,
+            &self.over_view_layout,
+            smoky,
+            wet || below.is_some(),
+            art.into_iter().chain(below),
+        );
         let offscreen = self.offscreen.as_ref().unwrap();
 
         let viewport = viewport_px.as_vec2();
@@ -1574,129 +1685,59 @@ impl Renderer {
             ],
         }));
 
-        let attachment = |view, load| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        };
-        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-        let standing = match (&self.scene, &offscreen.standing) {
-            (Some(scene), Some((view, group))) if scene.art.standing.is_some() => {
-                self.draw_standing(encoder, &self.globals_bind_group, view, &scene.art);
-                group
-            }
-            _ => &self.nothing_standing,
-        };
-        let shades = &offscreen.path_shadows;
+        let globals = &self.globals_bind_group;
+        let masks = &offscreen.masks;
         let mut background = self.background;
         let below = below.zip(offscreen.beneath.as_ref());
         if let Some((art, [beneath, _])) = below {
-            self.draw_path_shade(encoder, &self.globals_bind_group, shades, art);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("level below"),
-                color_attachments: &[
-                    attachment(&offscreen.view, wgpu::LoadOp::Clear(background)),
-                    attachment(&offscreen.glow, clear),
-                ],
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.globals_bind_group, &[]);
-            self.draw_ground(&mut pass, art, shades);
-            if let Some(water) = &art.water {
-                self.draw_still_water(&mut pass, water, &self.nothing_standing);
-            }
-            self.draw_over(&mut pass, art, shades);
+            self.draw_masks(encoder, globals, masks, art);
+            let mut pass = offscreen.pass(encoder, globals, "level below", Some(background), None);
+            self.draw_still(&mut pass, art, masks);
             drop(pass);
-            encoder.copy_texture_to_texture(
-                offscreen.view.texture().as_image_copy(),
-                beneath.texture().as_image_copy(),
-                beneath.texture().size(),
-            );
+            copy(encoder, &offscreen.view, beneath);
             // From here on the picture's alpha is how much of it is the
             // level itself.
             background.a = 0.0;
         }
         if let Some(scene) = &self.scene {
-            self.draw_path_shade(encoder, &self.globals_bind_group, shades, &scene.art);
+            self.draw_masks(encoder, globals, masks, &scene.art);
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("map"),
-            color_attachments: &[
-                attachment(&offscreen.view, wgpu::LoadOp::Clear(background)),
-                attachment(&offscreen.glow, clear),
-            ],
-            ..Default::default()
-        });
+        let mut pass = offscreen.pass(encoder, globals, "map", Some(background), None);
         let Some(scene) = &self.scene else { return };
-        pass.set_bind_group(0, &self.globals_bind_group, &[]);
         if let Some((_, [beneath, _])) = below {
             pass.set_pipeline(&self.ghost_pipeline);
             let group = over_view_group(device, &self.over_view_layout, beneath);
             pass.set_bind_group(1, &group, &[]);
             pass.draw(0..6, 0..1);
         }
-        self.draw_ground(&mut pass, &scene.art, shades);
+        self.draw_ground(&mut pass, &scene.art, masks);
         if let (Some(water), Some(beneath)) = (&scene.art.water, &offscreen.beneath) {
             // Water shows what's drawn so far bent, so it needs a copy.
             drop(pass);
             for (from, to) in [&offscreen.view, &offscreen.glow].into_iter().zip(beneath) {
-                encoder.copy_texture_to_texture(
-                    from.texture().as_image_copy(),
-                    to.texture().as_image_copy(),
-                    to.texture().size(),
-                );
+                copy(encoder, from, to);
             }
             let effects = EffectParams::new(&self.water_effects, light.map(|l| l.world_size));
             queue.write_buffer(&self.effects_params, 0, bytemuck::bytes_of(&effects));
             let group = self.effects_group(device, beneath, light.and_then(|l| l.water.as_ref()));
-            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("map from the water up"),
-                color_attachments: &[
-                    attachment(&offscreen.view, wgpu::LoadOp::Load),
-                    attachment(&offscreen.glow, wgpu::LoadOp::Load),
-                ],
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass = offscreen.pass(encoder, globals, "map from the water up", None, None);
+            let standing = masks.standing_in(&scene.art);
             pass.set_pipeline(&self.water_pipeline);
             pass.set_bind_group(1, &water.bind_group, &[]);
-            pass.set_bind_group(2, standing, &[]);
+            pass.set_bind_group(2, standing.unwrap_or(&self.nothing_standing), &[]);
             pass.set_bind_group(3, &group, &[]);
             pass.draw(0..6, 0..1);
         }
-        self.draw_over(&mut pass, &scene.art, shades);
+        self.draw_over(&mut pass, &scene.art, masks);
         if let (Some(smoke), Some(cover)) = (&scene.art.smoke, &offscreen.smoke) {
             // A pass of its own, as it also draws how much of it there is.
             drop(pass);
-            let mut over = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("smoke"),
-                color_attachments: &[
-                    attachment(&offscreen.view, wgpu::LoadOp::Load),
-                    attachment(&offscreen.glow, wgpu::LoadOp::Load),
-                    attachment(cover, clear),
-                ],
-                ..Default::default()
-            });
+            let mut over = offscreen.pass(encoder, globals, "smoke", None, Some(cover));
             over.set_pipeline(&self.smoke_pipeline);
-            over.set_bind_group(0, &self.globals_bind_group, &[]);
             over.set_bind_group(1, &smoke.bind_group, &[]);
             over.draw(0..6, 0..1);
             drop(over);
-            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("grid"),
-                color_attachments: &[
-                    attachment(&offscreen.view, wgpu::LoadOp::Load),
-                    attachment(&offscreen.glow, wgpu::LoadOp::Load),
-                ],
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass = offscreen.pass(encoder, globals, "grid", None, None);
         }
         // Over the smoke too, so squares can still be counted in it.
         if options.show_grid {
@@ -1756,116 +1797,86 @@ impl Renderer {
         })
     }
 
-    /// Draws how far everything is from what stands in the water into
-    /// `view`, as `globals` see it.
-    fn draw_standing(
+    /// Draws what `art` needs drawn before its picture into `masks`
+    /// ([`Masks::fit`] has made them), as `globals` see it.
+    fn draw_masks(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         globals: &wgpu::BindGroup,
-        view: &wgpu::TextureView,
+        masks: &Masks,
         art: &LevelArt,
     ) {
-        let Some(standing) = &art.standing else {
-            return;
-        };
-        let far = f64::from(NOWHERE);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("standing in water"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: far,
-                        g: far,
-                        b: far,
-                        a: far,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.standing_pipeline);
-        pass.set_bind_group(0, globals, &[]);
-        standing.draw(&mut pass);
-    }
-
-    /// Draws how dark the shade of `art`'s paths is into `masks`, as
-    /// `globals` see it.
-    fn draw_path_shade(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        globals: &wgpu::BindGroup,
-        masks: &[(wgpu::TextureView, wgpu::BindGroup)],
-        art: &LevelArt,
-    ) {
-        let Some(shade) = &art.path_shadows else {
-            return;
-        };
-        for (i, (view, _)) in masks.iter().enumerate().take(shade.masks()) {
+        fn pass_into<'e>(
+            encoder: &'e mut wgpu::CommandEncoder,
+            globals: &wgpu::BindGroup,
+            view: &wgpu::TextureView,
+            label: &str,
+            from: wgpu::Color,
+        ) -> wgpu::RenderPass<'e> {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("path shade"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                label: Some(label),
+                color_attachments: &[Some(clear(view, from))],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.path_shade_pipeline);
             pass.set_bind_group(0, globals, &[]);
-            shade.draw(&mut pass, i);
+            pass
+        }
+        if let (Some(standing), Some((view, _))) = (&art.standing, &masks.standing) {
+            let far = f64::from(NOWHERE);
+            let nowhere = wgpu::Color {
+                r: far,
+                g: far,
+                b: far,
+                a: far,
+            };
+            let mut pass = pass_into(encoder, globals, view, "standing in water", nowhere);
+            pass.set_pipeline(&self.standing_pipeline);
+            standing.draw(&mut pass);
+        }
+        if let Some(shade) = &art.path_shadows {
+            let own = masks.path_shades.iter().take(shade.masks());
+            for (i, (view, _)) in own.enumerate() {
+                let nothing = wgpu::Color::TRANSPARENT;
+                let mut pass = pass_into(encoder, globals, view, "path shade", nothing);
+                pass.set_pipeline(&self.path_shade_pipeline);
+                shade.draw(&mut pass, i);
+            }
         }
     }
 
-    /// Draws a level's ground and what else lies under its water. The
-    /// globals are already bound, as for the rest, and `shades` drawn
-    /// ([`Renderer::draw_path_shade`]).
-    fn draw_ground(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        art: &LevelArt,
-        shades: &[(wgpu::TextureView, wgpu::BindGroup)],
-    ) {
+    /// Draws a level as it is with no light playing on its water and no
+    /// smoke over it: what light bounces off, and how the level below
+    /// shows. The globals are bound and `masks` drawn
+    /// ([`Renderer::draw_masks`]), as for the two it's made of.
+    fn draw_still(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt, masks: &Masks) {
+        self.draw_ground(pass, art, masks);
+        if let Some(water) = &art.water {
+            // What lies under it is bent by nothing.
+            let standing = masks.standing_in(art);
+            pass.set_pipeline(&self.water_bake_pipeline);
+            pass.set_bind_group(1, &water.bind_group, &[]);
+            pass.set_bind_group(2, standing.unwrap_or(&self.nothing_standing), &[]);
+            pass.draw(0..6, 0..1);
+        }
+        self.draw_over(pass, art, masks);
+    }
+
+    /// Draws a level's ground and what else lies under its water.
+    fn draw_ground(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt, masks: &Masks) {
         if let Some(terrain) = &art.terrain {
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_bind_group(1, &terrain.bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
         pass.set_pipeline(&self.sprite_pipeline);
-        self.draw_mesh(pass, &art.under, art.own(shades));
-    }
-
-    /// Draws water as it looks with no light playing on it, as what lies
-    /// under it is bent by nothing. `standing` is what stands in it.
-    fn draw_still_water(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        water: &WaterGpu,
-        standing: &wgpu::BindGroup,
-    ) {
-        pass.set_pipeline(&self.water_bake_pipeline);
-        pass.set_bind_group(1, &water.bind_group, &[]);
-        pass.set_bind_group(2, standing, &[]);
-        pass.draw(0..6, 0..1);
+        self.draw_mesh(pass, &art.under, art.own(&masks.path_shades));
     }
 
     /// Draws what's over a level's water, all but its smoke, which lies
     /// over whatever else is drawn and isn't what light bounces off.
-    fn draw_over(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        art: &LevelArt,
-        shades: &[(wgpu::TextureView, wgpu::BindGroup)],
-    ) {
+    fn draw_over(&self, pass: &mut wgpu::RenderPass<'_>, art: &LevelArt, masks: &Masks) {
         pass.set_pipeline(&self.sprite_pipeline);
-        self.draw_mesh(pass, &art.mesh, art.own(shades));
+        self.draw_mesh(pass, &art.mesh, art.own(&masks.path_shades));
     }
 
     /// Draws `mesh` with the current pipeline, which is the sprites' if
@@ -1981,26 +1992,11 @@ impl Renderer {
         let globals = self.globals_for(&camera, grid.size.as_vec2(), 0.0, true);
         queue.write_buffer(&self.bake_globals, 0, bytemuck::bytes_of(&globals));
         let mut encoder = device.create_command_encoder(&Default::default());
-        let standing = scene.art.standing.as_ref().map(|_| {
-            let view = target("standing in water for lighting", DISTANCE_FORMAT);
-            self.draw_standing(
-                &mut encoder,
-                &self.bake_globals_bind_group,
-                &view,
-                &scene.art,
-            );
-            over_view_group(device, &self.over_view_layout, &view)
-        });
-        let shades = scene.art.path_shadows.as_ref();
-        let shades: Vec<_> = (0..shades.map_or(0, PathShadows::masks))
-            .map(|_| {
-                let view = target("path shade for lighting", SHADE_FORMAT);
-                let group = over_view_group(device, &self.over_view_layout, &view);
-                (view, group)
-            })
-            .collect();
+        let mut masks = Masks::default();
+        let arts = std::iter::once(&scene.art);
+        masks.fit(device, &self.over_view_layout, grid.size, arts);
         let globals = &self.bake_globals_bind_group;
-        self.draw_path_shade(&mut encoder, globals, &shades, &scene.art);
+        self.draw_masks(&mut encoder, globals, &masks, &scene.art);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting albedo"),
@@ -2010,13 +2006,8 @@ impl Renderer {
                 ],
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
-            self.draw_ground(&mut pass, &scene.art, &shades);
-            if let Some(water) = &scene.art.water {
-                let standing = standing.as_ref().unwrap_or(&self.nothing_standing);
-                self.draw_still_water(&mut pass, water, standing);
-            }
-            self.draw_over(&mut pass, &scene.art, &shades);
+            pass.set_bind_group(0, globals, &[]);
+            self.draw_still(&mut pass, &scene.art, &masks);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2104,9 +2095,13 @@ impl Renderer {
         let (grid, wall_height) = (&doc.grid, doc.lighting.wall_height);
         let texel = LightGrid::texel_for(scene.map_size);
         let is_new = |c: &Covering| c.wall_height == wall_height;
+        // What's overhead is part of what blocks light, though not part of
+        // the level's own geometry: a floor above can be raised, added or
+        // taken away without it.
         if !scene.roofs.as_ref().is_some_and(is_new) {
             let made = mesh::build_roofs(level, grid, texel, wall_height);
             scene.roofs = Some(Covering::new(device, made, wall_height));
+            self.geometry_generation += 1;
         }
         let above = levels::above(doc, level_index);
         let key: Vec<(i32, f32)> = std::iter::once(level_index)
@@ -2128,6 +2123,7 @@ impl Renderer {
             mesh::build_level_above(&mut made, higher, base, grid, texel, wall_height, size);
         }
         scene.above = Some((key, Covering::new(device, made, wall_height)));
+        self.geometry_generation += 1;
     }
 
     /// Finishes the lit map with `look` from the next frame on, e.g. while
@@ -2175,6 +2171,15 @@ fn clear(view: &wgpu::TextureView, color: wgpu::Color) -> wgpu::RenderPassColorA
             store: wgpu::StoreOp::Store,
         },
     }
+}
+
+/// Copies all of `from` to `to`, which is the same size.
+fn copy(encoder: &mut wgpu::CommandEncoder, from: &wgpu::TextureView, to: &wgpu::TextureView) {
+    encoder.copy_texture_to_texture(
+        from.texture().as_image_copy(),
+        to.texture().as_image_copy(),
+        to.texture().size(),
+    );
 }
 
 /// What a shader reads `view`, a texture over the view, through.

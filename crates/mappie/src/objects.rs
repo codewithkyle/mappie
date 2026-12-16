@@ -17,6 +17,7 @@ use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 /// The groups of settings that fold away under the object tool's.
@@ -401,21 +402,28 @@ impl Default for ObjectTool {
     }
 }
 
-impl ObjectTool {
-    /// The asset packs changed; what was chosen may be gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+impl ToolState for ObjectTool {
+    /// A drag scattering objects puts them in the map as it goes.
+    fn is_changing_map(&self) -> bool {
+        self.is_busy()
+    }
+
+    fn cancel_drawing(&mut self) {}
+
+    fn forget_level(&mut self) {
+        self.stroke = None;
+    }
+
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
         self.browser.forget_results();
         self.chosen.take_if(|p| !assets.contains(p));
     }
+}
 
+impl ObjectTool {
     /// Whether a drag is scattering objects.
     pub fn is_busy(&self) -> bool {
         self.stroke.is_some()
-    }
-
-    /// Forgets the drag, because the map it was on has gone.
-    pub fn forget(&mut self) {
-        self.stroke = None;
     }
 
     /// The objects to choose from.

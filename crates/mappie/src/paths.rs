@@ -15,6 +15,7 @@ use crate::room::{Asset, picker};
 use crate::select::{Changed, Target};
 use crate::theme;
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 /// The curve Dungeondraft's own paths use.
@@ -54,6 +55,25 @@ impl Default for PathTool {
     }
 }
 
+impl ToolState for PathTool {
+    /// The path is in the map only once it's finished.
+    fn is_changing_map(&self) -> bool {
+        false
+    }
+
+    fn cancel_drawing(&mut self) {
+        self.line.cancel();
+    }
+
+    fn forget_level(&mut self) {}
+
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
+        if !assets.contains(&self.texture) {
+            self.texture.clear();
+        }
+    }
+}
+
 impl PathTool {
     #[cfg(test)]
     pub fn set_query(&mut self, query: &str) {
@@ -62,17 +82,6 @@ impl PathTool {
 
     pub fn is_drawing(&self) -> bool {
         self.line.is_drawing()
-    }
-
-    pub fn cancel(&mut self) {
-        self.line.cancel();
-    }
-
-    /// The asset packs changed; what was chosen may be gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
-        if !assets.contains(&self.texture) {
-            self.texture.clear();
-        }
     }
 
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, paths: &[Asset], thumbs: &mut Thumbnails) {

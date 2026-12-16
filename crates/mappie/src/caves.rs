@@ -17,6 +17,7 @@ use crate::room::{Asset, picker};
 use crate::select::{Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 /// What an entrance brush looks like.
@@ -144,24 +145,33 @@ impl Default for CaveTool {
     }
 }
 
-impl CaveTool {
-    /// A stroke is being painted.
-    pub fn is_busy(&self) -> bool {
-        self.brush.is_busy()
+impl ToolState for CaveTool {
+    /// A stroke paints as it goes.
+    fn is_changing_map(&self) -> bool {
+        self.is_busy()
     }
 
-    /// Forgets what's in progress, because the map it was on has gone.
-    pub fn cancel(&mut self) {
-        self.brush.cancel();
+    fn cancel_drawing(&mut self) {
+        self.brush.cancel_shape();
     }
 
-    /// The asset packs changed; what was chosen may be gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+    fn forget_level(&mut self) {
+        self.brush.forget();
+    }
+
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
         for path in [&mut self.floor, &mut self.wall] {
             if !assets.contains(path) {
                 path.clear();
             }
         }
+    }
+}
+
+impl CaveTool {
+    /// A stroke is being painted.
+    pub fn is_busy(&self) -> bool {
+        self.brush.is_busy()
     }
 
     /// Picks Dungeondraft's rocky cave for new caves, if it's there and

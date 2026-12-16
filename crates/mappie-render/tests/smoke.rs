@@ -247,3 +247,63 @@ fn billows_stay_with_the_map_and_move_when_asked() {
     let later = picture(&mut gpu, &doc, Vec2::ZERO, later);
     assert!(mean_difference(&later, &still, UVec2::ZERO) > 2.0);
 }
+
+#[test]
+fn strokes_redo_the_blur_only_near_them_and_look_no_different() {
+    use mappie_doc::area::{Stroke, StrokeMode};
+    use mappie_doc::terrain::Brush;
+    let (Some(mut gpu), Some(mut fresh)) = (gpu(), gpu()) else {
+        return;
+    };
+    let assets = AssetLibrary::new();
+    let mut doc = map(Some(left_half(sheet(Color::rgba(200, 200, 200, 255)))));
+    let size = doc.grid.world_size();
+    let camera = Camera {
+        center: size * 0.5,
+        zoom: PX / CELL,
+    };
+    let px = (size * PX / CELL).as_uvec2();
+    gpu.load_level(&doc, 0, &assets);
+    let began = doc.levels[0].smoke.clone();
+    // The most any channel of any pixel is off by. A blur redone from
+    // somewhere else may round a sample the other way, and no more.
+    let mut check = |gpu: &mut Headless, doc: &Document, what: &str| {
+        let drawn = gpu.render(&camera, px, &view(false));
+        fresh.load_level(doc, 0, &assets);
+        let expected = fresh.render(&camera, px, &view(false));
+        let channels = drawn.as_raw().iter().zip(expected.as_raw());
+        let worst = channels.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 1, "{what}: off by {worst}");
+    };
+    // Thin and thick, across the edge of what's there, off the corner, and
+    // with the edge as wide as it goes.
+    let strokes = [
+        (StrokeMode::Paint, (16.0, 3.0), (21.0, 5.0), 1.5, 0.4, 1.0),
+        (StrokeMode::Erase, (8.0, 6.0), (14.0, 6.0), 2.0, 1.0, 1.0),
+        (StrokeMode::Smooth, (12.0, 0.0), (12.0, 12.0), 2.0, 1.0, 3.0),
+        (StrokeMode::Paint, (23.0, 11.0), (26.0, 14.0), 2.5, 0.7, 8.0),
+        (StrokeMode::Paint, (18.0, 9.0), (18.1, 9.0), 0.5, 1.0, 0.0),
+    ];
+    for (i, (mode, from, to, radius, strength, edge)) in strokes.into_iter().enumerate() {
+        doc.levels[0].smoke.as_mut().unwrap().edge = edge;
+        gpu.time_rebuilds(&doc, 0, &assets, 1);
+        let brush = Brush {
+            radius: radius * CELL,
+            strength,
+            softness: 0.5,
+        };
+        let area = &doc.levels[0].smoke.as_ref().unwrap().area;
+        let mut stroke = Stroke::begin(area, CELL, mode);
+        for step in 0..4 {
+            let (from, to) = (Vec2::from(from) * CELL, Vec2::from(to) * CELL);
+            let part = |t: f32| from.lerp(to, t / 4.0);
+            let area = &mut doc.levels[0].smoke.as_mut().unwrap().area;
+            stroke.paint(area, part(step as f32), part(step as f32 + 1.0), &brush);
+            gpu.time_rebuilds(&doc, 0, &assets, 1);
+        }
+        check(&mut gpu, &doc, &format!("stroke {i}"));
+    }
+    doc.levels[0].smoke = began;
+    gpu.time_rebuilds(&doc, 0, &assets, 1);
+    check(&mut gpu, &doc, "undone");
+}

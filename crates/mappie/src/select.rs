@@ -27,7 +27,9 @@ use mappie_render::mesh::{PATH_SUBDIVISIONS, path_centerline};
 use crate::brush::Painted;
 use crate::pick::{self, Filter, Quad, Shape, Sprites};
 use crate::theme;
+use crate::tools::ToolState;
 use crate::viewport::View;
+use mappie_assets::AssetLibrary;
 
 pub type Selection = BTreeSet<ElementRef>;
 
@@ -485,6 +487,28 @@ impl Default for SelectTool {
     }
 }
 
+impl ToolState for SelectTool {
+    /// A drag moves, turns or resizes things as it goes.
+    fn is_changing_map(&self) -> bool {
+        self.is_busy()
+    }
+
+    /// A drag is put back with [`SelectTool::cancel`], which needs the map.
+    fn cancel_drawing(&mut self) {}
+
+    /// Drops whatever it's partway through without putting anything back:
+    /// its drag holds places in the level that was showing.
+    fn forget_level(&mut self) {
+        self.gesture = None;
+        self.points = None;
+        self.point = None;
+        self.hovered = None;
+    }
+
+    /// It places nothing of its own.
+    fn assets_changed(&mut self, _: &AssetLibrary) {}
+}
+
 impl SelectTool {
     pub fn is_busy(&self) -> bool {
         self.gesture.is_some()
@@ -493,15 +517,6 @@ impl SelectTool {
     /// The element whose points are being edited.
     pub fn editing_points(&self) -> Option<ElementRef> {
         self.points
-    }
-
-    /// Drops whatever it's partway through without putting anything back,
-    /// for when the map it was working on is replaced by another.
-    pub fn forget(&mut self) {
-        self.gesture = None;
-        self.points = None;
-        self.point = None;
-        self.hovered = None;
     }
 
     /// Starts or stops editing `r`'s points.

@@ -1,10 +1,10 @@
 //! Smoke on the GPU: how much is painted where, as a texture, and the
 //! smoke's settings for `smoke.wgsl`.
 
-use mappie_doc::area::Mask;
+use mappie_doc::area::Difference;
 use mappie_doc::{Smoke, smoke};
 
-use crate::water::{distance_texture, f16_bits, painted_group};
+use crate::water::{distance_texture, f16_bits, painted_group, write_distances};
 
 /// How many times longer than wide the longest streaks are.
 const LONGEST: f32 = 6.0;
@@ -67,10 +67,21 @@ impl SmokeGpu {
         smoke: &Smoke,
         last: Option<SmokeGpu>,
     ) -> Self {
-        let painted = last
-            .filter(|l| l.smoke.edge == smoke.edge && l.smoke.area == smoke.area)
-            .map(|l| l.painted)
-            .unwrap_or_else(|| painted(device, queue, &smoke.area, smoke.edge));
+        // A stroke changes the paint only where it is, so only what of
+        // the blur it could have altered is worked out again.
+        let kept = last.filter(|l| l.smoke.edge == smoke.edge).and_then(|l| {
+            match smoke.area.difference(&l.smoke.area) {
+                Difference::None => Some(l.painted),
+                Difference::Within(changed) => {
+                    let (region, near) = smoke.area.blurred_near(edge(smoke), changed);
+                    let near: Vec<u16> = near.into_iter().map(f16_bits).collect();
+                    write_distances(queue, &l.painted, region, &near);
+                    Some(l.painted)
+                }
+                Difference::Everywhere => None,
+            }
+        });
+        let painted = kept.unwrap_or_else(|| painted(device, queue, smoke));
         let bind_group = painted_group(
             device,
             layout,
@@ -87,16 +98,18 @@ impl SmokeGpu {
     }
 }
 
-/// How much is painted in `area`, 0..1, fading out over `edge` cells.
-fn painted(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    area: &Mask,
-    edge: f32,
-) -> wgpu::TextureView {
-    let edge = edge.clamp(0.0, smoke::MAX_EDGE) * area.samples_per_cell as f32;
+/// How wide the fade at the edge of `smoke`'s paint is, in samples.
+fn edge(smoke: &Smoke) -> f32 {
+    smoke.edge.clamp(0.0, smoke::MAX_EDGE) * smoke.area.samples_per_cell as f32
+}
+
+/// How much of `smoke` is painted where, 0..1, fading out at its edge.
+fn painted(device: &wgpu::Device, queue: &wgpu::Queue, smoke: &Smoke) -> wgpu::TextureView {
+    let area = &smoke.area;
     // Half floats, as 256 levels would show as bands in a wide, dark fade.
-    let amounts: Vec<u16> = area.blurred(edge).into_iter().map(f16_bits).collect();
+    let amounts: Vec<u16> = (area.blurred(edge(smoke)).into_iter())
+        .map(f16_bits)
+        .collect();
     let size = glam::UVec2::new(area.width, area.height).max(glam::UVec2::ONE);
     distance_texture(device, queue, size, &amounts)
 }

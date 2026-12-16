@@ -13,7 +13,9 @@ use mappie_doc::{Color, Grid, Water};
 use crate::brush::{self, AreaBrush, Job, Painted};
 use crate::select::{Changed, Target};
 use crate::theme::{self, icon};
+use crate::tools::ToolState;
 use crate::viewport::View;
+use mappie_assets::AssetLibrary;
 
 /// The ground the style swatches show water over.
 const SWATCH_GROUND: [f32; 3] = [0.77, 0.68, 0.48];
@@ -83,15 +85,28 @@ impl Default for WaterTool {
     }
 }
 
+impl ToolState for WaterTool {
+    /// A stroke paints as it goes.
+    fn is_changing_map(&self) -> bool {
+        self.is_busy()
+    }
+
+    fn cancel_drawing(&mut self) {
+        self.brush.cancel_shape();
+    }
+
+    fn forget_level(&mut self) {
+        self.brush.forget();
+    }
+
+    /// Its looks are Mappie's own.
+    fn assets_changed(&mut self, _: &AssetLibrary) {}
+}
+
 impl WaterTool {
     /// A stroke is being painted.
     pub fn is_busy(&self) -> bool {
         self.brush.is_busy()
-    }
-
-    /// Forgets what's in progress, because the map it was on has gone.
-    pub fn cancel(&mut self) {
-        self.brush.cancel();
     }
 
     /// The ready-made looks. Choosing one changes the level's water, if it

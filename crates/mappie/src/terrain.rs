@@ -10,6 +10,7 @@ use crate::objects::{AssetBrowser, Catalog};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 use crate::{browser, inspector};
 
@@ -84,20 +85,27 @@ impl Default for TerrainTool {
     }
 }
 
+impl ToolState for TerrainTool {
+    /// A stroke paints the ground as it goes.
+    fn is_changing_map(&self) -> bool {
+        self.is_busy()
+    }
+
+    fn cancel_drawing(&mut self) {}
+
+    fn forget_level(&mut self) {
+        self.stroke = None;
+    }
+
+    fn assets_changed(&mut self, _: &AssetLibrary) {
+        self.browser.forget_results();
+    }
+}
+
 impl TerrainTool {
     /// Whether a stroke is being painted.
     pub fn is_busy(&self) -> bool {
         self.stroke.is_some()
-    }
-
-    /// The asset packs changed.
-    pub fn assets_changed(&mut self) {
-        self.browser.forget_results();
-    }
-
-    /// Forgets the stroke, because the map it was on has gone.
-    pub fn forget(&mut self) {
-        self.stroke = None;
     }
 
     /// The layers being painted with and the textures to give them.

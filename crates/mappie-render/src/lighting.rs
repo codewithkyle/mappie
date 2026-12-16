@@ -32,6 +32,9 @@ const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// ([`LightGrid`]-sized, `LIGHT_FORMAT`) and its occluder mask.
 pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const ALBEDO_FORMAT: wgpu::TextureFormat = LIGHT_FORMAT;
+/// Format of how much of the sun reaches each texel (light_sun.wgsl): as
+/// exact as it's worked out, so keeping it changes nothing in the picture.
+const REACH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 /// Format of [`OverheadMap`]s. Two channels would do, but the passes that
 /// make mips write this one.
 pub const OVERHEAD_FORMAT: wgpu::TextureFormat = LIGHT_FORMAT;
@@ -226,11 +229,21 @@ fn one_way_segments(level: &Level, texel: f32) -> Vec<GpuOneWay> {
 #[derive(Clone, Copy)]
 pub(crate) enum Res {
     Uniform,
-    Storage { read_only: bool },
+    Storage {
+        read_only: bool,
+    },
     Texture,
     TextureArray,
     Sampler,
     StorageTexture,
+    /// A texture that's only loaded from, never sampled: [`REACH_FORMAT`]
+    /// can't be.
+    Loaded,
+    /// A [`REACH_FORMAT`] texture to write.
+    Reach,
+    /// Nothing: a binding the shader's source has that this pass doesn't
+    /// use. Passes with any are bound with [`Pass::bind_at`].
+    Unused,
 }
 
 pub(crate) struct Pass {
@@ -246,9 +259,15 @@ impl Pass {
         resources: &[Res],
         entry_points: &[&str],
     ) -> Self {
+        let storage = |format| wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        };
         let entries: Vec<wgpu::BindGroupLayoutEntry> = resources
             .iter()
             .enumerate()
+            .filter(|(_, r)| !matches!(r, Res::Unused))
             .map(|(i, r)| wgpu::BindGroupLayoutEntry {
                 binding: i as u32,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -273,11 +292,14 @@ impl Pass {
                         multisampled: false,
                     },
                     Res::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    Res::StorageTexture => wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: LIGHT_FORMAT,
+                    Res::StorageTexture => storage(LIGHT_FORMAT),
+                    Res::Reach => storage(REACH_FORMAT),
+                    Res::Loaded => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
+                    Res::Unused => unreachable!("left out above"),
                 },
                 count: None,
             })
@@ -316,11 +338,21 @@ impl Pass {
         device: &wgpu::Device,
         resources: &[wgpu::BindingResource],
     ) -> wgpu::BindGroup {
+        let numbered: Vec<_> = (0..).zip(resources.iter().cloned()).collect();
+        self.bind_at(device, &numbered)
+    }
+
+    /// [`Pass::bind`] for a pass that leaves some bindings out
+    /// ([`Res::Unused`]): each resource with its binding.
+    pub(crate) fn bind_at(
+        &self,
+        device: &wgpu::Device,
+        resources: &[(u32, wgpu::BindingResource)],
+    ) -> wgpu::BindGroup {
         let entries: Vec<wgpu::BindGroupEntry> = resources
             .iter()
-            .enumerate()
-            .map(|(i, r)| wgpu::BindGroupEntry {
-                binding: i as u32,
+            .map(|(binding, r)| wgpu::BindGroupEntry {
+                binding: *binding,
                 resource: r.clone(),
             })
             .collect();
@@ -333,7 +365,7 @@ impl Pass {
 }
 
 /// Every lighting shader, with the sources they're assembled from.
-pub(crate) fn shader_sources() -> [(&'static str, String); 10] {
+pub(crate) fn shader_sources() -> [(&'static str, String); 11] {
     let common = include_str!("shaders/light_common.wgsl");
     let trace = include_str!("shaders/light_trace.wgsl");
     let one_way = include_str!("shaders/light_one_way.wgsl");
@@ -351,6 +383,13 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 10] {
             format!(
                 "{common}\n{trace}\n{overhead}\n{}",
                 include_str!("shaders/light_sky.wgsl")
+            ),
+        ),
+        (
+            "light_sun",
+            format!(
+                "{common}\n{trace}\n{one_way}\n{reach}\n{}",
+                include_str!("shaders/light_sun.wgsl")
             ),
         ),
         (
@@ -426,6 +465,7 @@ pub struct LightBaker {
     sdf: Pass,
     sky_heights: Pass,
     sky: Pass,
+    sun: Pass,
     direct: Pass,
     water: Pass,
     emit: Pass,
@@ -445,6 +485,80 @@ pub struct LightBaker {
     /// How open the sky is, from the last bake that had sky light: it only
     /// changes with what blocks light, not with lights or the sun.
     sky_cache: Option<(SkyKey, wgpu::Texture)>,
+    /// Stands in for the sun's reach when there's no sun; it's never read.
+    no_sun: wgpu::TextureView,
+    /// How much of the sun reaches each texel, from the last bake that had
+    /// a sun: finding out is most of what a sun under roofs and upper
+    /// floors costs, and moving a light or recolouring the sun changes
+    /// none of it.
+    sun_cache: Option<(SunKey, wgpu::Texture)>,
+}
+
+/// What how much of the sun reaches each texel depends on.
+#[derive(Debug, Clone, PartialEq)]
+struct SunKey {
+    /// The `geometry` passed to [`LightBaker::bake`]: the occluder mask
+    /// and what's overhead.
+    geometry: u64,
+    /// Whether there was an [`OverheadMap`].
+    overhead: bool,
+    /// [`GridUniform`] as light_sun.wgsl gets it, byte for byte, but for
+    /// what [`SunKey::new`] leaves out.
+    grid: Vec<u8>,
+    one_way: Vec<GpuOneWay>,
+}
+
+impl SunKey {
+    /// Everything in `grid` counts unless it's named here as something the
+    /// sun's reach doesn't read (`sun_visibility` in light_reach.wgsl and
+    /// what it calls), so a setting added later is taken to matter until
+    /// it's known not to.
+    fn new(geometry: u64, overhead: bool, grid: &GridUniform, one_way: &[GpuOneWay]) -> Self {
+        let read = GridUniform {
+            // Lights and what they bounce off.
+            light_count: 0,
+            ambient: [0.0; 3],
+            extinction: 0.0,
+            bounce: 0.0,
+            cascade_count: 0,
+            // Which pass of several, where there are several.
+            pass_arg: 0,
+            // How bright the sun and the sky are, and the clouds: all
+            // multiplied in afterwards (light_direct.wgsl).
+            sun_color: [0.0; 3],
+            sky_on: 0,
+            sky_color: [0.0; 3],
+            clouds: [0.0; 4],
+            cloud_offset: [0.0; 4],
+            cloud_seed: [0; 4],
+            ..*grid
+        };
+        Self {
+            geometry,
+            overhead,
+            grid: bytemuck::bytes_of(&read).to_vec(),
+            one_way: one_way.to_vec(),
+        }
+    }
+}
+
+/// A texture for how much of the sun reaches each texel of a grid `size`
+/// across.
+fn reach_texture(device: &wgpu::Device, size: UVec2) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sun's reach"),
+        size: wgpu::Extent3d {
+            width: size.x,
+            height: size.y,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: REACH_FORMAT,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
 }
 
 /// What how open the sky is depends on.
@@ -519,6 +633,7 @@ impl LightBaker {
         let [
             sdf,
             sky,
+            sun,
             direct,
             water,
             emit,
@@ -552,6 +667,16 @@ impl LightBaker {
                 &[Uniform, ro, Texture, StorageTexture, Texture],
                 &["main"],
             ),
+            // The bindings of light_reach.wgsl, less those for lights.
+            sun: Pass::new(
+                device,
+                sun.0,
+                &sun.1,
+                &[
+                    Uniform, ro, Unused, Unused, Unused, Reach, Unused, ro, Texture, Texture,
+                ],
+                &["main"],
+            ),
             direct: Pass::new(
                 device,
                 direct.0,
@@ -568,6 +693,7 @@ impl LightBaker {
                     Texture,
                     Texture,
                     Texture,
+                    Loaded,
                 ],
                 &["main"],
             ),
@@ -662,9 +788,11 @@ impl LightBaker {
             }),
             nothing_overhead: OverheadMap::texture_of(device, UVec2::ONE, 1)
                 .create_view(&Default::default()),
+            no_sun: reach_texture(device, UVec2::ONE).create_view(&Default::default()),
             cookies: HashMap::new(),
             cookie_array: None,
             sky_cache: None,
+            sun_cache: None,
         }
     }
 
@@ -1127,6 +1255,36 @@ impl LightBaker {
             self.sky_cache = Some((sky_key, sky_open.clone()));
         }
 
+        // How much of the sun gets to each texel: as last time, unless
+        // something it depends on changed.
+        let sun_reach = if base.sun_on == 0 {
+            self.no_sun.clone()
+        } else {
+            let key = SunKey::new(geometry, overhead.is_some(), &base, &one_way);
+            let kept = (self.sun_cache.take()).filter(|(last, _)| *last == key);
+            let (key, reach) = kept.unwrap_or_else(|| {
+                let reach = reach_texture(device, size);
+                pass.set_pipeline(&self.sun.pipelines[0]);
+                let group = self.sun.bind_at(
+                    device,
+                    &[
+                        (0, u.as_entire_binding()),
+                        (1, sdf.as_entire_binding()),
+                        (5, wgpu::BindingResource::TextureView(&view(&reach))),
+                        (7, one_way_buf.as_entire_binding()),
+                        (8, wgpu::BindingResource::TextureView(mask)),
+                        (9, wgpu::BindingResource::TextureView(&overhead_view)),
+                    ],
+                );
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(gx, gy, gz);
+                (key, reach)
+            });
+            let reach_view = view(&reach);
+            self.sun_cache = Some((key, reach));
+            reach_view
+        };
+
         // Direct light.
         let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lights"),
@@ -1152,6 +1310,7 @@ impl LightBaker {
                     wgpu::BindingResource::TextureView(mask),
                     wgpu::BindingResource::TextureView(&overhead_view),
                     wgpu::BindingResource::TextureView(&view(&sky_open)),
+                    wgpu::BindingResource::TextureView(&sun_reach),
                 ],
             ),
             &[],

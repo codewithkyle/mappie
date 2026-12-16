@@ -11,6 +11,7 @@ use crate::room::{Asset, picker};
 use crate::select::{Changed, Target};
 use crate::theme;
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 pub struct WallTool {
@@ -32,20 +33,29 @@ impl Default for WallTool {
     }
 }
 
-impl WallTool {
-    pub fn is_drawing(&self) -> bool {
-        self.line.is_drawing()
+impl ToolState for WallTool {
+    /// The wall is in the map only once it's finished.
+    fn is_changing_map(&self) -> bool {
+        false
     }
 
-    pub fn cancel(&mut self) {
+    fn cancel_drawing(&mut self) {
         self.line.cancel();
     }
 
-    /// The asset packs changed; a default replaces anything that's gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+    fn forget_level(&mut self) {}
+
+    /// A default replaces anything that's gone.
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
         if !assets.contains(&self.texture) {
             self.texture.clear();
         }
+    }
+}
+
+impl WallTool {
+    pub fn is_drawing(&self) -> bool {
+        self.line.is_drawing()
     }
 
     /// Picks what to build with when nothing's chosen yet: more of the

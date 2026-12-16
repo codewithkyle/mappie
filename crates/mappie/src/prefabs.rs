@@ -23,6 +23,7 @@ use crate::place::Placer;
 use crate::select::{Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::Thumbnails;
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 /// Prefab pictures are at most this many pixels a side.
@@ -345,6 +346,20 @@ pub struct PrefabTool {
     question: Option<Question>,
     /// The folder last saved into, offered next time.
     pub last_folder: String,
+}
+
+impl ToolState for PrefabTool {
+    /// A click puts a prefab down, whole.
+    fn is_changing_map(&self) -> bool {
+        false
+    }
+
+    fn cancel_drawing(&mut self) {}
+
+    fn forget_level(&mut self) {}
+
+    /// Prefabs are kept in their own folder, not in the packs.
+    fn assets_changed(&mut self, _: &AssetLibrary) {}
 }
 
 impl PrefabTool {

@@ -18,6 +18,7 @@ use crate::polygon::Polygon;
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 const CUT: Color32 = Color32::from_rgb(255, 96, 80);
@@ -108,6 +109,28 @@ impl Default for RoomTool {
     }
 }
 
+impl ToolState for RoomTool {
+    /// The room is in the map only once it's finished.
+    fn is_changing_map(&self) -> bool {
+        false
+    }
+
+    fn cancel_drawing(&mut self) {
+        self.shape.cancel();
+    }
+
+    fn forget_level(&mut self) {}
+
+    /// Defaults replace anything that's gone.
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
+        for path in [&mut self.tileset, &mut self.wall] {
+            if !assets.contains(path) {
+                path.clear();
+            }
+        }
+    }
+}
+
 impl RoomTool {
     #[cfg(test)]
     pub fn set_queries(&mut self, tileset: &str, wall: &str) {
@@ -118,19 +141,6 @@ impl RoomTool {
     /// A room is being drawn.
     pub fn is_busy(&self) -> bool {
         self.shape.is_busy()
-    }
-
-    pub fn cancel(&mut self) {
-        self.shape.cancel();
-    }
-
-    /// The asset packs changed; defaults replace anything that's gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
-        for path in [&mut self.tileset, &mut self.wall] {
-            if !assets.contains(path) {
-                path.clear();
-            }
-        }
     }
 
     /// Picks what to build with when nothing's chosen yet: more of the

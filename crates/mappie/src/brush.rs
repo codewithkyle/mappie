@@ -229,7 +229,7 @@ impl<T: Painted> AreaBrush<T> {
     }
 
     /// Forgets what's in progress, because the map it was on has gone.
-    pub fn cancel(&mut self) {
+    pub fn forget(&mut self) {
         self.painting = None;
         self.shape.cancel();
     }

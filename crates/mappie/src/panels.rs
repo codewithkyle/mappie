@@ -9,7 +9,7 @@ use mappie_doc::arrange::{self, Arrange};
 use mappie_doc::edit::{Element, History, Kind};
 use mappie_doc::{AssetPath, Color, Document};
 
-use crate::app::{App, Pending, TOOLS, Tool};
+use crate::app::{App, Pending, Tool};
 use crate::browser;
 use crate::inspector;
 use crate::place::PasteMode;
@@ -355,14 +355,15 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.add_space(2.0);
-                for tool in TOOLS {
-                    let tip = format!("{}  ({})\n{}", tool.name, tool.key, tool.about);
-                    let on = self.tool == tool.tool;
-                    if theme::rail_button(ui, RAIL_TILE, tool.glyph, tool.name, on)
+                for &tool in Tool::ALL {
+                    let info = tool.info();
+                    let tip = format!("{}  ({})\n{}", info.name, info.key, info.about);
+                    let on = self.tool == tool;
+                    if theme::rail_button(ui, RAIL_TILE, info.glyph, info.name, on)
                         .on_hover_text(tip)
                         .clicked()
                     {
-                        self.set_tool(tool.tool);
+                        self.set_tool(tool);
                     }
                 }
             });

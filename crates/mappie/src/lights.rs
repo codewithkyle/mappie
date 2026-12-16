@@ -11,6 +11,7 @@ use crate::objects::{AssetBrowser, Catalog};
 use crate::select::{self, ACCENT, Changed, LIGHT_ICON_RADIUS, Target};
 use crate::theme;
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 /// Built into Dungeondraft, so it's always there to start with.
@@ -56,9 +57,19 @@ impl Default for LightTool {
     }
 }
 
-impl LightTool {
-    /// The asset packs changed; what was chosen may be gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
+impl ToolState for LightTool {
+    /// A drag only sets how far the next light will reach.
+    fn is_changing_map(&self) -> bool {
+        false
+    }
+
+    fn cancel_drawing(&mut self) {
+        self.drag = None;
+    }
+
+    fn forget_level(&mut self) {}
+
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
         self.browser.forget_results();
         if !self.chosen.as_ref().is_some_and(|p| assets.contains(p)) {
             self.chosen = assets
@@ -66,11 +77,9 @@ impl LightTool {
                 .then(|| DEFAULT_TEXTURE.to_owned());
         }
     }
+}
 
-    pub fn cancel(&mut self) {
-        self.drag = None;
-    }
-
+impl LightTool {
     /// The light shapes to choose from.
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
         self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
@@ -147,7 +156,7 @@ impl LightTool {
         if !panning && !ui.ctx().egui_wants_keyboard_input() {
             let key = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
             if self.drag.is_some() && key(Modifiers::NONE, Key::Escape) {
-                self.cancel();
+                self.cancel_drawing();
             }
             if key(Modifiers::SHIFT, Key::R) {
                 self.turn(-std::f32::consts::FRAC_PI_2);

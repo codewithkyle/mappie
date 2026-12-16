@@ -15,7 +15,9 @@ use crate::line;
 use crate::polygon::Polygon;
 use crate::select::{Changed, Target};
 use crate::theme;
+use crate::tools::ToolState;
 use crate::viewport::View;
+use mappie_assets::AssetLibrary;
 
 /// What's drawn for a roof and for an opening.
 const ROOF: Color32 = Color32::from_rgb(255, 176, 72);
@@ -180,19 +182,29 @@ pub(crate) fn height_ui(
     inspector::height_row(ui, id, current, usable, wall_height, label, &about, off)
 }
 
+impl ToolState for RoofTool {
+    /// The roof is in the map only once it's finished.
+    fn is_changing_map(&self) -> bool {
+        false
+    }
+
+    fn cancel_drawing(&mut self) {
+        self.shape.cancel();
+    }
+
+    /// What's covered was worked out for the level that was showing.
+    fn forget_level(&mut self) {
+        self.covered = None;
+    }
+
+    /// Roofs have no art.
+    fn assets_changed(&mut self, _: &AssetLibrary) {}
+}
+
 impl RoofTool {
     /// A shape is being drawn.
     pub fn is_busy(&self) -> bool {
         self.shape.is_busy()
-    }
-
-    pub fn cancel(&mut self) {
-        self.shape.cancel();
-    }
-
-    /// Another level is showing, or this one was loaded again.
-    pub fn forget(&mut self) {
-        self.covered = None;
     }
 
     pub fn options_ui(&mut self, ui: &mut egui::Ui, wall_height: f32, level: &Level) {

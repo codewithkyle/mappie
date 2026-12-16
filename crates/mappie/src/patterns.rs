@@ -19,6 +19,7 @@ use crate::room::{Asset, picker};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme;
 use crate::thumbs::{Form, Thumbnails};
+use crate::tools::ToolState;
 use crate::viewport::View;
 
 pub struct PatternTool {
@@ -43,6 +44,25 @@ impl Default for PatternTool {
     }
 }
 
+impl ToolState for PatternTool {
+    /// The shape is in the map only once it's finished.
+    fn is_changing_map(&self) -> bool {
+        false
+    }
+
+    fn cancel_drawing(&mut self) {
+        self.shape.cancel();
+    }
+
+    fn forget_level(&mut self) {}
+
+    fn assets_changed(&mut self, assets: &AssetLibrary) {
+        if !assets.contains(&self.tileset) {
+            self.tileset.clear();
+        }
+    }
+}
+
 impl PatternTool {
     #[cfg(test)]
     pub fn set_query(&mut self, query: &str) {
@@ -52,17 +72,6 @@ impl PatternTool {
     /// A shape is being drawn.
     pub fn is_busy(&self) -> bool {
         self.shape.is_busy()
-    }
-
-    pub fn cancel(&mut self) {
-        self.shape.cancel();
-    }
-
-    /// The asset packs changed; what was chosen may be gone.
-    pub fn assets_changed(&mut self, assets: &AssetLibrary) {
-        if !assets.contains(&self.tileset) {
-            self.tileset.clear();
-        }
     }
 
     /// Picks art when none is chosen yet: the level's last pattern's, if

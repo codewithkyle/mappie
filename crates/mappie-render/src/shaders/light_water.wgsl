@@ -60,6 +60,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             if grid.sun_on == 0u {
                 break;
             }
+            // Its own, not what light_sun.wgsl keeps: that's for the
+            // middles of texels, and these are their corners. It's only
+            // worked out over water.
             c = grid.sun_color * (sun_visibility(p, MAX_SKIP) * cloud_light(p));
             l_dir = normalize(vec3(grid.sun_dir, grid.sun_slope));
         } else {

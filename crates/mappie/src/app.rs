@@ -37,8 +37,9 @@ use crate::select::{Changed, SelectTool, Selection, Target};
 use crate::settings::{self, Settings};
 use crate::smoke::SmokeTool;
 use crate::terrain::TerrainTool;
-use crate::theme::{self, icon};
+use crate::theme;
 use crate::thumbs::Thumbnails;
+pub(crate) use crate::tools::Tool;
 use crate::viewport::Viewport;
 use crate::walls::WallTool;
 use crate::water::WaterTool;
@@ -201,152 +202,6 @@ impl OpenDoc {
             .as_deref()
             .and_then(Path::file_stem)
             .map_or_else(|| UNTITLED.to_owned(), |s| s.to_string_lossy().into_owned())
-    }
-}
-
-/// What the primary button does on the map.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tool {
-    Select,
-    Room,
-    Pattern,
-    Wall,
-    Door,
-    Path,
-    Object,
-    Light,
-    Terrain,
-    Cave,
-    Water,
-    Roof,
-    Smoke,
-    Prefab,
-}
-
-/// A tool as the rail and shortcuts offer it.
-pub(crate) struct ToolInfo {
-    pub tool: Tool,
-    pub name: &'static str,
-    pub key: &'static str,
-    pub glyph: &'static str,
-    pub about: &'static str,
-}
-
-const fn info(
-    tool: Tool,
-    name: &'static str,
-    key: &'static str,
-    glyph: &'static str,
-    about: &'static str,
-) -> ToolInfo {
-    ToolInfo {
-        tool,
-        name,
-        key,
-        glyph,
-        about,
-    }
-}
-
-pub(crate) const TOOLS: [ToolInfo; 14] = [
-    info(
-        Tool::Select,
-        "Select",
-        "V",
-        icon::CURSOR,
-        "Select, move and change what's on the map",
-    ),
-    info(
-        Tool::Room,
-        "Room",
-        "B",
-        icon::HOUSE_LINE,
-        "Draw rooms with floors and walls",
-    ),
-    info(
-        Tool::Pattern,
-        "Pattern",
-        "A",
-        icon::CHECKERBOARD,
-        "Fill any shape with floor tiles, apart from rooms",
-    ),
-    info(
-        Tool::Wall,
-        "Wall",
-        "W",
-        icon::WALL,
-        "Draw walls that aren't part of a room",
-    ),
-    info(
-        Tool::Door,
-        "Portal",
-        "D",
-        icon::DOOR,
-        "Set doors and windows into walls",
-    ),
-    info(
-        Tool::Path,
-        "Path",
-        "P",
-        icon::PATH,
-        "Draw cliffs, fences, roads and more along a line",
-    ),
-    info(
-        Tool::Object,
-        "Object",
-        "O",
-        icon::ARMCHAIR,
-        "Place and scatter objects",
-    ),
-    info(
-        Tool::Prefab,
-        "Prefab",
-        "K",
-        icon::PUZZLE_PIECE,
-        "Place pieces saved from maps: furnished rooms, campfires, anything",
-    ),
-    info(Tool::Light, "Light", "L", icon::LIGHTBULB, "Place lights"),
-    info(
-        Tool::Terrain,
-        "Terrain",
-        "T",
-        icon::PAINT_BRUSH,
-        "Paint the ground",
-    ),
-    info(
-        Tool::Cave,
-        "Cave",
-        "C",
-        icon::MOUNTAINS,
-        "Paint caves: a floor with rock walls along its edge",
-    ),
-    info(
-        Tool::Water,
-        "Water",
-        "H",
-        icon::WAVES,
-        "Paint water: deep in the middle, shallow at the shore",
-    ),
-    info(
-        Tool::Roof,
-        "Roof",
-        "U",
-        icon::UMBRELLA_SIMPLE,
-        "Cover a porch from the sun and sky, or cut a skylight into a roof",
-    ),
-    info(
-        Tool::Smoke,
-        "Smoke",
-        "S",
-        icon::CLOUD_FOG,
-        "Paint smoke, fog, haze or dust, or cover the whole map in it",
-    ),
-];
-
-impl Tool {
-    /// Whether the tool places things chosen from the asset column.
-    fn has_assets(self) -> bool {
-        !matches!(self, Tool::Select | Tool::Roof)
     }
 }
 
@@ -603,29 +458,10 @@ impl App {
         }
     }
 
-    /// Abandons whatever a drawing tool is partway through: a shape with
-    /// some of its corners placed, a drag that's begun. Left alone, it
-    /// would finish itself the next time its tool is used.
-    pub(crate) fn cancel_drawing(&mut self) {
-        self.room.cancel();
-        self.walls.cancel();
-        self.paths.cancel();
-        self.patterns.cancel();
-        self.lights.cancel();
-        self.caves.cancel();
-        self.water.cancel();
-        self.smoke.cancel();
-        self.roofs.cancel();
-    }
-
     pub(crate) fn load_level(&mut self, index: usize) {
-        self.cancel_drawing();
-        self.terrain.forget();
-        self.objects.forget();
-        self.roofs.forget();
+        // Their drags and strokes hold places in the level that was showing.
+        self.forget_level();
         self.renaming = None;
-        // Its drag holds places in the level that was showing.
-        self.select.forget();
         let Some(open) = &mut self.doc else { return };
         if index != self.level {
             open.selection.clear();
@@ -810,17 +646,6 @@ impl App {
                 .filter(|&r| level.element(r).is_some())
                 .collect();
         }
-    }
-
-    /// A tool is partway through something that undo or switching tools
-    /// would disturb.
-    pub(crate) fn is_busy(&self) -> bool {
-        self.select.is_busy()
-            || self.terrain.is_busy()
-            || self.caves.is_busy()
-            || self.water.is_busy()
-            || self.smoke.is_busy()
-            || self.objects.is_busy()
     }
 
     /// A dialog is waiting for an answer, so the map shouldn't react.
@@ -1243,15 +1068,7 @@ impl App {
         // Still working from the old packs, if it's not done.
         self.catalog_job = None;
         self.set_catalogs(catalogs);
-        self.room.assets_changed(&self.assets);
-        self.walls.assets_changed(&self.assets);
-        self.paths.assets_changed(&self.assets);
-        self.patterns.assets_changed(&self.assets);
-        self.objects.assets_changed(&self.assets);
-        self.doors.assets_changed(&self.assets);
-        self.lights.assets_changed(&self.assets);
-        self.terrain.assets_changed();
-        self.caves.assets_changed(&self.assets);
+        self.tools_assets_changed();
         self.thumb_renderer = None;
         {
             let mut renderer = self.render_state.renderer.write();
@@ -1312,7 +1129,7 @@ impl eframe::App for App {
                 .resizable(false)
                 .exact_size(panels::RAIL_WIDTH)
                 .show(ui, |ui| self.tool_rail(ui));
-            if self.tool.has_assets() {
+            if self.tool.info().assets {
                 egui::Panel::left("assets")
                     .resizable(true)
                     .default_size(292.0)
@@ -1609,11 +1426,11 @@ impl App {
         if key(Modifiers::NONE, Key::G) {
             self.view.show_grid ^= true;
         }
-        for tool in TOOLS {
-            if let Some(k) = Key::from_name(tool.key)
+        for &tool in Tool::ALL {
+            if let Some(k) = Key::from_name(tool.info().key)
                 && key(Modifiers::NONE, k)
             {
-                self.set_tool(tool.tool);
+                self.set_tool(tool);
             }
         }
     }

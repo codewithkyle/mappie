@@ -518,3 +518,119 @@ fn foam_and_rings_follow_the_water_and_its_settings() {
     doc.levels[0].water = None;
     assert_eq!(change(&doc, "standing-nowhere"), 0.0);
 }
+
+/// The most any channel of any pixel differs between two pictures.
+fn worst_difference(a: &RgbaImage, b: &RgbaImage) -> u8 {
+    assert_eq!(a.dimensions(), b.dimensions());
+    let channels = a.as_raw().iter().zip(b.as_raw());
+    channels.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
+#[test]
+fn strokes_redo_the_shore_only_near_them_and_look_no_different() {
+    use mappie_doc::area::{Stroke, StrokeMode};
+    use mappie_doc::terrain::Brush;
+    let (Some(mut gpu), Some(mut fresh)) = (gpu(), gpu()) else {
+        return;
+    };
+    let assets = AssetLibrary::new();
+    // Big enough that most of it is far from any one stroke.
+    let mut doc = Document::new(96, 60);
+    let size = doc.grid.world_size();
+    let level = &mut doc.levels[0];
+    level.tiles.push(Tiles {
+        id: 1,
+        outline: vec![
+            Vec2::ZERO,
+            Vec2::new(size.x, 0.0),
+            size,
+            Vec2::new(0.0, size.y),
+        ],
+        holes: Vec::new(),
+        tileset: "mappie:white".to_owned(),
+        color: GROUND,
+        origin: Vec2::ZERO,
+        rotation: 0.0,
+        wall: None,
+    });
+    let mut water = Water::new(&doc.grid);
+    let pond = vec![
+        cells(30.0, 20.0),
+        cells(60.0, 20.0),
+        cells(60.0, 40.0),
+        cells(30.0, 40.0),
+    ];
+    water.area.fill(&[pond], true, CELL);
+    level.water = Some(water);
+    level.lights.push(light(cells(50.0, 30.0), Color::WHITE));
+    doc.water_effects = WaterEffects {
+        refraction: 0.5,
+        caustics: 0.5,
+        glints: 0.5,
+        ..WaterEffects::default()
+    };
+    let camera = Camera {
+        center: size * 0.5,
+        zoom: 8.0 / CELL,
+    };
+    let px = (size * 8.0 / CELL).as_uvec2();
+    let unlit = ViewOptions {
+        show_grid: false,
+        show_lighting: false,
+        ..ViewOptions::default()
+    };
+    gpu.load_level(&doc, 0, &assets);
+    let began = doc.levels[0].water.clone();
+
+    // In the open, across the pond's edge, off the map's corner, and a
+    // puddle a long way from everything.
+    let strokes = [
+        (StrokeMode::Paint, (5.0, 5.0), (12.0, 9.0), 1.5),
+        (StrokeMode::Erase, (28.0, 30.0), (40.0, 30.0), 2.0),
+        (StrokeMode::Smooth, (60.0, 19.0), (60.0, 41.0), 3.0),
+        (StrokeMode::Paint, (94.0, 58.0), (99.0, 62.0), 2.5),
+        (StrokeMode::Paint, (80.0, 8.0), (80.2, 8.0), 0.6),
+    ];
+    for (i, (mode, from, to, radius)) in strokes.into_iter().enumerate() {
+        let area = &mut doc.levels[0].water.as_mut().unwrap().area;
+        let brush = Brush {
+            radius: radius * CELL,
+            strength: 1.0,
+            softness: 0.4,
+        };
+        let mut stroke = Stroke::begin(area, CELL, mode);
+        // In a few goes, each drawn, as the tool does.
+        for step in 0..4 {
+            let part = |t: f32| cells(from.0, from.1).lerp(cells(to.0, to.1), t / 4.0);
+            let area = &mut doc.levels[0].water.as_mut().unwrap().area;
+            stroke.paint(area, part(step as f32), part(step as f32 + 1.0), &brush);
+            gpu.time_rebuilds(&doc, 0, &assets, 1);
+        }
+        let drawn = gpu.render(&camera, px, &unlit);
+        fresh.load_level(&doc, 0, &assets);
+        let expected = fresh.render(&camera, px, &unlit);
+        assert_eq!(worst_difference(&drawn, &expected), 0, "stroke {i}");
+    }
+    // Light plays on it as on the same water loaded afresh.
+    let lit = ViewOptions {
+        show_lighting: true,
+        ..unlit
+    };
+    gpu.relight(&doc, 0, &assets);
+    fresh.relight(&doc, 0, &assets);
+    let (drawn, expected) = (
+        gpu.render(&camera, px, &lit),
+        fresh.render(&camera, px, &lit),
+    );
+    assert_eq!(worst_difference(&drawn, &expected), 0, "lit");
+
+    // Undoing all of it is a change like any other.
+    doc.levels[0].water = began;
+    gpu.time_rebuilds(&doc, 0, &assets, 1);
+    fresh.load_level(&doc, 0, &assets);
+    let (drawn, expected) = (
+        gpu.render(&camera, px, &unlit),
+        fresh.render(&camera, px, &unlit),
+    );
+    assert_eq!(worst_difference(&drawn, &expected), 0, "undone");
+}
