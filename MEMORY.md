@@ -514,6 +514,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - Space held on a focused row shows it rather than choosing it, as with cells (Enter chooses). Rows that can be dragged (terrain layers) have no close-up and keep Space.
    - **Tests:** `walls_and_paths_show_up_close`, `the_art_menu_shows_art_up_close` (shots peek-W / -P / peek-menu-*).
 
+60. **Ticket #17, turning art and roofs without gaps** (2026-12-16). Two things:
+   - **Turn art:** two buttons in Properties (counterclockwise, clockwise) for a selection that's all floors and patterns, one or many (`panels::turn_art_ui`, `Element::with_art_turned`, undo label "Turn artwork"). Turns `Pattern::transform.rotation` or `Tiles::rotation` by 90° about where the art's laid from, so it stays on the grid; the shape (`shape_rotation`, `points`) stays. No change to the file format. R still turns the whole thing.
+   - **The gaps:** all but 12 of FA's 238 roof patterns are one slope of a roof, solid to about 0.9 of their height and then ragged, see-through eaves. Repeated like a floor they had a gap every 3 to 5 cells. `textures::Eaves::of` finds such art when it's loaded (solid for at least ¾ from the top, then see-through in at least half the columns); of the FA packs' ~2,920 patterns and DD's own floors it matches exactly those 226 and 4 botanical garden metals. `mesh::slope` lays it with the eaves along the shape's lowest edge (whichever way "down" is turned) and copies overlapping up from there. Across the slope it's still laid from the origin. Courses join well but not perfectly: one can come out a little narrow every 4 cells.
+   - **Differs from DD on purpose:** imported DD maps with these patterns show no gaps either, and their eaves go to the shape's edge rather than where DD's tiling put them. Neither sample map has any.
+   - **Tests:** `a_slope_is_solid_down_to_its_eaves`, `a_roofs_eaves_are_at_its_low_edge_without_gaps`, `art_turns_without_its_shape`, UI `a_roofs_art_can_be_turned` (shots roof-turned / roof-turned-wrong).
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers

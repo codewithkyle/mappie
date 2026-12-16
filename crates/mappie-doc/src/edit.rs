@@ -176,6 +176,28 @@ impl Element {
         }
     }
 
+    /// A floor or pattern with its art turned a quarter clockwise, or back if
+    /// not `clockwise`, about where it's laid from. Its shape stays put.
+    /// `None` for anything else.
+    pub fn with_art_turned(&self, clockwise: bool) -> Option<Element> {
+        let mut e = self.clone();
+        let rotation = match &mut e {
+            Element::Tiles(t) => &mut t.rotation,
+            Element::Pattern(p) => &mut p.transform.rotation,
+            _ => return None,
+        };
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        let turned = (*rotation + if clockwise { FRAC_PI_2 } else { -FRAC_PI_2 }).rem_euclid(TAU);
+        // So that four turns are none, however the angles round.
+        let quarters = (turned / FRAC_PI_2).round();
+        *rotation = if (turned - quarters * FRAC_PI_2).abs() < 1e-4 {
+            quarters.rem_euclid(4.0) * FRAC_PI_2
+        } else {
+            turned
+        };
+        Some(e)
+    }
+
     /// The element moved as a rigid body by `s`. Scaling multiplies each
     /// element's own scale; a light's scale is its range. A wall's or tiled
     /// area's corners spread apart instead: tiles keep their size, and so
@@ -917,6 +939,37 @@ mod tests {
             kind: Kind::Object,
             id,
         }
+    }
+
+    #[test]
+    fn art_turns_without_its_shape() {
+        use std::f32::consts::FRAC_PI_2;
+        let pattern = Pattern {
+            id: 1,
+            transform: Transform {
+                position: Vec2::new(256.0, 512.0),
+                ..Default::default()
+            },
+            shape_rotation: 0.5,
+            points: vec![Vec2::ZERO, Vec2::new(300.0, 0.0), Vec2::new(0.0, 200.0)],
+            layer: 100,
+            color: crate::Color::WHITE,
+            outline: false,
+            texture: "roof".into(),
+            glow: None,
+        };
+        let start = Element::Pattern(pattern.clone());
+        let Some(Element::Pattern(turned)) = start.with_art_turned(true) else {
+            panic!("patterns turn");
+        };
+        assert_eq!(turned.transform.rotation, FRAC_PI_2);
+        assert_eq!(turned.outline(), pattern.outline());
+        // Back again, or on all the way round, is where it was.
+        let back = Element::Pattern(turned).with_art_turned(false);
+        assert_eq!(back.as_ref(), Some(&start));
+        let round = (0..4).fold(start.clone(), |e, _| e.with_art_turned(false).unwrap());
+        assert_eq!(round, start);
+        assert_eq!(Element::Object(object(1, 0.0)).with_art_turned(true), None);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use mappie_doc::{
 use mappie_assets::RecolorRule;
 
 use crate::path_shadows;
-use crate::textures::{EDGE_SHADE, TextureKind, WHITE, Wrap};
+use crate::textures::{EDGE_SHADE, Eaves, TextureKind, WHITE, Wrap};
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -149,18 +149,21 @@ pub fn build_level_with(
     texture_size: impl Fn(&str) -> Option<UVec2>,
     recolor_rule: impl Fn(&str) -> RecolorRule,
 ) -> SceneMesh {
-    let (mut under, over) = build_level_parts(level, cell, shadow, texture_size, recolor_rule);
+    let (mut under, over) =
+        build_level_parts(level, cell, shadow, texture_size, |_| None, recolor_rule);
     under.append(over);
     under
 }
 
 /// [`build_level_with`] in two parts, to draw water between them: the
-/// floors and layers up to "Below Water", then the rest.
+/// floors and layers up to "Below Water", then the rest. `eaves` gives where
+/// a texture ends, if it's a roof's slope.
 pub fn build_level_parts(
     level: &Level,
     cell: f32,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
+    eaves: impl Fn(&str) -> Option<Eaves>,
     recolor_rule: impl Fn(&str) -> RecolorRule,
 ) -> (SceneMesh, SceneMesh) {
     let mut items: Vec<Item> = Vec::new();
@@ -177,7 +180,7 @@ pub fn build_level_parts(
     let mut under = SceneMesh::default();
     // Tiles are painted straight onto the ground, under every layer.
     for t in &level.tiles {
-        tiles(&mut under, t, size(&t.tileset));
+        tiles(&mut under, t, size(&t.tileset), eaves(&t.tileset));
     }
     let mut over = SceneMesh::default();
     let mut shades = path_shadows::stacks(level, cell).into_iter().peekable();
@@ -194,7 +197,7 @@ pub fn build_level_parts(
         }
         let first = mesh.vertices.len();
         match item {
-            Item::Pattern(p) => pattern(mesh, p, size(&p.texture)),
+            Item::Pattern(p) => pattern(mesh, p, size(&p.texture), eaves(&p.texture)),
             Item::Path(p) => {
                 let shade = path_shadows::on_art(p, cell);
                 let kind = shade.map_or(TextureKind::Color, |_| TextureKind::ShadedPath);
@@ -893,6 +896,117 @@ fn filled(
     mesh.end();
 }
 
+/// [`filled`] with art that's chosen for a floor or pattern, which may be a
+/// roof's [`slope`].
+#[allow(clippy::too_many_arguments)]
+fn laid(
+    mesh: &mut SceneMesh,
+    texture: &str,
+    outer: &[Vec2],
+    holes: &[&[Vec2]],
+    tex_size: Vec2,
+    eaves: Option<Eaves>,
+    origin: Vec2,
+    rotation: f32,
+    tint: Color,
+) {
+    match eaves {
+        Some(eaves) => slope(
+            mesh, texture, outer, holes, tex_size, eaves, origin, rotation, tint,
+        ),
+        None => filled(
+            mesh, texture, outer, holes, tex_size, origin, rotation, tint,
+        ),
+    }
+}
+
+/// How far each copy of a slope's art goes under the one above it past where
+/// that one is solid, in texels, so nothing shows between them.
+const SLOPE_OVERLAP: f32 = 2.0;
+
+/// A polygon with holes filled with a roof's slope, one texel per world
+/// unit. `rotation` is which way the art is turned, so which way is down.
+/// Its eaves are along the polygon's lowest edge, wherever that is, and
+/// copies go up from there, each over the top of the last. Across, it's laid
+/// from `origin`, so slopes side by side line up.
+#[allow(clippy::too_many_arguments)]
+fn slope(
+    mesh: &mut SceneMesh,
+    texture: &str,
+    outer: &[Vec2],
+    holes: &[&[Vec2]],
+    tex_size: Vec2,
+    eaves: Eaves,
+    origin: Vec2,
+    rotation: f32,
+    tint: Color,
+) {
+    if outer.len() < 3 {
+        return;
+    }
+    let (points, tris) = triangles(outer, holes);
+    if tris.is_empty() {
+        return;
+    }
+    // As the art sees it: x across the slope, y down it.
+    let points: Vec<Vec2> = (points.iter())
+        .map(|&p| rotate(p - origin, -rotation))
+        .collect();
+    let (ridge, low) =
+        (points.iter()).fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+    let step = (eaves.solid - SLOPE_OVERLAP).max(1.0);
+    let color = premultiplied(tint);
+    mesh.begin(TextureKind::Color, texture, Wrap::RepeatU);
+    let lowest = low - eaves.end;
+    // As many as it takes to pass the top; far more than any map needs is
+    // a shape with something wrong with it.
+    let copies = ((lowest - ridge) / step).ceil().clamp(0.0, 10_000.0) as u32 + 1;
+    for copy in 0..copies {
+        let top = lowest - step * copy as f32;
+        for t in tris.chunks_exact(3) {
+            let corners = [0, 1, 2].map(|i| points[t[i] as usize]);
+            let part = between(&corners, top, top + eaves.end);
+            if part.len() < 3 {
+                continue;
+            }
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.extend(part.iter().map(|&p| Vertex {
+                pos: (origin + rotate(p, rotation)).into(),
+                uv: (Vec2::new(p.x, p.y - top) / tex_size).into(),
+                color,
+                ..Default::default()
+            }));
+            for i in 1..part.len() as u32 - 1 {
+                mesh.indices.extend([base, base + i, base + i + 1]);
+            }
+        }
+    }
+    mesh.end();
+}
+
+/// The part of a convex polygon with `top` <= y <= `bottom`.
+fn between(polygon: &[Vec2], top: f32, bottom: f32) -> Vec<Vec2> {
+    let cut = |polygon: &[Vec2], at: f32, inside: &dyn Fn(f32) -> bool| {
+        let mut out = Vec::with_capacity(polygon.len() + 1);
+        for (i, &a) in polygon.iter().enumerate() {
+            let b = polygon[(i + 1) % polygon.len()];
+            if inside(a.y) {
+                out.push(a);
+            }
+            if inside(a.y) != inside(b.y) {
+                // From the same end whichever triangle the edge is cut for,
+                // so neighbours meet exactly.
+                let (a, b) = if a.y < b.y { (a, b) } else { (b, a) };
+                let x = a.x + (b.x - a.x) * ((at - a.y) / (b.y - a.y));
+                out.push(Vec2::new(x, at));
+            }
+        }
+        out
+    };
+    let below_top = cut(polygon, top, &|y| y >= top);
+    cut(&below_top, bottom, &|y| y <= bottom)
+}
+
 /// Tints are authored in sRGB and the scene is blended in sRGB terms, so
 /// they're used as-is.
 fn premultiplied(c: Color) -> [f32; 4] {
@@ -1314,26 +1428,27 @@ fn segment_intersection(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> 
 
 /// A tiled area. Simple tilesets repeat at one texel per unit from the
 /// area's origin, so areas that share an origin line up.
-fn tiles(mesh: &mut SceneMesh, t: &Tiles, tex_size: Vec2) {
+fn tiles(mesh: &mut SceneMesh, t: &Tiles, tex_size: Vec2, eaves: Option<Eaves>) {
     if Tiles::is_smart(&t.tileset) {
         return;
     }
     let holes: Vec<&[Vec2]> = t.holes.iter().map(Vec::as_slice).collect();
-    filled(
-        mesh, &t.tileset, &t.outline, &holes, tex_size, t.origin, t.rotation, t.color,
+    laid(
+        mesh, &t.tileset, &t.outline, &holes, tex_size, eaves, t.origin, t.rotation, t.color,
     );
 }
 
 /// A pattern's tiles are laid from its position and turned with it, so
 /// they move with the pattern.
-fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2) {
+fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2, eaves: Option<Eaves>) {
     let t = &p.transform;
-    filled(
+    laid(
         mesh,
         &p.texture,
         &p.outline(),
         &[],
         tex_size,
+        eaves,
         t.position,
         t.rotation,
         p.color,
@@ -2217,6 +2332,92 @@ mod tests {
         assert_eq!(mesh.vertices[0].pos, [128.0, 0.0]);
         assert_eq!(mesh.vertices[0].uv, [0.0, 0.0]);
         assert_eq!(mesh.vertices[1].uv, [1.0, 0.0]);
+    }
+
+    /// A roof 10 wide whose art is 100 high: solid to 80, its eaves ending
+    /// at 90.
+    fn roof(points: Vec<Vec2>, turn: f32) -> SceneMesh {
+        let p = Pattern {
+            glow: Default::default(),
+            id: 1,
+            transform: Transform {
+                rotation: turn,
+                ..Transform::default()
+            },
+            shape_rotation: 0.0,
+            points,
+            layer: 100,
+            color: Color::WHITE,
+            outline: false,
+            texture: "p".into(),
+        };
+        let level = Level {
+            patterns: vec![p],
+            ..Default::default()
+        };
+        let (_, mesh) = build_level_parts(
+            &level,
+            256.0,
+            &NO_SHADOW,
+            |_| Some(UVec2::new(100, 100)),
+            |_| {
+                Some(Eaves {
+                    solid: 80.0,
+                    end: 90.0,
+                })
+            },
+            |_| RecolorRule::default(),
+        );
+        mesh
+    }
+
+    /// The art's rows at `at`, from the bottom copy to the top one.
+    fn rows_at(mesh: &SceneMesh, at: Vec2) -> Vec<f32> {
+        let mut rows = Vec::new();
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| &mesh.vertices[t[i] as usize]);
+            let [pa, pb, pc] = [a, b, c].map(|v| Vec2::from(v.pos));
+            let area = (pb - pa).perp_dot(pc - pa);
+            let (u, v) = (
+                (at - pa).perp_dot(pc - pa) / area,
+                (pb - pa).perp_dot(at - pa) / area,
+            );
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                let row = a.uv[1] + (b.uv[1] - a.uv[1]) * u + (c.uv[1] - a.uv[1]) * v;
+                rows.push(row * 100.0);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_roofs_eaves_are_at_its_low_edge_without_gaps() {
+        let rect = |w: f32, h: f32| {
+            let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
+            corners.map(|(x, y)| Vec2::new(x, y + 33.0)).to_vec()
+        };
+        // Down the screen: the eaves end at the bottom, off any tile grid.
+        let mesh = roof(rect(10.0, 300.0), 0.0);
+        assert_eq!(mesh.batches.len(), 1);
+        assert_eq!(mesh.batches[0].wrap, Wrap::RepeatU);
+        let bottom = rows_at(&mesh, Vec2::new(3.0, 33.0 + 299.0));
+        assert!((bottom.last().unwrap() - 89.0).abs() < 0.01, "{bottom:?}");
+        // Everywhere above them, the copy on top is solid.
+        for y in 0..289 {
+            let rows = rows_at(&mesh, Vec2::new(3.3, 33.5 + y as f32));
+            assert!(rows.iter().any(|&r| r < 80.0), "row {y}: {rows:?}");
+        }
+
+        // Turned clockwise, the slope runs down to the left.
+        let mesh = roof(rect(300.0, 10.0), std::f32::consts::FRAC_PI_2);
+        let left = rows_at(&mesh, Vec2::new(1.0, 33.0 + 3.0));
+        assert!((left.last().unwrap() - 89.0).abs() < 0.01, "{left:?}");
+        let right = rows_at(&mesh, Vec2::new(299.0, 33.0 + 3.0));
+        assert!(right.iter().any(|&r| r < 80.0), "{right:?}");
+        // All of the shape, and only that.
+        let xs = || mesh.vertices.iter().map(|v| v.pos[0]);
+        assert!(xs().fold(f32::MAX, f32::min).abs() < 0.01);
+        assert!((xs().fold(f32::MIN, f32::max) - 300.0).abs() < 0.01);
     }
 
     #[test]

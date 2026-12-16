@@ -630,6 +630,7 @@ impl App {
             self.art_menu_open = open;
             art
         });
+        let turned = turn_art_ui(ui, &selected);
         let mut to_points = false;
         let layers = &open.doc.levels[self.level].layers;
         let water = open.doc.levels[self.level].water.is_some();
@@ -699,7 +700,7 @@ impl App {
         };
         let glow_start = |e: &Element| inspector::glow_start(&art_color, e);
         let more = inspector::more_ui(ui, &selected, &open.doc.lighting, &glow_start);
-        let edited = more.or(edited);
+        let edited = turned.or(more).or(edited);
         let edited = match new_art {
             Some(art) => {
                 let mut heights = BTreeMap::new();
@@ -1648,6 +1649,48 @@ impl App {
             },
         }
     }
+}
+
+/// Buttons that turn the art of `selected` without turning its shape, if
+/// it's all floors and patterns. Returns them turned, as an edit.
+fn turn_art_ui(
+    ui: &mut egui::Ui,
+    selected: &[Element],
+) -> Option<(Vec<Element>, &'static str, bool)> {
+    let tiled = |e: &Element| matches!(e.kind(), Kind::Tiles | Kind::Pattern);
+    if selected.is_empty() || !selected.iter().all(tiled) {
+        return None;
+    }
+    let mut turn = None;
+    theme::form(ui, "turn art", |ui| {
+        ui.label("Turn art");
+        ui.horizontal(|ui| {
+            for (clockwise, glyph, name) in [
+                (
+                    false,
+                    icon::ARROW_COUNTER_CLOCKWISE,
+                    "Turn art counterclockwise",
+                ),
+                (true, icon::ARROW_CLOCKWISE, "Turn art clockwise"),
+            ] {
+                if theme::icon_button(ui, glyph, false, true, name)
+                    .on_hover_text(format!(
+                        "{name}\nTurns the art 90° and leaves the shape alone. A roof's \
+                         eaves go along the side its art runs down to."
+                    ))
+                    .clicked()
+                {
+                    turn = Some(clockwise);
+                }
+            }
+        });
+        ui.end_row();
+    });
+    let clockwise = turn?;
+    let out = (selected.iter())
+        .filter_map(|e| e.with_art_turned(clockwise))
+        .collect();
+    Some((out, "Turn artwork", false))
 }
 
 /// The size of the menu for changing a selection's art, and how the search

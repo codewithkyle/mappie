@@ -1431,7 +1431,8 @@ impl Renderer {
             .as_ref()
             .map(|c| c.floor.clone())
             .unwrap_or_default();
-        let (floors, over) = mesh::build_level_parts(level, cell, shadow, size, rule);
+        let eaves = |p: &str| self.textures.eaves(p);
+        let (floors, over) = mesh::build_level_parts(level, cell, shadow, size, eaves, rule);
         under.append(floors);
         art.under = GpuMesh::new(device, under);
         art.mesh = GpuMesh::new(device, over);

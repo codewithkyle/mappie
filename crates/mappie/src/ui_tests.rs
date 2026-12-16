@@ -3255,6 +3255,76 @@ fn the_room_tool_offers_the_packs_patterns_as_floors() {
 }
 
 #[test]
+fn a_roofs_art_can_be_turned() {
+    let Some(mut h) = harness() else { return };
+    h.state_mut().open_new_map();
+    h.run_steps(3);
+    button(&mut h, "Create");
+    let find = |h: &Harness<App>, file: &str| {
+        let mut list = h.state().fill_textures.iter();
+        let found = list.find(|a| a.path.ends_with(file));
+        found.map(|a| a.path.clone()).expect("FA's roof is offered")
+    };
+    let art = find(&h, "/Roof_Texture_Tile_Red_A1.webp");
+    key(&mut h, Modifiers::NONE, Key::A);
+    h.state_mut().patterns.tileset = art.clone();
+
+    // A hipped roof 10 cells by 13, a slope at a time, each turned to run
+    // down to its own side. The art is 4 cells deep.
+    let slopes: [(&[(f32, f32)], i32); 4] = [
+        (&[(-5.0, 6.5), (5.0, 6.5), (0.0, 1.5)], 0),
+        (&[(-5.0, -6.5), (-5.0, 6.5), (0.0, 1.5), (0.0, -1.5)], 1),
+        (&[(-5.0, -6.5), (5.0, -6.5), (0.0, -1.5)], 2),
+        (&[(5.0, -6.5), (5.0, 6.5), (0.0, 1.5), (0.0, -1.5)], -1),
+    ];
+    for (i, (corners, turns)) in slopes.into_iter().enumerate() {
+        for &(x, y) in corners.iter().chain(&corners[..1]) {
+            let (_, at) = around_middle(&h, Vec2::new(x, y));
+            click(&mut h, at, Modifiers::NONE);
+            h.run_steps(30);
+        }
+        let drawn = current_level(&h).patterns;
+        assert_eq!(drawn.len(), i + 1, "slope {i} is drawn");
+        assert_eq!(drawn[i].transform.rotation, 0.0);
+        // It's selected, so it can be turned straight away.
+        let name = if turns < 0 {
+            "Turn art counterclockwise"
+        } else {
+            "Turn art clockwise"
+        };
+        for _ in 0..turns.abs() {
+            button(&mut h, name);
+            assert_eq!(undo_label(&h).as_deref(), Some("Turn artwork"));
+        }
+        let turned = current_level(&h).patterns;
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let angle = turns.rem_euclid(4) as f32 * quarter;
+        assert_eq!(turned[i].transform.rotation, angle);
+        assert_eq!(turned[i].outline(), drawn[i].outline(), "the shape stays");
+    }
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    h.state_mut().viewport.zoom_by(1.8);
+    h.run_steps(5);
+    shot(&mut h, "roof-turned");
+    no_art_failed(&h);
+
+    // Several turn at once, and back in one step.
+    let before = current_level(&h).patterns;
+    select_kind(&mut h, Kind::Pattern);
+    button(&mut h, "Turn art clockwise");
+    let after = current_level(&h).patterns;
+    assert!((before.iter().zip(&after)).all(|(b, a)| a.transform != b.transform));
+    shot(&mut h, "roof-turned-wrong");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).patterns, before);
+
+    // Nothing that isn't laid out like this has the buttons.
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    h.run_steps(2);
+    assert!(h.query_by_label("Turn art clockwise").is_none());
+}
+
+#[test]
 fn the_pattern_tool_fills_a_shape_with_tiles() {
     let Some(mut h) = bare_app() else { return };
     h.state_mut().open_new_map();

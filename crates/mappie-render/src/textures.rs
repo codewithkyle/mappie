@@ -60,6 +60,8 @@ pub struct GpuTexture {
     pub view: wgpu::TextureView,
     /// Low-res coverage for picking; color textures only.
     pub alpha: Option<AlphaMask>,
+    /// Where it ends, if it's a roof's slope; color textures only.
+    pub eaves: Option<Eaves>,
     bind_groups: [wgpu::BindGroup; 3],
 }
 
@@ -97,6 +99,53 @@ impl AlphaMask {
     }
 }
 
+/// The ragged lower edge of art that's one slope of a roof, solid down to
+/// its eaves and see-through past them. Forgotten Adventures' roof patterns
+/// are nearly all like this. Repeated as floors are they'd have a gap at the
+/// end of each copy, so they're laid from the bottom up instead, overlapping
+/// (`mesh::slope`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Eaves {
+    /// How many rows are solid all the way across, from the top.
+    pub solid: f32,
+    /// How many rows there are down to the lowest tip.
+    pub end: f32,
+}
+
+impl Eaves {
+    /// The eaves of `img`, if it's a slope: solid for at least three
+    /// quarters of its height, then see-through somewhere below that in at
+    /// least half of its columns.
+    fn of(img: &RgbaImage) -> Option<Eaves> {
+        let (w, h) = img.dimensions();
+        let row = |y: u32| {
+            let start = (y * w * 4) as usize;
+            img.as_raw()[start..start + (w * 4) as usize]
+                .chunks_exact(4)
+                .map(|p| p[3])
+        };
+        // The very top is often softened. Sprites stop at the next row.
+        let solid = (2..h).find(|&y| row(y).any(|a| a < 128))?;
+        if solid < h * 3 / 4 {
+            return None;
+        }
+        let mut open = vec![false; w as usize];
+        for y in solid..h {
+            for (open, a) in open.iter_mut().zip(row(y)) {
+                *open |= a < 128;
+            }
+        }
+        if open.iter().filter(|&&o| o).count() * 2 < open.len() {
+            return None;
+        }
+        let tip = (solid..h).rev().find(|&y| row(y).any(|a| a >= 128));
+        Some(Eaves {
+            solid: solid as f32,
+            end: tip.map_or(solid, |y| y + 1) as f32,
+        })
+    }
+}
+
 impl GpuTexture {
     pub fn bind_group(&self, wrap: Wrap) -> &wgpu::BindGroup {
         &self.bind_groups[WRAPS.iter().position(|&w| w == wrap).unwrap()]
@@ -110,6 +159,7 @@ pub struct PreparedTexture {
     pub mip_count: u32,
     pub data: Vec<u8>,
     pub alpha: Option<AlphaMask>,
+    pub eaves: Option<Eaves>,
 }
 
 pub struct TextureCache {
@@ -258,6 +308,11 @@ impl TextureCache {
 
     pub fn size(&self, kind: TextureKind, path: &str) -> Option<UVec2> {
         self.get(kind, path).map(|t| t.size)
+    }
+
+    /// Where `path`'s art ends, if it's loaded and a roof's slope.
+    pub fn eaves(&self, path: &str) -> Option<Eaves> {
+        self.get(TextureKind::Color, path)?.eaves
     }
 
     /// `path`'s outline, if it's loaded; otherwise, as for missing art, all
@@ -421,6 +476,7 @@ fn upload(
         size: tex.size,
         view,
         alpha: tex.alpha.clone(),
+        eaves: tex.eaves,
         bind_groups,
     }
 }
@@ -442,6 +498,9 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
         let h = ((img.height() as f32 * scale) as u32).max(1);
         img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     }
+    let eaves = (kind == TextureKind::Color)
+        .then(|| Eaves::of(&img))
+        .flatten();
     if !matches!(
         kind,
         TextureKind::Data | TextureKind::Outline | TextureKind::Depths
@@ -483,6 +542,7 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
         mip_count,
         data,
         alpha,
+        eaves,
     }
 }
 
@@ -578,6 +638,25 @@ mod tests {
         };
         assert_eq!(mask(&rows).solid_rows(), Some((0.2, 0.6)));
         assert_eq!(mask(&rows[3..]).solid_rows(), None);
+    }
+
+    #[test]
+    fn a_slope_is_solid_down_to_its_eaves() {
+        // Solid to row 80, then every other column goes on to row 90.
+        let art = |solid: u32, end: u32, every: u32| {
+            RgbaImage::from_fn(20, 100, |x, y| {
+                let a = y < solid || (y < end && x % every == 0);
+                image::Rgba([200, 60, 50, if a { 255 } else { 0 }])
+            })
+        };
+        let (solid, end) = (80.0, 90.0);
+        assert_eq!(Eaves::of(&art(80, 90, 2)), Some(Eaves { solid, end }));
+        // Not a floor tile, nor a sprite, nor a hole near the bottom.
+        assert_eq!(Eaves::of(&art(100, 100, 2)), None);
+        assert_eq!(Eaves::of(&art(50, 90, 2)), None);
+        let mut holed = art(100, 100, 2);
+        holed.put_pixel(5, 85, image::Rgba([0; 4]));
+        assert_eq!(Eaves::of(&holed), None);
     }
 
     #[test]
