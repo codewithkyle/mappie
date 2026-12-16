@@ -14,8 +14,13 @@ const THUMB: u32 = 128;
 const PREVIEW: u32 = 512;
 /// The big pictures shown on hovering a cell are at most this big.
 const PEEK: u32 = 768;
+/// And those of long textures, such as walls.
+const PEEK_LONG: u32 = 1280;
 /// Strips are this many times as wide as they are tall.
 pub const STRIP_ASPECT: u32 = 4;
+/// Big pictures of long textures show more of their length. Past this
+/// they'd be too thin to see.
+const PEEK_STRIP_ASPECT: u32 = 8;
 /// How much the pictures kept once they're out of view may take up on the
 /// graphics card, in bytes: about 4000 thumbnails, or a hundred of the big
 /// pictures hovering shows. Counting pictures instead let hovering along a
@@ -35,10 +40,32 @@ pub enum Form {
     Peek,
     /// A big picture of a terrain texture, without its height map.
     PeekSwatch,
+    /// A big picture of more of a long texture, without its empty edges.
+    PeekStrip,
     /// The start of a long texture, such as a wall, at a readable height.
     Strip,
     /// A terrain texture, without the height map it keeps in alpha.
     Swatch,
+}
+
+impl Form {
+    /// The big picture shown on hovering one of this form.
+    fn up_close(self) -> Form {
+        match self {
+            Form::Swatch => Form::PeekSwatch,
+            Form::Strip => Form::PeekStrip,
+            _ => Form::Peek,
+        }
+    }
+
+    /// Whether this is wanted before small pictures are: it's of the one
+    /// thing being placed or looked at.
+    fn comes_first(self) -> bool {
+        matches!(
+            self,
+            Form::Preview | Form::Peek | Form::PeekSwatch | Form::PeekStrip
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -145,12 +172,11 @@ impl Thumbnails {
         }
     }
 
-    /// A big picture of `path` and the size, in texture pixels, of what it
-    /// shows, or `None` while it loads. Swatches keep no see-through parts
-    /// and aren't cut.
-    pub fn peek(&mut self, path: &str, swatch: bool) -> Option<(&TextureHandle, Vec2)> {
-        let form = if swatch { Form::PeekSwatch } else { Form::Peek };
-        match self.get(path, form) {
+    /// A big picture of `path`, whose small one is a `form`, and the size, in
+    /// texture pixels, of what it shows, or `None` while it loads. Swatches
+    /// keep no see-through parts and aren't cut.
+    pub fn peek(&mut self, path: &str, form: Form) -> Option<(&TextureHandle, Vec2)> {
+        match self.get(path, form.up_close()) {
             Some((t, Some(size))) => Some((t, size)),
             _ => None,
         }
@@ -205,7 +231,7 @@ impl Thumbnails {
         let mut queue = self.shared.queue.lock().unwrap();
         wanted.retain(|k| !queue.busy.contains(k) && !self.slots.contains_key(k));
         // Previews first, then thumbnails top to bottom.
-        wanted.sort_by_key(|k| matches!(k.form, Form::Preview | Form::Peek | Form::PeekSwatch));
+        wanted.sort_by_key(|k| k.form.comes_first());
         wanted.dedup();
         wanted.reverse();
         let changed = wanted != queue.wanted;
@@ -341,6 +367,12 @@ fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
             let full = full()?;
             let size = Vec2::new(full.width() as f32, full.height() as f32);
             (opaque(mappie_assets::shrink(full, PEEK)), Some(size))
+        }
+        Form::PeekStrip => {
+            let visible = mappie_assets::trim(full()?);
+            let size = Vec2::new(visible.width() as f32, visible.height() as f32);
+            let start = mappie_assets::strip(visible, PEEK_STRIP_ASPECT, PEEK_LONG);
+            (start, Some(size))
         }
         Form::Swatch => (opaque(thumbnail()?), None),
         Form::Thumb => (mappie_assets::trim(thumbnail()?), None),

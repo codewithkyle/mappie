@@ -24,6 +24,8 @@ const PEEK_DELAY: f64 = 0.5;
 const PEEK_GRACE: f64 = 0.3;
 /// The biggest side of a picture shown up close, in points.
 const PEEK_SIZE: f32 = 320.0;
+/// How wide long ones, such as walls, may be instead: they're thin.
+const PEEK_LONG: f32 = 640.0;
 /// Texture pixels in a map cell, for saying how big objects are.
 const PIXELS_PER_CELL: f32 = 256.0;
 pub const GAP: f32 = 4.0;
@@ -131,11 +133,16 @@ pub fn cell(
 /// the keyboard shows it up close (see [`peek`]) rather than choosing it.
 pub fn cell_response(ui: &mut Ui) -> Response {
     let size = cell_size(ui.ctx());
-    let (id, rect) = ui.allocate_space(egui::vec2(size, size));
+    peekable(ui, egui::vec2(size, size), Sense::click())
+}
+
+/// Room for something [`peek`] shows up close, so Space doesn't click it.
+fn peekable(ui: &mut Ui, size: Vec2, sense: Sense) -> Response {
+    let (id, rect) = ui.allocate_space(size);
     if ui.memory(|m| m.has_focus(id)) {
         ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
     }
-    ui.interact(rect, id, Sense::click())
+    ui.interact(rect, id, sense)
 }
 
 /// A cell showing `mark` instead of a picture, for choosing nothing.
@@ -155,7 +162,8 @@ pub fn blank_cell(ui: &mut Ui, mark: &str, name: &str, on: bool) -> Response {
     response
 }
 
-/// A picture of `path` as `form`, with its name beside it.
+/// A picture of `path` as `form`, with its name beside it. Unless it can be
+/// dragged, holding Space on it is for [`peek`], as with [`cell_response`].
 pub fn row(
     ui: &mut Ui,
     path: &str,
@@ -166,7 +174,12 @@ pub fn row(
     sense: Sense,
 ) -> Response {
     let size = egui::vec2(ui.available_width(), ROW);
-    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let response = if sense.senses_drag() {
+        ui.allocate_exact_size(size, sense).1
+    } else {
+        peekable(ui, size, sense)
+    };
+    let rect = response.rect;
     let role = if sense.senses_click() {
         egui::Role::Button
     } else {
@@ -297,19 +310,19 @@ fn picture(ui: &Ui, rect: Rect, path: &str, form: Form, thumbs: &mut Thumbnails)
 
 /// What [`peek`] shows.
 pub enum Picture<'a> {
-    /// An asset's texture. Swatches are terrain, shown solid and whole;
-    /// `measure` says how many map cells it covers.
+    /// An asset's texture, shown small as `form`. `measure` says how many
+    /// map cells it covers.
     Asset {
         path: &'a str,
         thumbs: &'a mut Thumbnails,
-        swatch: bool,
+        form: Form,
         measure: bool,
     },
     /// A picture already made.
     Texture(Option<&'a TextureHandle>),
 }
 
-/// Where the pointer is in the grids, for [`peek`].
+/// Where the pointer is in the browsers, for [`peek`].
 #[derive(Clone, Copy, Default)]
 struct Peeking {
     /// The cell last pointed at.
@@ -324,15 +337,17 @@ struct Peeking {
     pass: u64,
 }
 
-/// Shows a cell's picture up close beside the grid, with `details` under
-/// it, once the pointer has rested on the cell a moment, or while Space is
-/// held on it. Moving on to other cells then shows them straight away.
+/// Shows the picture of a cell or row up close beside its grid or list, with
+/// `details` under it, once the pointer has rested on it a moment, or while
+/// Space is held on it. Moving on to others then shows them straight away.
 pub fn peek(ui: &Ui, response: &Response, picture: Picture<'_>, details: impl FnOnce(&mut Ui)) {
     let ctx = ui.ctx();
     let (now, space, pressed) =
         ui.input(|i| (i.time, i.key_down(Key::Space), i.pointer.any_down()));
     let held = space && (response.hovered() || response.has_focus());
-    if !(response.hovered() || held) || pressed || ctx.any_popup_open() {
+    // A menu over the browser is in the way; one the browser is in isn't.
+    let covered = ctx.any_popup_open() && ui.layer_id().order < egui::Order::Foreground;
+    if !(response.hovered() || held) || pressed || covered {
         return;
     }
     let id = Id::unique("browser peek");
@@ -368,22 +383,31 @@ pub fn peek(ui: &Ui, response: &Response, picture: Picture<'_>, details: impl Fn
     }
 
     // Beside the grid, on whichever side has room.
-    let column = ui.clip_rect();
+    // A browser in a menu isn't clipped to it, so go by what's in it too.
+    let edge = egui::vec2(2.0 * GAP, 0.0);
+    let column = ui.clip_rect().intersect(ui.max_rect().expand2(edge));
     let screen = ctx.content_rect();
-    let width = PEEK_SIZE + 2.0 * ui.spacing().window_margin.sum().x;
-    let right = column.right() + 2.0 * GAP;
-    let (at, pivot) = if right + width <= screen.right() {
+    let margin = 2.0 * ui.spacing().window_margin.sum().x;
+    let (left, right) = (column.left() - 2.0 * GAP, column.right() + 2.0 * GAP);
+    let room = (screen.right() - right).max(left - screen.left()) - margin;
+    let size = match &shown {
+        Some(s) => s.fit(room),
+        None => Vec2::new(PEEK_SIZE, 0.0),
+    };
+    let width = size.x.max(PEEK_SIZE);
+    let (at, pivot) = if right + width + margin <= screen.right() {
         (
             Pos2::new(right, response.rect.center().y),
             egui::Align2::LEFT_CENTER,
         )
     } else {
         (
-            Pos2::new(column.left() - 2.0 * GAP, response.rect.center().y),
+            Pos2::new(left, response.rect.center().y),
             egui::Align2::RIGHT_CENTER,
         )
     };
-    egui::Area::new(id)
+    let before = egui::AreaState::load(ctx, id).and_then(|a| a.size);
+    let area = egui::Area::new(id)
         .order(egui::Order::Tooltip)
         .fixed_pos(at)
         .pivot(pivot)
@@ -391,9 +415,9 @@ pub fn peek(ui: &Ui, response: &Response, picture: Picture<'_>, details: impl Fn
         .interactable(false)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(PEEK_SIZE);
+                ui.set_max_width(width);
                 if let Some(shown) = &shown {
-                    big_picture_ui(ui, shown);
+                    big_picture_ui(ui, shown, size);
                 }
                 details(ui);
                 if let Some(cells) = shown.and_then(|s| s.cells) {
@@ -405,6 +429,11 @@ pub fn peek(ui: &Ui, response: &Response, picture: Picture<'_>, details: impl Fn
                 }
             });
         });
+    // It was placed by the size it had before, so a picture of another
+    // shape needs placing again.
+    if before != Some(area.response.rect.size()) {
+        ctx.request_repaint();
+    }
 }
 
 /// A picture to show up close: its texture, its shape, whether it may be
@@ -413,7 +442,21 @@ struct BigPicture {
     texture: TextureId,
     size: Vec2,
     solid: bool,
+    long: bool,
     cells: Option<Vec2>,
+}
+
+impl BigPicture {
+    /// How big to show it, in points, with `room` across.
+    fn fit(&self, room: f32) -> Vec2 {
+        let widest = if self.long {
+            PEEK_LONG.min(room).max(PEEK_SIZE)
+        } else {
+            PEEK_SIZE
+        };
+        let size = self.size.max(Vec2::splat(1.0));
+        size * (widest / size.x).min(PEEK_SIZE / size.y)
+    }
 }
 
 /// The picture to show for `picture`: the big one once it's loaded, the
@@ -423,23 +466,25 @@ fn big_picture(picture: Picture<'_>) -> Option<BigPicture> {
         Picture::Asset {
             path,
             thumbs,
-            swatch,
+            form,
             measure,
         } => {
-            if let Some((texture, source)) = thumbs.peek(path, swatch) {
+            let (solid, long) = (form == Form::Swatch, form == Form::Strip);
+            if let Some((texture, source)) = thumbs.peek(path, form) {
                 return Some(BigPicture {
                     texture: texture.id(),
                     size: texture.size_vec2(),
-                    solid: swatch,
+                    solid,
+                    long,
                     cells: measure.then(|| Vec2::new(source.x, source.y) / PIXELS_PER_CELL),
                 });
             }
-            let small = if swatch { Form::Swatch } else { Form::Thumb };
-            let texture = thumbs.picture(path, small)?;
+            let texture = thumbs.picture(path, form)?;
             Some(BigPicture {
                 texture: texture.id(),
                 size: texture.size_vec2(),
-                solid: swatch,
+                solid,
+                long,
                 cells: None,
             })
         }
@@ -447,14 +492,14 @@ fn big_picture(picture: Picture<'_>) -> Option<BigPicture> {
             texture: t.id(),
             size: t.size_vec2(),
             solid: false,
+            long: false,
             cells: None,
         }),
     }
 }
 
-fn big_picture_ui(ui: &mut Ui, shown: &BigPicture) {
-    let fit = PEEK_SIZE / shown.size.max_elem().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(shown.size * fit, Sense::hover());
+fn big_picture_ui(ui: &mut Ui, shown: &BigPicture, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
     if !shown.solid {
         checkerboard(&painter, rect);

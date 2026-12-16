@@ -54,6 +54,11 @@ impl ToolState for WallTool {
 }
 
 impl WallTool {
+    #[cfg(test)]
+    pub fn set_query(&mut self, query: &str) {
+        self.query = query.to_owned();
+    }
+
     pub fn is_drawing(&self) -> bool {
         self.line.is_drawing()
     }

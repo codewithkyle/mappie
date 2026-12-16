@@ -276,8 +276,9 @@ pub fn picker(
     if !selected.is_empty() {
         let current = assets.iter().find(|a| a.path == *selected);
         let name = current.map_or_else(|| file_name(selected), |a| a.name.clone());
-        browser::row(ui, selected, &name, form, thumbs, true, Sense::hover())
-            .on_hover_text(current.map_or(selected.as_str(), |a| a.pack.as_str()));
+        let response = browser::row(ui, selected, &name, form, thumbs, true, Sense::hover());
+        let pack = current.map_or(selected.as_str(), |a| a.pack.as_str());
+        up_close(ui, &response, selected, &name, pack, form, thumbs);
     }
     ui.add(
         egui::TextEdit::singleline(query)
@@ -308,23 +309,7 @@ pub fn picker(
             Form::Strip => browser::row(ui, &a.path, &a.name, form, thumbs, on, Sense::click()),
             _ => browser::cell(ui, &a.path, &a.name, form, thumbs, on),
         };
-        let details = |ui: &mut egui::Ui| {
-            ui.strong(&a.name);
-            ui.weak(&a.pack);
-        };
-        let response = match form {
-            Form::Strip => response.on_hover_ui(details),
-            _ => {
-                let picture = browser::Picture::Asset {
-                    path: &a.path,
-                    thumbs: &mut *thumbs,
-                    swatch: false,
-                    measure: false,
-                };
-                browser::peek(ui, &response, picture, details);
-                response
-            }
-        };
+        up_close(ui, &response, &a.path, &a.name, &a.pack, form, thumbs);
         if response.clicked() {
             chosen = Some(a.path.clone());
         }
@@ -336,6 +321,28 @@ pub fn picker(
     if let Some(chosen) = chosen {
         *selected = chosen;
     }
+}
+
+/// Shows the asset at `path` up close while `response` is hovered.
+fn up_close(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    path: &str,
+    name: &str,
+    pack: &str,
+    form: Form,
+    thumbs: &mut Thumbnails,
+) {
+    let picture = browser::Picture::Asset {
+        path,
+        thumbs,
+        form,
+        measure: false,
+    };
+    browser::peek(ui, response, picture, |ui| {
+        ui.strong(name);
+        ui.weak(pack);
+    });
 }
 
 /// The search box of the picker called `id`.

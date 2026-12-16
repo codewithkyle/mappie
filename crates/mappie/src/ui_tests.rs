@@ -4754,7 +4754,9 @@ fn asset_cells_show_up_close_and_resize() {
     h.hover_at(cell.center());
     h.run_steps(3);
     assert!(up_close(&h).is_none());
-    wait_until(&mut h, |app| app.thumbs.peek(&barrel, false).is_some());
+    wait_until(&mut h, |app| {
+        app.thumbs.peek(&barrel, Form::Thumb).is_some()
+    });
     h.run_steps(20);
     let shown = up_close(&h).expect("shown up close");
     assert!(shown.left() > cell.right(), "{shown:?} beside {cell:?}");
@@ -4795,6 +4797,95 @@ fn asset_cells_show_up_close_and_resize() {
     h.hover_at(map);
     h.run_steps(3);
     shot(&mut h, "peek-bigger-cells");
+}
+
+/// Where `name` is written in a close-up: the rows and cells are buttons.
+fn close_up(h: &Harness<App>, name: &str) -> Option<egui::Rect> {
+    h.query_by_role_and_label(Role::Label, name)
+        .map(|n| n.rect())
+}
+
+#[test]
+fn walls_and_paths_show_up_close() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    const WALL: &str = "Wall Brick Earthy A";
+    const PATH: &str = "Arctic Ice Cliff Top Path A";
+    for (tool, name) in [(Key::W, WALL), (Key::P, PATH)] {
+        key(&mut h, Modifiers::NONE, tool);
+        let app = h.state_mut();
+        app.walls.set_query(name);
+        app.paths.set_query(name);
+        h.run_steps(2);
+        let list = if name == WALL {
+            &h.state().wall_textures
+        } else {
+            &h.state().path_textures
+        };
+        let art = list.iter().find(|a| a.name == name).unwrap().path.clone();
+        let row = h.get_by_role_and_label(Role::Button, name).rect();
+
+        h.hover_at(row.center());
+        h.run_steps(3);
+        assert!(close_up(&h, name).is_none(), "not while passing over");
+        wait_until(&mut h, |app| app.thumbs.peek(&art, Form::Strip).is_some());
+        h.run_steps(40);
+        let shown = close_up(&h, name).expect("shown up close");
+        assert!(shown.left() > row.right(), "{shown:?} beside {row:?}");
+        let (texture, _) = h.state_mut().thumbs.peek(&art, Form::Strip).unwrap();
+        let [w, tall] = texture.size();
+        assert!(w > 4 * tall, "more of its length than the row: {w}x{tall}");
+        shot(&mut h, &format!("peek-{tool:?}"));
+
+        let map = map_rect(&h).center();
+        h.hover_at(map);
+        h.run_steps(3);
+        assert!(close_up(&h, name).is_none());
+
+        // Space shows the row with the keyboard, and doesn't choose it.
+        let before = h.state().walls.texture.clone();
+        h.get_by_role_and_label(Role::Button, name).focus();
+        h.run_steps(2);
+        h.key_down(Key::Space);
+        h.run_steps(2);
+        assert!(close_up(&h, name).is_some());
+        assert_eq!(h.state().walls.texture, before);
+        h.key_up(Key::Space);
+        h.run_steps(2);
+        assert!(close_up(&h, name).is_none());
+        // Or it would have the next tool's key.
+        h.ctx.memory_mut(|m| m.stop_text_input());
+    }
+}
+
+#[test]
+fn the_art_menu_shows_art_up_close() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    for (kind, name) in [
+        (Kind::Tiles, "Marble Tiles A Black"),
+        (Kind::Wall, "Wall Brick Earthy A"),
+        (Kind::Path, "Arctic Ice Cliff Top Path A"),
+    ] {
+        select_kind(&mut h, kind);
+        open_art_menu(&mut h);
+        h.state_mut().art_query = name.to_owned();
+        h.run_steps(5);
+        let row = h.get_by_role_and_label(Role::Button, name).rect();
+        h.hover_at(row.center());
+        h.run_steps(60);
+        let shown = close_up(&h, name).expect("shown up close");
+        assert!(shown.right() < row.left(), "{shown:?} beside {row:?}");
+        // Right beside the menu, not at the window's edge.
+        assert!(shown.left() > 60.0, "{kind:?}: {shown:?}");
+        shot(&mut h, &format!("peek-menu-{kind:?}"));
+        key(&mut h, Modifiers::NONE, Key::Escape);
+        h.run_steps(5);
+        assert!(!h.state().art_menu_open);
+        assert!(close_up(&h, name).is_none());
+    }
 }
 
 /// Presses on `from` with `modifiers` held and drags to `to`, without

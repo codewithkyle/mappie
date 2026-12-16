@@ -326,7 +326,7 @@ impl AssetBrowser {
             let picture = browser::Picture::Asset {
                 path: &asset.path,
                 thumbs: &mut *thumbs,
-                swatch: form == Form::Swatch,
+                form,
                 measure,
             };
             browser::peek(ui, &response, picture, |ui| {

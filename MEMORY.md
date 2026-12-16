@@ -508,6 +508,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Cost:** same bake, rebuild and frame times (Hideout's five cliffs, `ddtool bench`, three runs); loading about 0.1 s more, for the depths. At 0% and on maps without path shadows, byte-identical to before.
    - **Tests:** `the_path_itself_darkens_towards_the_side_the_shade_is_on` (GPU), `depths_are_from_each_edge_and_go_past_gaps`, and the slider in `paths_throw_shadows`.
 
+59. **Ticket #23, close-ups for walls, paths and the Change artwork menu** (2026-12-16; extends item 41). Wall and path rows (Wall, Path, Room and Cave tools) had only a text tooltip, and the Change artwork menu had no close-ups at all, floors and patterns included, because `browser::peek` hid itself while any popup was open. Both use `peek` now, as does the chosen asset's row atop a `room::picker`.
+   - **Long art:** `Form::PeekStrip` (trimmed, at most 8:1 from its start, 1280 px), shown up to `PEEK_LONG` 640 pt wide, less if there isn't room. Half of paths are over 14:1 and half of walls over 25:1, so whole they'd be a line. `Thumbnails::peek` takes the small picture's `Form` and picks the big one.
+   - **Placing:** a browser in a menu isn't clipped to the menu, so `peek` goes by the row's own width too. It asks for a repaint when the box changes size, since egui places it by the size it had before.
+   - Space held on a focused row shows it rather than choosing it, as with cells (Enter chooses). Rows that can be dragged (terrain layers) have no close-up and keep Space.
+   - **Tests:** `walls_and_paths_show_up_close`, `the_art_menu_shows_art_up_close` (shots peek-W / -P / peek-menu-*).
+
 ## Format knowledge (learned the hard way)
 
 ### Godot containers
