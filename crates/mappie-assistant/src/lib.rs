@@ -5,7 +5,11 @@
 
 pub mod drawn;
 pub mod names;
+pub mod place;
 pub mod room;
+pub mod shape;
 
 pub use drawn::{Drawn, DrawnSizes};
+pub use place::{Placement, Report, place};
 pub use room::Room;
+pub use shape::Block;

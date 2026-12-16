@@ -13,3 +13,4 @@ mappie-assistant = { version = "0.6.1", path = "../mappie-assistant" }
 mappie-assets = { version = "0.6.1", path = "../mappie-assets" }
 mappie-doc = { version = "0.6.1", path = "../mappie-doc" }
 mappie-render = { version = "0.6.1", path = "../mappie-render" }
+serde_json = "1.0.154"

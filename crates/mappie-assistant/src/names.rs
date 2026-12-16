@@ -1,5 +1,7 @@
 //! What assets are, from their paths.
 
+use glam::Vec2;
+
 /// What a model can call an asset: its file's name without the size and the
 /// letters and numbers telling variants apart, e.g. "table rectangle wood
 /// walnut" for `Table_Rectangle_Wood_Walnut_C_3x2.webp`.
@@ -61,6 +63,41 @@ pub fn is_table(path: &str) -> bool {
     in_folder(path, &["tables"])
 }
 
+/// Rugs and the like, which things stand on and which are no obstacle.
+pub fn is_flat(path: &str) -> bool {
+    in_folder(path, &["rugs", "carpets"])
+}
+
+/// Whether it's round seen from above, going by its name.
+pub fn is_round(path: &str) -> bool {
+    let round = ["round", "circle", "circular", "circles"];
+    plain(path).split(' ').any(|w| round.contains(&w)) || in_folder(path, &round)
+}
+
+/// Which way an asset faces in its image, given the size of its art. In
+/// these packs that's down, with its back at the top. Fireplaces and weapon
+/// racks, though, are drawn taller than wide with their backs to the left.
+/// Beds and toilets are just as tall, but do have theirs at the top.
+pub fn front(path: &str, size: Vec2) -> Vec2 {
+    let long = [
+        "bathroom",
+        "bathtubs",
+        "bed",
+        "bedding",
+        "bedrolls",
+        "beds",
+        "coffins",
+        "sarcophagi",
+        "seating",
+        "toilets",
+    ];
+    if size.y > size.x * 1.2 && !in_folder(path, &long) {
+        Vec2::X
+    } else {
+        Vec2::Y
+    }
+}
+
 /// The wood something's made of, when its name says.
 pub fn wood(path: &str) -> Option<String> {
     let name = plain(path);
@@ -71,6 +108,7 @@ pub fn wood(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec2Swizzles;
 
     #[test]
     fn names_lose_their_sizes_and_variants() {
@@ -91,6 +129,18 @@ mod tests {
         ] {
             assert_eq!(plain(path), name);
         }
+    }
+
+    #[test]
+    fn tall_art_has_its_back_to_the_left_unless_its_for_lying_on() {
+        let o = "res://packs/a/textures/objects/";
+        let tall = Vec2::new(1.0, 2.0);
+        assert_eq!(front(&format!("{o}Fireplaces/A.webp"), tall), Vec2::X);
+        assert_eq!(
+            front(&format!("{o}Furniture/Bedding/A.webp"), tall),
+            Vec2::Y
+        );
+        assert_eq!(front(&format!("{o}Fireplaces/A.webp"), tall.yx()), Vec2::Y);
     }
 
     #[test]

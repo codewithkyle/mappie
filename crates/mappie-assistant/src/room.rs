@@ -7,21 +7,29 @@ use std::fmt::Write;
 
 use glam::Vec2;
 use mappie_doc::area::{Mask, simplify_ring};
-use mappie_doc::geom::{in_rings, signed_area};
-use mappie_doc::spaces::Spaces;
-use mappie_doc::{Document, ElementId, Level, Object};
+use mappie_doc::curve::path_centerline;
+use mappie_doc::geom::{distance_to_segment, in_rings, signed_area};
+use mappie_doc::spaces::{Spaces, acts_as_wall};
+use mappie_doc::{AssetPath, Document, ElementId, Level, Object};
 
 use crate::drawn::Drawn;
 use crate::names;
+use crate::shape::Block;
 
 /// Walls are straightened by up to this much, in cells, so a cave has sides
 /// to put things against.
 const STRAIGHTEN: f32 = 0.35;
 /// Shorter sides than this, in cells, aren't worth mentioning.
 const SHORTEST: f32 = 1.0;
-/// Things this close to a wall, in cells, are against it. The room stops
-/// short of the wall's middle, so this reaches past half its thickness.
-const AGAINST: f32 = 0.45;
+/// Things this close to a wall's art, in cells, are against it.
+const AGAINST: f32 = 0.35;
+/// How far a wall's art reaches into the room at most, in cells.
+const DEEPEST: f32 = 0.5;
+/// The same for paths. Cliffs' rock ends about at their middle line, and the
+/// rest, up to a cell, is shade that things stand on.
+const DEEPEST_PATH: f32 = 0.2;
+/// How far it reaches when there's no telling, as along a cave's edge.
+const USUAL_DEPTH: f32 = 0.2;
 /// How close seats are to the table they're at, in cells.
 const AT_TABLE: f32 = 0.5;
 /// Doors this close to a side, in cells, are in it.
@@ -29,8 +37,8 @@ const IN_WALL: f32 = 0.5;
 /// Stretches of wall shorter than this, in cells, are no use for anything.
 const USEFUL: f32 = 0.75;
 
-const COMPASS: [&str; 8] = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
-const COMPASS_WORDS: [&str; 8] = [
+pub(crate) const COMPASS: [&str; 8] = ["E", "SE", "S", "SW", "W", "NW", "N", "NE"];
+pub(crate) const COMPASS_WORDS: [&str; 8] = [
     "east",
     "south-east",
     "south",
@@ -42,7 +50,7 @@ const COMPASS_WORDS: [&str; 8] = [
 ];
 
 /// Which of the eight compass points `d` heads for, up being north.
-fn compass(d: Vec2) -> usize {
+pub(crate) fn compass(d: Vec2) -> usize {
     (d.to_angle() / FRAC_PI_4).round().rem_euclid(8.0) as usize
 }
 
@@ -66,6 +74,8 @@ pub struct Side {
     pub to: Vec2,
     /// Into the room.
     pub inward: Vec2,
+    /// How far the wall's art reaches into the room, in cells.
+    pub depth: f32,
     pub openings: Vec<Opening>,
     /// What isn't taken up by openings or things against it.
     pub free: Vec<Run>,
@@ -74,10 +84,10 @@ pub struct Side {
 /// What something in the room stands on or by.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
-    /// On another item, by its index.
-    On(usize),
-    /// A seat at a table, by its index.
-    At(usize),
+    /// On another item.
+    On(ElementId),
+    /// A seat at a table.
+    At(ElementId),
     /// Against sides, by their indices: two in a corner.
     Against(Vec<usize>),
     Middle,
@@ -90,10 +100,10 @@ pub enum Place {
 pub struct Item {
     pub id: ElementId,
     pub name: String,
-    /// The middle of its art, and half its size along its own axes.
-    pub center: Vec2,
-    pub half: Vec2,
-    pub rotation: f32,
+    pub texture: AssetPath,
+    pub layer: i32,
+    /// Where its art is.
+    pub shape: Block,
     pub place: Place,
     /// The assistant put it there.
     pub added: bool,
@@ -101,7 +111,7 @@ pub struct Item {
 
 #[derive(Debug, Clone)]
 pub struct Room {
-    cell: f32,
+    pub cell: f32,
     /// Where its floor is.
     pub mask: Mask,
     /// In square cells.
@@ -148,6 +158,10 @@ impl Room {
             add_gap(&mut sides, gap, &mask, cell);
         }
         name(&mut sides);
+        let walls = barriers(level, &drawn, cell);
+        for s in &mut sides {
+            s.depth = depth(s, &walls, cell);
+        }
         let mut out = Self {
             cell,
             area: picked
@@ -171,7 +185,6 @@ impl Room {
             mask,
         };
         out.fill(level, added, drawn);
-        out.find_free();
         Some(out)
     }
 
@@ -189,67 +202,62 @@ impl Room {
             .filter(|o| !names::is_effect(&o.texture))
             .collect();
         objects.sort_by_key(|o| o.layer);
-        let mut kept: Vec<&Object> = Vec::new();
         for o in objects {
-            let name = names::plain(&o.texture);
             if names::is_strewn(&o.texture) {
-                *self.strewn.entry(name).or_default() += 1;
+                *self.strewn.entry(names::plain(&o.texture)).or_default() += 1;
                 continue;
             }
-            let t = &o.transform;
-            let (size, mut offset) = drawn(&o.texture)
-                .map_or((Vec2::splat(self.cell), Vec2::ZERO), |d| (d.size, d.offset));
-            if o.mirror {
-                offset.x = -offset.x;
-            }
-            self.items.push(Item {
-                id: o.id,
-                name,
-                center: t.position + Vec2::from_angle(t.rotation).rotate(offset * t.scale),
-                half: size * t.scale.abs() * 0.5,
-                rotation: t.rotation,
-                place: Place::Middle,
-                added: added.contains(&o.id),
-            });
-            kept.push(o);
+            let d = drawn(&o.texture).unwrap_or(Drawn::whole(Vec2::splat(self.cell)));
+            self.items.push(Item::new(o, d, added.contains(&o.id)));
         }
-        for i in 0..self.items.len() {
-            self.items[i].place = self.place(i, &kept);
-        }
+        self.arrange();
     }
 
-    fn place(&self, i: usize, objects: &[&Object]) -> Place {
+    /// Works out how everything in it stands, after a change.
+    pub(crate) fn arrange(&mut self) {
+        for i in 0..self.items.len() {
+            self.items[i].place = self.place(i);
+        }
+        self.find_free();
+    }
+
+    pub fn item(&self, id: ElementId) -> Option<&Item> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    fn place(&self, i: usize) -> Place {
         let item = &self.items[i];
-        // On the topmost thing under its middle that's clearly bigger.
-        let under = self.items[..i]
-            .iter()
-            .rposition(|u| u.area() > item.area() * 1.2 && u.distance(item.center) <= 0.0);
-        let seat = names::is_seat(&objects[i].texture);
-        if seat {
+        if names::is_seat(&item.texture) {
             // Tucked in, it's partly on its table, or on the rug under both.
-            let table = (0..self.items.len())
-                .filter(|&t| t != i && names::is_table(&objects[t].texture))
-                .map(|t| (t, self.items[t].gap(item)))
+            let table = self
+                .items
+                .iter()
+                .filter(|t| t.id != item.id && names::is_table(&t.texture))
+                .map(|t| (t.id, t.shape.gap(&item.shape)))
                 .filter(|&(_, gap)| gap <= AT_TABLE * self.cell)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((t, _)) = table {
                 return Place::At(t);
             }
         }
+        // On the topmost thing under its middle that's clearly bigger.
+        let under = self.items[..i].iter().rfind(|u| {
+            u.shape.area() > item.shape.area() * 1.2 && u.shape.distance(item.shape.center) <= 0.0
+        });
         if let Some(u) = under {
-            return Place::On(u);
+            return Place::On(u.id);
         }
         let against: Vec<usize> = self
             .sides
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.taken_by(item, self.cell).is_some())
+            .filter(|(_, s)| s.taken_by(&item.shape, self.cell).is_some())
             .map(|(i, _)| i)
             .collect();
         if !against.is_empty() {
             return Place::Against(against);
         }
-        let out = (item.center - (self.low + self.high) * 0.5) / (self.high - self.low);
+        let out = self.part(item.shape.center);
         if out.length() < 0.17 {
             Place::Middle
         } else {
@@ -257,11 +265,18 @@ impl Room {
         }
     }
 
+    /// How far `p` is from the room's middle, as a part of its size.
+    pub(crate) fn part(&self, p: Vec2) -> Vec2 {
+        (p - (self.low + self.high) * 0.5) / (self.high - self.low)
+    }
+
     /// Works out what's left of each side.
     fn find_free(&mut self) {
         for s in &mut self.sides {
             let mut taken: Vec<Run> = s.openings.iter().map(|o| o.at).collect();
-            taken.extend(self.items.iter().filter_map(|i| s.taken_by(i, self.cell)));
+            let standing = self.items.iter().filter(|i| !names::is_flat(&i.texture));
+            taken.extend(standing.filter_map(|i| s.taken_by(&i.shape, self.cell)));
+            s.free.clear();
             taken.sort_by(|a, b| a.0.total_cmp(&b.0));
             let length = s.length(self.cell);
             let mut from = 0.0;
@@ -321,19 +336,16 @@ impl Room {
         } else {
             out.push_str("In it (the user's, unless marked as yours):\n");
         }
-        for (i, item) in self.items.iter().enumerate() {
-            let size = item.half * 2.0 / self.cell;
+        for item in &self.items {
+            let size = item.shape.half * 2.0 / self.cell;
             let _ = write!(
                 out,
                 "- #{} {}, {:.1} x {:.1}, ",
-                i + 1,
-                item.name,
-                size.x,
-                size.y
+                item.id, item.name, size.x, size.y
             );
             let _ = match &item.place {
-                Place::On(u) => write!(out, "on #{}", u + 1),
-                Place::At(t) => write!(out, "at #{}", t + 1),
+                Place::On(u) => write!(out, "on #{u}"),
+                Place::At(t) => write!(out, "at #{t}"),
                 Place::Against(sides) => {
                     let names: Vec<&str> = sides.iter().map(|&s| &*self.sides[s].name).collect();
                     write!(out, "against {}", names.join(" and "))
@@ -358,27 +370,25 @@ impl Room {
 }
 
 impl Item {
-    fn area(&self) -> f32 {
-        self.half.x * self.half.y
-    }
-
-    /// How far `p` is from its art's box, negative inside.
-    fn distance(&self, p: Vec2) -> f32 {
-        let q = Vec2::from_angle(-self.rotation).rotate(p - self.center);
-        let out = q.abs() - self.half;
-        out.max(Vec2::ZERO).length() + out.max_element().min(0.0)
-    }
-
-    /// How far its box reaches from its middle along `d`.
-    fn reach(&self, d: Vec2) -> f32 {
-        let d = Vec2::from_angle(-self.rotation).rotate(d).abs();
-        d.dot(self.half)
-    }
-
-    /// Roughly the space between its box and `other`'s.
-    fn gap(&self, other: &Item) -> f32 {
-        let towards = (self.center - other.center).normalize_or_zero();
-        self.distance(other.center) - other.reach(towards)
+    pub(crate) fn new(o: &Object, d: Drawn, added: bool) -> Self {
+        let t = &o.transform;
+        let mut offset = d.offset;
+        if o.mirror {
+            offset.x = -offset.x;
+        }
+        Self {
+            id: o.id,
+            name: names::plain(&o.texture),
+            texture: o.texture.clone(),
+            layer: o.layer,
+            shape: Block {
+                center: t.position + Vec2::from_angle(t.rotation).rotate(offset * t.scale),
+                half: d.size * t.scale.abs() * 0.5,
+                rotation: t.rotation,
+            },
+            place: Place::Middle,
+            added,
+        }
     }
 }
 
@@ -387,15 +397,15 @@ impl Side {
         self.from.distance(self.to) / cell
     }
 
-    fn along(&self) -> Vec2 {
+    pub(crate) fn along(&self) -> Vec2 {
         (self.to - self.from).normalize_or_zero()
     }
 
     /// The part of it `item` takes up, if it's against it.
-    fn taken_by(&self, item: &Item, cell: f32) -> Option<Run> {
+    fn taken_by(&self, item: &Block, cell: f32) -> Option<Run> {
         let off = item.center - self.from;
         let depth = off.dot(self.inward);
-        if depth < 0.0 || depth - item.reach(self.inward) > AGAINST * cell {
+        if depth < 0.0 || depth - item.reach(self.inward) > (self.depth + AGAINST) * cell {
             return None;
         }
         let (at, reach) = (off.dot(self.along()), item.reach(self.along()));
@@ -410,7 +420,7 @@ impl Side {
     }
 
     /// Where along it `run` is, in words.
-    fn whereabouts(&self, run: Run, cell: f32) -> String {
+    pub(crate) fn whereabouts(&self, run: Run, cell: f32) -> String {
         let middle = (run.0 + run.1) * 0.5 / self.length(cell);
         let along = self.along();
         let end = match middle {
@@ -465,6 +475,7 @@ fn sides(outer: &[&Vec<Vec2>], spacing: f32, cell: f32) -> (Vec<Side>, bool) {
                     from,
                     to,
                     inward: (to - from).normalize().perp(),
+                    depth: 0.0,
                     openings: Vec::new(),
                     free: Vec::new(),
                 });
@@ -564,6 +575,7 @@ fn add_gap(sides: &mut Vec<Side>, [a, b]: [Vec2; 2], mask: &Mask, cell: f32) {
         from,
         to,
         inward: (to - from).normalize().perp(),
+        depth: 0.0,
         openings: vec![Opening {
             what,
             at: (0.0, length),
@@ -583,6 +595,52 @@ fn name(sides: &mut [Side]) {
             s.name += &same(&ways[..=i]).to_string();
         }
     }
+}
+
+/// A wall, or a path acting as one: its middle line, and how far its art
+/// reaches from that.
+type Barrier = (Vec<Vec2>, f32);
+
+fn barriers(level: &Level, drawn: &impl Fn(&str) -> Option<Drawn>, cell: f32) -> Vec<Barrier> {
+    let closed = |mut points: Vec<Vec2>, closed: bool| {
+        if closed {
+            points.extend(points.first().copied());
+        }
+        points
+    };
+    // Which side the room's on isn't known, so this is the thinner one:
+    // cliffs, the lopsided ones, spread out over their tops.
+    let thin = |d: Drawn| (d.size.y * 0.5 - d.offset.y.abs()).max(0.0);
+    let walls = level.walls.iter().filter_map(|w| {
+        let reach = thin(drawn(&w.texture)?);
+        Some((closed(w.points.clone(), w.closed), reach))
+    });
+    let paths = level.paths.iter().filter(|p| acts_as_wall(p));
+    let paths = paths.filter_map(|p| {
+        let d = drawn(&p.texture)?;
+        let reach = thin(d) * p.width / d.image.y.max(1.0);
+        let reach = reach.min(DEEPEST_PATH * cell);
+        Some((closed(path_centerline(p), p.closed), reach))
+    });
+    walls.chain(paths).collect()
+}
+
+/// How far the art of the wall along `side` reaches into the room, in cells.
+fn depth(side: &Side, walls: &[Barrier], cell: f32) -> f32 {
+    let reach = |p: Vec2| {
+        walls
+            .iter()
+            .flat_map(|(points, reach)| points.windows(2).map(move |w| (w, reach)))
+            .map(|(w, reach)| (distance_to_segment(p, w[0], w[1]), reach))
+            .filter(|&(off, _)| off < 0.6 * cell)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(off, reach)| (reach - off) / cell)
+    };
+    (1..8)
+        .filter_map(|i| reach(side.from.lerp(side.to, i as f32 / 8.0)))
+        .reduce(f32::max)
+        .unwrap_or(USUAL_DEPTH)
+        .clamp(0.0, DEEPEST)
 }
 
 /// What most of the room's floor is, by name.
@@ -630,13 +688,22 @@ fn floor(level: &Level, mask: &Mask, cell: f32) -> Option<String> {
     most.map(names::plain)
 }
 
+/// The level's objects that are things, rather than shading or rubble.
+fn things(level: &Level) -> impl Iterator<Item = &Object> {
+    let objects = level.objects.iter();
+    objects.filter(|o| !names::is_effect(&o.texture) && !names::is_strewn(&o.texture))
+}
+
+/// The scale most of the level's things are at.
+pub(crate) fn usual_scale(level: &Level) -> Option<f32> {
+    let mut scales: Vec<f32> = things(level).map(|o| o.transform.scale.x.abs()).collect();
+    scales.sort_by(f32::total_cmp);
+    scales.get(scales.len() / 2).copied()
+}
+
 /// What the level's things are mostly like, so that new ones match.
 fn style(level: &Level) -> String {
-    let things: Vec<&Object> = level
-        .objects
-        .iter()
-        .filter(|o| !names::is_effect(&o.texture) && !names::is_strewn(&o.texture))
-        .collect();
+    let things: Vec<&Object> = things(level).collect();
     if things.is_empty() {
         return "Style: nothing on this level to match yet.\n".into();
     }
@@ -646,9 +713,7 @@ fn style(level: &Level) -> String {
     }
     let mut woods: Vec<(String, usize)> = woods.into_iter().collect();
     woods.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    let mut scales: Vec<f32> = things.iter().map(|o| o.transform.scale.x.abs()).collect();
-    scales.sort_by(f32::total_cmp);
-    let scale = scales[scales.len() / 2];
+    let scale = usual_scale(level).unwrap_or(1.0);
     let mut out = String::from("Style on this level:");
     if !woods.is_empty() {
         let woods: Vec<String> = woods.iter().map(|(w, n)| format!("{w} ({n})")).collect();
@@ -659,20 +724,20 @@ fn style(level: &Level) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mappie_doc::{Blocks, Color, Portal, Transform, Wall, WallAttachment};
 
-    const CELL: f32 = 256.0;
-    const TABLE: &str =
+    pub const CELL: f32 = 256.0;
+    pub const TABLE: &str =
         "res://packs/a/textures/objects/Furniture/Tables/Table_Wood_Walnut_C_3x2.webp";
-    const CHAIR: &str =
+    pub const CHAIR: &str =
         "res://packs/a/textures/objects/Furniture/Seating/Chair_Wood_Walnut_A_1x1.webp";
-    const RUG: &str = "res://packs/a/textures/objects/Decor/Rug_Red_A_4x3.webp";
-    const BED: &str = "res://packs/a/textures/objects/Furniture/Bedding/Bed_A_2x2.webp";
+    pub const RUG: &str = "res://packs/a/textures/objects/Decor/Rugs/Rug_Red_A_4x3.webp";
+    pub const BED: &str = "res://packs/a/textures/objects/Furniture/Bedding/Bed_A_2x2.webp";
 
     /// Sizes as if each were drawn this many cells big.
-    fn drawn(path: &str) -> Option<Drawn> {
+    pub fn drawn(path: &str) -> Option<Drawn> {
         let cells = match path {
             TABLE => Vec2::new(2.0, 1.0),
             CHAIR => Vec2::new(0.6, 0.6),
@@ -680,10 +745,7 @@ mod tests {
             BED => Vec2::new(1.0, 2.0),
             _ => return None,
         };
-        Some(Drawn {
-            size: cells * CELL,
-            offset: Vec2::ZERO,
-        })
+        Some(Drawn::whole(cells * CELL))
     }
 
     fn wall(id: ElementId, points: &[(f32, f32)], closed: bool) -> Wall {
@@ -705,7 +767,7 @@ mod tests {
         }
     }
 
-    fn object(id: ElementId, texture: &str, x: f32, y: f32) -> Object {
+    pub fn object(id: ElementId, texture: &str, x: f32, y: f32) -> Object {
         Object {
             id,
             transform: Transform {
@@ -726,7 +788,7 @@ mod tests {
 
     /// Two rooms: the left 8 × 8 cells, with a door in the middle of its
     /// south wall and a doorway in the middle of the wall between them.
-    fn house(objects: Vec<Object>) -> Document {
+    pub fn house(objects: Vec<Object>) -> Document {
         let mut doc = Document::new(20, 14);
         let level = &mut doc.levels[0];
         level.walls = vec![
@@ -759,7 +821,15 @@ mod tests {
         doc
     }
 
-    fn room(doc: &Document, added: &[ElementId]) -> Room {
+    pub fn room(doc: &Document, added: &[ElementId]) -> Room {
+        room_with(doc, added, drawn)
+    }
+
+    pub fn room_with(
+        doc: &Document,
+        added: &[ElementId],
+        drawn: impl Fn(&str) -> Option<Drawn>,
+    ) -> Room {
         let spaces = Spaces::find(&doc.levels[0], &doc.grid);
         let picked = spaces.at(Vec2::new(6.0, 6.0) * CELL).unwrap();
         let added = added.iter().copied().collect();
@@ -801,8 +871,8 @@ mod tests {
         let places: Vec<&Place> = r.items.iter().map(|i| &i.place).collect();
         let index = |n| r.sides.iter().position(|s| s.name == n).unwrap();
         assert_eq!(places[0], &Place::Middle);
-        assert_eq!(places[1], &Place::On(0));
-        assert_eq!(places[2], &Place::At(1), "not on the rug");
+        assert_eq!(places[1], &Place::On(10));
+        assert_eq!(places[2], &Place::At(11), "not on the rug");
         assert_eq!(places[3], &Place::Against(vec![index("N"), index("W")]));
         assert_eq!(places[4], &Place::Towards(compass(Vec2::new(1.0, -1.0))));
         assert_eq!(r.items.iter().filter(|i| i.added).count(), 1);
@@ -879,8 +949,8 @@ mod tests {
             "Room: 8 x 8 cells, about 60 square cells. Floor: bare ground.",
             "- N: 7.8 cells; all free",
             "- W: 7.8 cells; all free",
-            "- #1 table wood walnut, 1.6 x 0.8, in the middle",
-            "- #2 chair wood walnut, 0.5 x 0.5, at #1 (yours)",
+            "- #11 table wood walnut, 1.6 x 0.8, in the middle",
+            "- #12 chair wood walnut, 0.5 x 0.5, at #11 (yours)",
             "Strewn about: brick (1).",
             "Style on this level: wood walnut (2); things are mostly at 0.8 of full size.",
         ] {

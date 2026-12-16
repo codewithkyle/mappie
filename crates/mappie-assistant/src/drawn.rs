@@ -16,6 +16,19 @@ pub struct Drawn {
     pub size: Vec2,
     /// From the middle of the image to the middle of the art.
     pub offset: Vec2,
+    /// The whole image's size.
+    pub image: Vec2,
+}
+
+impl Drawn {
+    /// Art that fills its image.
+    pub fn whole(size: Vec2) -> Self {
+        Self {
+            size,
+            offset: Vec2::ZERO,
+            image: size,
+        }
+    }
 }
 
 /// The sizes of assets' art, each measured once.
@@ -65,6 +78,7 @@ fn measure(w: u32, h: u32, alpha: impl Fn(u32, u32) -> u8) -> Drawn {
     Drawn {
         size: high - low,
         offset: (low + high - image) * 0.5,
+        image,
     }
 }
 

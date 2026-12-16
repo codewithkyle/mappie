@@ -840,6 +840,7 @@ dependencies = [
  "mappie-assistant",
  "mappie-doc",
  "mappie-render",
+ "serde_json",
 ]
 
 [[package]]
@@ -1920,6 +1921,8 @@ dependencies = [
  "glam",
  "mappie-assets",
  "mappie-doc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

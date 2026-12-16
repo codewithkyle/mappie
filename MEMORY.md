@@ -548,6 +548,15 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Items:** named from their files (`names.rs`), sized by their solid pixels (`DrawnSizes`), each on, at (seats at tables), against or somewhere in the room. Shading is left out and rubble, sand and the like are only counted.
    - **Style:** the level's woods by count, and the scale most things are at (0.8 in the Outpost, 0.7 in the Hideout).
    - **See it:** `ddtool rooms MAP --at x,y`. The Outpost's hall, the fullest room there, is 43 items and about 3.5 KB of text, and took 70 ms, nearly all reading art for its sizes.
+66. **Placing things by relationship** (2026-12-16; the third part of spec 5). `mappie-assistant/src/place.rs`: `place(doc, level, room, named, batch, drawn)` resolves a JSON batch of `Placement`s (`on`, `around` + `count`, `beside`, `in_front_of`, `against`, `corner`, or just `at`) into objects and lights, as one `Edit`, with a `Report` for each, worded for the model.
+   - **How:** each relationship lists candidate spots with a cost, and the cheapest that fits wins. Fitting means on the floor, off the walls' art, out of the 1 cell in front of each door or gap, and not overlapping what's there. On a table only what's on that table counts. Rugs (by folder) are never in the way and go beneath what they're under.
+   - **Facing** (`names::front`): down in the image, back at the top. Art over 1.2 times taller than wide has its back to the left (fireplaces, weapon racks), except beds, seats, toilets, baths, coffins and bedrolls. From a look at about 70 FA assets.
+   - **Seats** go 0.12 cells under tables and are drawn before them. Around a round table (by name) they're spread evenly; otherwise each goes to the edge with the most space.
+   - **In front of a seat that's at a table** is its place on the table, so "a plate in front of each chair" works.
+   - **Walls' art:** `Side::depth` is how far it reaches in. Paths count for at most 0.2 cells: cliffs' rock ends near their middle line, and the rest is shade.
+   - **Scale** is the level's median, then another level's, then 0.8.
+   - **Lights:** candle, torch and hearth presets, all casting shadows, since without them a candle by a wall lit the grass outside.
+   - **See it:** `ddtool place MAP PLAN.json --at x,y -o OUT.mappie`, then `ddtool render`. Assets are still full paths there; short ids come with search. 13 placements took 24 ms, reading art included.
 
 ## Format knowledge (learned the hard way)
 

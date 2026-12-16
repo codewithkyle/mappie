@@ -151,6 +151,26 @@ enum Command {
         #[arg(long, default_value = "samples")]
         packs: PathBuf,
     },
+    /// Place things in a room as the assistant does, from a JSON list of
+    /// placements, and save the result as a .mappie file.
+    Place {
+        map: PathBuf,
+        /// The placements: how each relates to the room and the others.
+        plan: PathBuf,
+        /// The .mappie file to write.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// A point in the room, x,y in grid cells.
+        #[arg(long, value_delimiter = ',', required = true)]
+        at: Vec<f32>,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+    },
     /// Convert a .dungeondraft_map to a .mappie file.
     Import {
         map: PathBuf,
@@ -285,6 +305,15 @@ fn main() -> Result<()> {
             &dd,
             &packs,
         )?,
+        Command::Place {
+            map,
+            plan,
+            out,
+            at,
+            level,
+            dd,
+            packs,
+        } => place(&map, &plan, &out, &at, level, &dd, &packs)?,
         Command::Import { map, out } => {
             let dd = DdMap::open(&map).with_context(|| format!("parsing {}", map.display()))?;
             let name = map
@@ -519,6 +548,54 @@ fn load_doc(path: &PathBuf) -> Result<mappie_doc::Document> {
     } else {
         Ok(mappie_doc::Document::open(path)?)
     }
+}
+
+fn place(
+    map: &PathBuf,
+    plan: &Path,
+    out: &Path,
+    at: &[f32],
+    level: usize,
+    dd: &Path,
+    packs: &Path,
+) -> Result<()> {
+    use mappie_assistant::{DrawnSizes, Placement, Room};
+    use mappie_doc::spaces::Spaces;
+    anyhow::ensure!(
+        out.extension().is_some_and(|e| e == "mappie"),
+        "the output has to be a .mappie file"
+    );
+    let plan: Vec<Placement> = serde_json::from_slice(&std::fs::read(plan)?)?;
+    let mut doc = load_doc(map)?;
+    let spaces = {
+        let lvl = doc.levels.get(level).context("there's no such level")?;
+        Spaces::find(lvl, &doc.grid)
+    };
+    let &[x, y] = at else {
+        anyhow::bail!("--at takes one x,y pair");
+    };
+    let picked = spaces
+        .at(glam::Vec2::new(x, y) * doc.grid.cell_size)
+        .context("there's no room there")?;
+    let assets = open_assets(dd, packs)?;
+    let sizes = DrawnSizes::new(&assets);
+    let drawn = |p: &str| sizes.get(p);
+    let mut room = Room::new(&doc, level, &spaces, &[picked], &Default::default(), drawn)
+        .context("the room is empty")?;
+    let start = Instant::now();
+    let mut names = Default::default();
+    let (_, reports) =
+        mappie_assistant::place(&mut doc, level, &mut room, &mut names, &plan, &drawn);
+    let took = start.elapsed();
+    for r in &reports {
+        println!("{r}");
+    }
+    println!(
+        "\n{}\nplaced in {took:.2?}",
+        room.describe(&doc.levels[level])
+    );
+    doc.save(out)?;
+    Ok(())
 }
 
 /// Overrides for the document's lighting settings.
