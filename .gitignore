@@ -2,3 +2,4 @@ dd/
 target/
 samples/
 specs/
+.env

@@ -180,6 +180,9 @@ enum Command {
         map: PathBuf,
         /// The placements: how each relates to the room and the others.
         plan: PathBuf,
+        /// A JSON list of changes to make to them afterwards.
+        #[arg(long)]
+        then: Option<PathBuf>,
         /// The .mappie file to write.
         #[arg(short, long)]
         out: PathBuf,
@@ -381,12 +384,13 @@ fn main() -> Result<()> {
         Command::Place {
             map,
             plan,
+            then,
             out,
             at,
             level,
             dd,
             packs,
-        } => place(&map, &plan, &out, &at, level, &dd, &packs)?,
+        } => place(&map, &plan, then.as_deref(), &out, &at, level, &dd, &packs)?,
         Command::Import { map, out } => {
             let dd = DdMap::open(&map).with_context(|| format!("parsing {}", map.display()))?;
             let name = map
@@ -623,22 +627,28 @@ fn load_doc(path: &PathBuf) -> Result<mappie_doc::Document> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place(
     map: &PathBuf,
     plan: &Path,
+    then: Option<&Path>,
     out: &Path,
     at: &[f32],
     level: usize,
     dd: &Path,
     packs: &Path,
 ) -> Result<()> {
-    use mappie_assistant::{Assets, DrawnSizes, Placement, Room};
+    use mappie_assistant::{Assets, Change, DrawnSizes, Placement, Room};
     use mappie_doc::spaces::Spaces;
     anyhow::ensure!(
         out.extension().is_some_and(|e| e == "mappie"),
         "the output has to be a .mappie file"
     );
     let plan: Vec<Placement> = serde_json::from_slice(&std::fs::read(plan)?)?;
+    let then: Vec<Change> = match then {
+        Some(p) => serde_json::from_slice(&std::fs::read(p)?)?,
+        None => Vec::new(),
+    };
     let mut doc = load_doc(map)?;
     let spaces = {
         let lvl = doc.levels.get(level).context("there's no such level")?;
@@ -664,9 +674,13 @@ fn place(
         .context("the room is empty")?;
     let start = Instant::now();
     let mut names = Default::default();
-    let (_, reports) = mappie_assistant::place(
+    let (_, mut reports) = mappie_assistant::place(
         &mut doc, level, &mut room, &mut names, &plan, &asset, &drawn,
     );
+    let (_, changed) = mappie_assistant::change(
+        &mut doc, level, &mut room, &mut names, &then, &asset, &drawn,
+    );
+    reports.extend(changed);
     let took = start.elapsed();
     for r in &reports {
         println!("{r}");

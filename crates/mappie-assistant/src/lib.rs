@@ -12,7 +12,7 @@ pub mod shape;
 pub mod sheet;
 
 pub use drawn::{Drawn, DrawnSizes};
-pub use place::{Placement, Report, place};
+pub use place::{Change, Placement, Report, change, place};
 pub use room::Room;
 pub use search::{Assets, Style};
 pub use shape::Block;

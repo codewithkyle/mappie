@@ -1,7 +1,7 @@
 //! Placing things by how they relate to the room and each other. The model
 //! says "chairs, around the table"; where that is gets worked out here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 
@@ -12,8 +12,13 @@ use serde::Deserialize;
 
 use crate::drawn::Drawn;
 use crate::names;
-use crate::room::{COMPASS, COMPASS_WORDS, Item, Place, Room, compass, usual_scale};
+use crate::room::{COMPASS, COMPASS_WORDS, Item, Lamp, Place, Room, compass, usual_scale};
 use crate::shape::Block;
+
+mod change;
+
+use change::Moving;
+pub use change::{Change, change};
 
 // All in cells.
 
@@ -103,6 +108,9 @@ impl LightKind {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
     pub name: String,
+    /// What was asked for: "placed", "moved", "swapped" or "removed".
+    pub done: &'static str,
+    /// What it was done to.
     pub placed: Vec<ElementId>,
     pub asked: usize,
     /// Something worth knowing about where it went.
@@ -116,11 +124,11 @@ impl fmt::Display for Report {
         let ids: Vec<String> = self.placed.iter().map(|i| format!("#{i}")).collect();
         write!(f, "{}: ", self.name)?;
         match (self.placed.len(), self.asked) {
-            (0, _) => f.write_str("not placed")?,
+            (0, _) => write!(f, "not {}", self.done)?,
             (n, asked) if n < asked => {
-                write!(f, "only {n} of {asked} placed ({})", ids.join(", "))?
+                write!(f, "only {n} of {asked} {} ({})", self.done, ids.join(", "))?;
             }
-            _ => write!(f, "placed ({})", ids.join(", "))?,
+            _ => write!(f, "{} ({})", self.done, ids.join(", "))?,
         }
         for more in self.note.iter().chain(&self.problem) {
             write!(f, "; {more}")?;
@@ -144,16 +152,7 @@ pub fn place(
     asset: &dyn Fn(&str) -> Result<AssetPath, String>,
     drawn: &dyn Fn(&str) -> Option<Drawn>,
 ) -> (Edit, Vec<Report>) {
-    let others = doc.levels.iter().find_map(usual_scale);
-    let scale = usual_scale(&doc.levels[level]).or(others);
-    let mut placer = Placer {
-        room,
-        edit: EditBuilder::new(doc, level, "Assistant"),
-        named,
-        asset,
-        drawn,
-        scale: scale.unwrap_or(DEFAULT_SCALE),
-    };
+    let mut placer = Placer::new(doc, level, room, named, asset, drawn);
     let reports = batch.iter().map(|p| placer.place(p)).collect();
     (placer.edit.finish(), reports)
 }
@@ -162,6 +161,7 @@ pub fn place(
 struct Thing {
     asset: AssetPath,
     drawn: Drawn,
+    scale: f32,
     half: Vec2,
     /// The way it faces in its image.
     front: Vec2,
@@ -191,6 +191,19 @@ impl Thing {
 
     fn deep(&self) -> f32 {
         self.half.dot(self.front.abs())
+    }
+
+    /// What puts its art at `shape`.
+    fn transform(&self, shape: &Block, mirror: bool) -> Transform {
+        let mut offset = self.drawn.offset * self.scale;
+        if mirror {
+            offset.x = -offset.x;
+        }
+        Transform {
+            position: shape.center - shape.world(offset),
+            rotation: shape.rotation,
+            scale: Vec2::splat(self.scale),
+        }
     }
 
     /// Turned so that its long way is `other`'s.
@@ -243,12 +256,39 @@ struct Placer<'a> {
     asset: &'a dyn Fn(&str) -> Result<AssetPath, String>,
     drawn: &'a dyn Fn(&str) -> Option<Drawn>,
     scale: f32,
+    /// What's being moved, taken out of the room meanwhile. It's used up
+    /// before anything new is added.
+    moving: VecDeque<Moving>,
+}
+
+impl<'a> Placer<'a> {
+    fn new(
+        doc: &'a mut Document,
+        level: usize,
+        room: &'a mut Room,
+        named: &'a mut Names,
+        asset: &'a dyn Fn(&str) -> Result<AssetPath, String>,
+        drawn: &'a dyn Fn(&str) -> Option<Drawn>,
+    ) -> Self {
+        let others = doc.levels.iter().find_map(usual_scale);
+        let scale = usual_scale(&doc.levels[level]).or(others);
+        Self {
+            room,
+            edit: EditBuilder::new(doc, level, "Assistant"),
+            named,
+            asset,
+            drawn,
+            scale: scale.unwrap_or(DEFAULT_SCALE),
+            moving: VecDeque::new(),
+        }
+    }
 }
 
 impl Placer<'_> {
     fn place(&mut self, p: &Placement) -> Report {
         let mut report = Report {
             name: p.name.clone(),
+            done: "placed",
             asked: p.count.unwrap_or(1).clamp(1, MOST),
             ..Default::default()
         };
@@ -283,7 +323,18 @@ impl Placer<'_> {
             (None, Some(light)) => return self.light(p, light, at, report),
             _ => return Err("give either an asset or a light".into()),
         };
-        let thing = self.thing(asset)?;
+        let thing = self.thing(asset, self.scale)?;
+        self.arrange(&thing, p, at, report)
+    }
+
+    /// Puts as many of `thing` as `report` asks for where `p` says.
+    fn arrange(
+        &mut self,
+        thing: &Thing,
+        p: &Placement,
+        at: Option<Option<usize>>,
+        report: &mut Report,
+    ) -> Result<(), String> {
         let count = report.asked;
 
         if let Some(name) = &p.around {
@@ -291,20 +342,20 @@ impl Placer<'_> {
             report.asked *= targets.len();
             return targets
                 .into_iter()
-                .try_for_each(|t| self.around(&thing, t, count, report));
+                .try_for_each(|t| self.around(thing, t, count, report));
         }
         if let Some(wall) = &p.against {
             let aims = self.aims(wall, at)?;
             return self
-                .several(&thing, count, report, |me| Ok(me.by_wall(&thing, &aims)))
-                .map_err(|why| format!("{why}. {}", self.walls_with_room(&thing)));
+                .several(thing, count, report, |me| Ok(me.by_wall(thing, &aims)))
+                .map_err(|why| format!("{why}. {}", self.walls_with_room(thing)));
         }
         if let Some(corner) = &p.corner {
             let way = match part(corner)? {
                 Some(way) if way % 2 == 1 => way,
                 _ => return Err("a corner is NE, SE, SW or NW".into()),
             };
-            return self.several(&thing, count, report, |me| Ok(me.in_corner(&thing, way)));
+            return self.several(thing, count, report, |me| Ok(me.in_corner(thing, way)));
         }
         let by = match (&p.on, &p.beside, &p.in_front_of) {
             (Some(name), ..) => Some((name, By::On)),
@@ -317,19 +368,19 @@ impl Placer<'_> {
             let targets = self.find(name)?;
             report.asked *= targets.len();
             return targets.into_iter().try_for_each(|t| {
-                self.several(&thing, count, report, |me| {
+                self.several(thing, count, report, |me| {
                     let target = me.room.item(t).ok_or("it's gone")?;
                     match by {
-                        By::On => me.on(&thing, target, at),
-                        By::Beside => Ok(me.beside(&thing, target, at)),
-                        By::InFront => me.in_front(&thing, target),
+                        By::On => me.on(thing, target, at),
+                        By::Beside => Ok(me.beside(thing, target, at)),
+                        By::InFront => me.in_front(thing, target),
                     }
                 })
             });
         }
         let way = at.flatten();
-        self.several(&thing, count, report, |me| Ok(me.on_floor(&thing, way)))
-            .map_err(|why| format!("{why}. {}", self.parts_with_room(&thing)))
+        self.several(thing, count, report, |me| Ok(me.on_floor(thing, way)))
+            .map_err(|why| format!("{why}. {}", self.parts_with_room(thing)))
     }
 
     /// Places `count` of `thing`, each at the best of `choice`'s spots by then.
@@ -370,16 +421,20 @@ impl Placer<'_> {
         self.room.cell
     }
 
-    fn thing(&self, id: &str) -> Result<Thing, String> {
-        let asset = (self.asset)(id)?;
-        let drawn = (self.drawn)(&asset).ok_or("its picture can't be read")?;
+    fn thing(&self, id: &str, scale: f32) -> Result<Thing, String> {
+        self.known(&(self.asset)(id)?, scale)
+    }
+
+    fn known(&self, asset: &str, scale: f32) -> Result<Thing, String> {
+        let drawn = (self.drawn)(asset).ok_or("its picture can't be read")?;
         Ok(Thing {
             drawn,
-            half: drawn.size * self.scale * 0.5,
-            front: names::front(&asset, drawn.size),
-            flat: names::is_flat(&asset),
-            seat: names::is_seat(&asset),
-            asset,
+            scale,
+            half: drawn.size * scale * 0.5,
+            front: names::front(asset, drawn.size),
+            flat: names::is_flat(asset),
+            seat: names::is_seat(asset),
+            asset: asset.to_owned(),
         })
     }
 
@@ -402,6 +457,12 @@ impl Placer<'_> {
 
     /// What keeps `thing` from being at `shape`, if anything does.
     fn trouble(&self, thing: &Thing, shape: &Block, ground: &Ground) -> Option<String> {
+        let own = self.in_way(thing.flat, shape, ground);
+        own.or_else(|| self.seats_trouble(thing, shape, ground))
+    }
+
+    /// What keeps a thing of any sort from being at `shape`.
+    fn in_way(&self, flat: bool, shape: &Block, ground: &Ground) -> Option<String> {
         let cell = self.cell();
         let in_way =
             |i: &&Item| !names::is_flat(&i.texture) && i.shape.overlaps(shape, SLACK * cell);
@@ -416,12 +477,12 @@ impl Placer<'_> {
         };
         let walled = shape.edge(0.2 * cell).any(|p| {
             let off_floor = !self.room.mask.contains(p, cell);
-            off_floor || !thing.flat && self.in_wall(p)
+            off_floor || !flat && self.in_wall(p)
         });
         if walled {
             return Some("a wall is in the way".into());
         }
-        if thing.flat {
+        if flat {
             return None;
         }
         if let Some(what) = self.doorway(shape) {
@@ -977,14 +1038,12 @@ impl Placer<'_> {
         };
         let layer = below.or(on).map_or_else(|| self.layer(), |i| i.layer);
         let below = below.map(|i| object(i.id));
-        let offset = Vec2::from_angle(shape.rotation).rotate(thing.drawn.offset * self.scale);
-        let mut o = Object {
+        if let Some(moving) = self.moving.pop_front() {
+            return self.settle(moving, thing, shape, layer, below);
+        }
+        let placed = self.edit.add(Element::Object(Object {
             id: 0,
-            transform: Transform {
-                position: shape.center - offset,
-                rotation: shape.rotation,
-                scale: Vec2::splat(self.scale),
-            },
+            transform: thing.transform(&shape, false),
             mirror: false,
             texture: thing.asset.clone(),
             layer,
@@ -994,18 +1053,36 @@ impl Placer<'_> {
             height: Default::default(),
             glow: None,
             in_water: false,
-        };
-        let placed = self.edit.add(Element::Object(o.clone()));
-        if let Some(index) = below.and_then(|b| self.edit.level().index_of(b)) {
-            self.edit.move_to(placed, index);
+        }));
+        if let Some(b) = below {
+            self.draw_below(placed, b);
         }
-        o.id = placed.id;
-        self.room.items.push(Item::new(&o, thing.drawn, true));
+        self.enter(placed.id, thing.drawn, true);
+        self.refresh();
+        placed.id
+    }
+
+    /// Moves `e` right beneath `other` in drawing order.
+    fn draw_below(&mut self, e: ElementRef, other: ElementRef) {
+        let level = self.edit.level();
+        if let (Some(from), Some(to)) = (level.index_of(e), level.index_of(other)) {
+            self.edit.move_to(e, if from < to { to - 1 } else { to });
+        }
+    }
+
+    /// Lists an object of the level as being in the room.
+    fn enter(&mut self, id: ElementId, drawn: Drawn, added: bool) {
+        if let Some(Element::Object(o)) = self.edit.level().element(object(id)) {
+            self.room.items.push(Item::new(&o, drawn, added));
+        }
+    }
+
+    /// Works out how everything stands, after items came or went.
+    fn refresh(&mut self) {
         let level = self.edit.level();
         let order = |i: &Item| (i.layer, level.index_of(object(i.id)));
         self.room.items.sort_by_cached_key(order);
         self.room.arrange();
-        placed.id
     }
 
     /// The layer most of the room's things are on.
@@ -1025,36 +1102,42 @@ impl Placer<'_> {
         at: Option<Option<usize>>,
         report: &mut Report,
     ) -> Result<(), String> {
-        let positions: Vec<Vec2> = match &p.on {
-            Some(name) => {
-                let items = self.find(name)?;
-                let items = items.iter().filter_map(|&i| self.room.item(i));
-                items.map(|i| i.shape.center).collect()
-            }
-            None if p.around.is_some()
-                || p.beside.is_some()
-                || p.in_front_of.is_some()
-                || p.against.is_some()
-                || p.corner.is_some() =>
-            {
-                return Err("lights go on something, or at a part of the room".into());
-            }
-            None => {
-                let room = &self.room;
-                let part = at.flatten().map_or(Vec2::ZERO, way) / 3.0;
-                vec![(room.low + room.high) * 0.5 + part * (room.high - room.low)]
-            }
-        };
+        let positions = self.light_positions(p, at)?;
         report.asked = positions.len();
         for position in positions {
-            if !self.room.mask.contains(position, self.cell()) {
-                return Err("that's outside the room's walls".into());
-            }
             let placed = self.edit.add(Element::Light(kind.at(position)));
             report.placed.push(placed.id);
-            self.room.lights += 1;
+            self.room.lights.push(Lamp {
+                id: placed.id,
+                position,
+                added: true,
+            });
         }
         Ok(())
+    }
+
+    /// Where lights go: on each thing named, or at a part of the room.
+    fn light_positions(
+        &self,
+        p: &Placement,
+        at: Option<Option<usize>>,
+    ) -> Result<Vec<Vec2>, String> {
+        let others = [&p.around, &p.beside, &p.in_front_of, &p.against, &p.corner];
+        if others.iter().any(|o| o.is_some()) {
+            return Err("lights go on something, or at a part of the room".into());
+        }
+        if let Some(name) = &p.on {
+            let items = self.find(name)?;
+            let items = items.iter().filter_map(|&i| self.room.item(i));
+            return Ok(items.map(|i| i.shape.center).collect());
+        }
+        let room = &self.room;
+        let part = at.flatten().map_or(Vec2::ZERO, way) / 3.0;
+        let position = (room.low + room.high) * 0.5 + part * (room.high - room.low);
+        if !room.mask.contains(position, room.cell) {
+            return Err("that's outside the room's walls".into());
+        }
+        Ok(vec![position])
     }
 
     // What would work instead.
@@ -1353,5 +1436,146 @@ mod tests {
         assert!(said[6].contains("It fits against: E, S, W"), "{}", said[6]);
         assert!(said[7].contains("\"a\" wasn't placed"), "{}", said[7]);
         assert!(!said.iter().any(|s| s.contains("res://")));
+    }
+
+    /// `batch` placed, then `changes` made, and what those said.
+    fn rerun(doc: &mut Document, batch: &str, changes: &str) -> (Room, Names, Vec<String>, Edit) {
+        let mut r = room_with(doc, &[], drawn);
+        let mut named = Names::new();
+        let batch: Vec<Placement> = serde_json::from_str(batch).unwrap();
+        let (_, reports) = place(doc, 0, &mut r, &mut named, &batch, &asset, &drawn);
+        assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+        let changes: Vec<Change> = serde_json::from_str(changes).unwrap();
+        let (edit, said) = change(doc, 0, &mut r, &mut named, &changes, &asset, &drawn);
+        (r, named, said.iter().map(Report::to_string).collect(), edit)
+    }
+
+    fn dinner() -> String {
+        format!(
+            r#"[{{"name": "rug", "asset": "{RUG}"}},
+                {{"name": "table", "asset": "{TABLE}", "on": "rug"}},
+                {{"name": "chairs", "asset": "{CHAIR}", "around": "table", "count": 4}},
+                {{"name": "candle", "asset": "{CANDLE}", "on": "table", "at": "W"}},
+                {{"name": "glow", "light": "candle", "on": "candle"}}]"#
+        )
+    }
+
+    fn shape(r: &Room, id: ElementId) -> Block {
+        r.item(id).unwrap().shape
+    }
+
+    #[test]
+    fn a_moved_table_brings_its_chairs_and_candle() {
+        let mut doc = full_size(Vec::new());
+        let (r, named, said, mut edit) =
+            rerun(&mut doc, &dinner(), r#"[{"what": "table", "at": "NE"}]"#);
+        assert!(said[0].starts_with("table: moved (#"), "{}", said[0]);
+        let table = r.item(named["table"][0]).unwrap();
+        assert!(table.shape.center.x > 7.0 * CELL && table.shape.center.y < 5.0 * CELL);
+        for &c in &named["chairs"] {
+            let c = r.item(c).unwrap();
+            assert_eq!(c.place, Place::At(table.id));
+            let towards = (table.shape.center - c.shape.center).normalize();
+            assert!(c.shape.world(Vec2::Y).dot(towards) > 0.8);
+        }
+        let candle = r.item(named["candle"][0]).unwrap();
+        assert_eq!(candle.place, Place::On(table.id));
+        let light = &doc.levels[0].lights[0];
+        assert!(light.position.distance(candle.shape.center) < 1.0);
+        // The rug stays, and everything's still drawn in the right order.
+        let rug = shape(&r, named["rug"][0]).center / CELL;
+        assert!(near(rug, 6.0, 6.0));
+        let drawn: Vec<&str> = r.items.iter().map(|i| &*i.texture).collect();
+        assert_eq!(drawn, [RUG, CHAIR, CHAIR, CHAIR, CHAIR, TABLE, CANDLE]);
+        // What the room says is so is what's on the map.
+        let again = room_with(&doc, &[], self::drawn);
+        for i in &again.items {
+            assert!(shape(&r, i.id).center.distance(i.shape.center) < 1.0);
+        }
+        edit.undo(&mut doc);
+        assert!(near(doc.levels[0].lights[0].position / CELL, 5.4, 6.0));
+    }
+
+    #[test]
+    fn swaps_keep_the_place_and_what_goes_by_it() {
+        let mut doc = full_size(Vec::new());
+        let bed = format!(r#"[{{"name": "bed", "asset": "{CHAIR}", "corner": "NW"}}]"#);
+        let swap = format!(r#"[{{"what": "bed", "asset": "{BED}"}}]"#);
+        let (r, named, said, _) = rerun(&mut doc, &bed, &swap);
+        assert!(said[0].starts_with("bed: swapped"), "{}", said[0]);
+        // Its back stays at the wall, though it's wider and longer.
+        let bed = shape(&r, named["bed"][0]).center / CELL;
+        assert!(near(bed, 2.75, 3.3), "{bed}");
+
+        let mut doc = full_size(Vec::new());
+        let swap = format!(r#"[{{"what": "table", "asset": "{ROUND}"}}]"#);
+        let (r, named, said, _) = rerun(&mut doc, &dinner(), &swap);
+        assert!(said[0].starts_with("table: swapped"), "{}", said[0]);
+        let table = r.item(named["table"][0]).unwrap();
+        assert_eq!(table.texture, ROUND);
+        for &c in &named["chairs"] {
+            let gap = table.shape.distance(shape(&r, c).center) / CELL;
+            assert!((gap - 0.18).abs() < 0.02, "{gap}");
+        }
+        let candle = r.item(named["candle"][0]).unwrap();
+        assert_eq!(candle.place, Place::On(table.id));
+    }
+
+    #[test]
+    fn removing_takes_whats_on_it_but_not_the_chairs_or_whats_on_rugs() {
+        let mut doc = full_size(Vec::new());
+        let changes = r#"[{"what": "rug", "remove": true}, {"what": "table", "remove": true}]"#;
+        let (r, named, said, mut edit) = rerun(&mut doc, &dinner(), changes);
+        assert!(said[0].starts_with("rug: removed"));
+        assert!(said[1].contains("with what was on it: #"), "{}", said[1]);
+        let left: Vec<ElementId> = r.items.iter().map(|i| i.id).collect();
+        assert_eq!(left, named["chairs"]);
+        assert!(r.lights.is_empty() && doc.levels[0].lights.is_empty());
+        edit.undo(&mut doc);
+        assert_eq!(doc.levels[0].objects.len(), 8);
+        assert_eq!(doc.levels[0].lights.len(), 1);
+    }
+
+    #[test]
+    fn chairs_can_go_to_another_table() {
+        let mut doc = full_size(vec![object(10, TABLE, 4.2, 3.2)]);
+        let batch = format!(
+            r#"[{{"name": "t", "asset": "{TABLE}", "at": "S"}},
+                {{"name": "chairs", "asset": "{CHAIR}", "around": "t", "count": 2}}]"#
+        );
+        let changes = r##"[{"what": "chairs", "around": "#10"}, {"what": "t", "beside": "t"}]"##;
+        let (r, named, said, _) = rerun(&mut doc, &batch, changes);
+        assert!(said[0].starts_with("chairs: moved"), "{}", said[0]);
+        for c in &named["chairs"] {
+            assert_eq!(r.item(*c).unwrap().place, Place::At(10));
+        }
+        assert!(said[1].contains("would be moving with it"), "{}", said[1]);
+    }
+
+    #[test]
+    fn the_users_things_change_only_if_asked_and_failures_change_nothing() {
+        let mut doc = full_size(vec![
+            object(10, TABLE, 6.0, 6.0),
+            object(11, CANDLE, 6.0, 6.0),
+        ]);
+        let before = doc.levels[0].objects.clone();
+        let changes = format!(
+            r##"[{{"what": "#10", "remove": true}},
+                {{"what": "#10", "at": "N"}},
+                {{"what": "#10", "users": true}},
+                {{"what": "#10", "users": true, "on": "#11"}},
+                {{"what": "#11", "users": true, "asset": "{RUG}"}},
+                {{"what": "#10", "users": true, "against": "NE"}}]"##
+        );
+        let (r, _, said, _) = rerun(&mut doc, "[]", &changes);
+        assert!(said[0].contains("(#10) is the user's"), "{}", said[0]);
+        assert!(said[1].contains("is the user's"), "{}", said[1]);
+        assert!(said[2].contains("say what to change"), "{}", said[2]);
+        assert!(said[3].contains("moving with it"), "{}", said[3]);
+        assert!(said[4].starts_with("#11: not swapped"), "{}", said[4]);
+        assert!(said[5].starts_with("#10: not moved"), "{}", said[5]);
+        assert_eq!(doc.levels[0].objects, before);
+        assert_eq!(r.items.len(), 2);
+        assert_eq!(r.items[1].place, Place::On(10));
     }
 }

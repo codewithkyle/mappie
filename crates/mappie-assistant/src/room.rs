@@ -109,6 +109,15 @@ pub struct Item {
     pub added: bool,
 }
 
+/// A light in the room.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lamp {
+    pub id: ElementId,
+    pub position: Vec2,
+    /// The assistant put it there.
+    pub added: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Room {
     pub cell: f32,
@@ -127,7 +136,7 @@ pub struct Room {
     pub items: Vec<Item>,
     /// Rubble and the like, and how much of it.
     pub strewn: BTreeMap<String, usize>,
-    pub lights: usize,
+    pub lights: Vec<Lamp>,
 }
 
 impl Room {
@@ -181,7 +190,12 @@ impl Room {
                 .lights
                 .iter()
                 .filter(|l| mask.contains(l.position, cell))
-                .count(),
+                .map(|l| Lamp {
+                    id: l.id,
+                    position: l.position,
+                    added: added.contains(&l.id),
+                })
+                .collect(),
             mask,
         };
         out.fill(level, added, drawn);
@@ -363,7 +377,7 @@ impl Room {
                 .collect();
             let _ = writeln!(out, "Strewn about: {}.", strewn.join(", "));
         }
-        let _ = writeln!(out, "Lights in it: {}.", self.lights);
+        let _ = writeln!(out, "Lights in it: {}.", self.lights.len());
         out.push_str(&style(level));
         out
     }

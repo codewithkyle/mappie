@@ -564,6 +564,12 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Recolourable art** is left out where there's finished art: as it comes, it's plain red.
    - **Pictures:** `sheet.rs` draws up to 24 numbered, cropped to their art. They show what names don't: FA's plain beds are bare mattresses, with blankets and pillows separate.
    - **See it:** `ddtool search walnut bed`, `ddtool sheet 812/walnut 90 -o sheet.png`.
+68. **Changing what's there** (2026-12-16; the last of spec 5's tools). `mappie-assistant/src/place/change.rs`: `change(...)` takes a batch of `Change`s: remove, another asset or kind of light, or a move in the same words as a placement.
+   - **What comes along:** what's on a thing, the seats at it and the lights over them (`Moving`, `Frame::carry`). A spot only counts if its seats fit too. Rugs go alone. Removing a table takes what's on it, but leaves the chairs.
+   - **How:** moving things are taken out of the room, then go through the same code as placing; `put` uses up `moving` before adding anything new. What doesn't fit goes back.
+   - **The user's own things** are refused unless `users` is set, which the model is to do only when they asked. Also when they're on something being removed.
+   - **Swaps** keep the facing, the back to the wall and the scale, and can shift up to a cell sideways.
+   - **See it:** `ddtool place MAP PLAN.json --then CHANGES.json ...`.
 
 ## Format knowledge (learned the hard way)
 
