@@ -1685,6 +1685,54 @@ fn scaling_with_ctrl_keeps_the_object_under_the_cursor() {
 }
 
 #[test]
+fn the_wheel_sets_the_range_of_the_light_to_place() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::NONE, Key::L);
+    wait_until(&mut h, |app| app.light_catalog.is_some());
+    let shape = h.state().lights.chosen.clone().unwrap();
+    let view = h.state().viewport.last_view.unwrap();
+    // Off the middle, so that the map would move if it zoomed.
+    let at = view.rect.center() + egui::vec2(37.0, 23.0);
+    let zoom = |h: &Harness<App>| h.state().viewport.camera.zoom;
+    let before = zoom(&h);
+    h.hover_at(at);
+    wait_until(&mut h, |app| app.thumbs.preview(&shape).is_some());
+
+    assert_eq!(h.state().lights.range, 5.0);
+    for _ in 0..3 {
+        wheel(&mut h, at, Modifiers::COMMAND, 1.0);
+    }
+    assert_eq!(h.state().lights.range, 8.0);
+    wheel_holding(&mut h, at, Modifiers::COMMAND, -1.0);
+    assert_eq!(h.state().lights.range, 7.0);
+    shot(&mut h, "light-wheel");
+
+    // Clicked with Ctrl still held, it goes under the cursor with that
+    // range, not onto the grid.
+    press(&h, at, true, Modifiers::COMMAND);
+    h.step();
+    press(&h, at, false, Modifiers::COMMAND);
+    h.step();
+    let placed = current_level(&h).lights.last().unwrap().clone();
+    assert_eq!(placed.range, 7.0);
+    assert!(placed.position.distance(view.to_world(at)) < 0.5);
+
+    // A range too big for the window still says what it is.
+    wheel_holding(&mut h, at, Modifiers::COMMAND, 30.0);
+    assert_eq!(h.state().lights.range, 37.0);
+    shot(&mut h, "light-wheel-far");
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(5);
+    assert_eq!(zoom(&h), before, "the map didn't zoom");
+
+    // Without Ctrl the wheel still zooms.
+    wheel(&mut h, at, Modifiers::NONE, 1.0);
+    h.run_steps(5);
+    assert!(zoom(&h) > before);
+    assert_eq!(h.state().lights.range, 37.0);
+}
+
+#[test]
 fn q_and_the_button_reroll_the_object_to_place() {
     let Some(mut h) = harness() else { return };
     key(&mut h, Modifiers::NONE, Key::O);

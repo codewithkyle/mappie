@@ -891,6 +891,11 @@ impl Wheel {
         }
     }
 
+    /// Whether Ctrl is held and the wheel has turned with it.
+    pub fn is_scaling(&self) -> bool {
+        self.ctrl == Ctrl::Scale
+    }
+
     /// Whether what's about to be placed snaps, given its Snap setting.
     pub fn snaps(&self, setting: bool) -> bool {
         setting != (self.ctrl == Ctrl::Snap)
@@ -906,21 +911,28 @@ impl Wheel {
         scale: &mut f32,
         rotation: &mut f32,
     ) {
-        if !takes {
-            self.wheel = 0.0;
-            return;
-        }
-        self.wheel += std::mem::take(&mut self.notches);
-        let steps = self.wheel.trunc();
+        let steps = self.steps(takes);
         if steps == 0.0 {
             return;
         }
-        self.wheel -= steps;
         if modifiers.command {
             *scale = wheel_scale(*scale, steps);
         } else {
             *rotation = wheel_rotation(*rotation, steps);
         }
+    }
+
+    /// The whole notches claimed, up above zero, keeping what's left of one
+    /// for the next. `takes` is whether the wheel is wanted now at all.
+    pub fn steps(&mut self, takes: bool) -> f32 {
+        if !takes {
+            self.wheel = 0.0;
+            return 0.0;
+        }
+        self.wheel += std::mem::take(&mut self.notches);
+        let steps = self.wheel.trunc();
+        self.wheel -= steps;
+        steps
     }
 }
 

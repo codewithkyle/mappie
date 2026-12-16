@@ -1170,6 +1170,7 @@ impl eframe::App for App {
                     && match (&mut self.pasting, self.tool) {
                         (Some(p), _) => p.placer.claim_wheel(ui),
                         (None, Tool::Object) => self.objects.claim_wheel(ui),
+                        (None, Tool::Light) => self.lights.claim_wheel(ui),
                         (None, Tool::Prefab) => {
                             self.prefabs.claim_wheel(ui, self.prefab_library.as_ref())
                         }

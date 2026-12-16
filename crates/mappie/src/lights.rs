@@ -1,5 +1,6 @@
 //! The light tool: pick a light's shape, then click the map to place it,
-//! or drag out from where it goes to set how far it reaches.
+//! or drag out from where it goes to set how far it reaches. Ctrl and the
+//! wheel set that too, before it's placed.
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
 use glam::Vec2;
@@ -7,7 +8,7 @@ use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{EditBuilder, Element};
 use mappie_doc::{AssetPath, Color, Light};
 
-use crate::objects::{AssetBrowser, Catalog};
+use crate::objects::{AssetBrowser, Catalog, Wheel};
 use crate::select::{self, ACCENT, Changed, LIGHT_ICON_RADIUS, Target};
 use crate::theme;
 use crate::thumbs::{Form, Thumbnails};
@@ -21,6 +22,9 @@ const DEFAULT_COLOR: Color = Color::rgba(0xff, 0xad, 0x58, 0xff);
 /// Range limits, in cells.
 const MIN_RANGE: f32 = 0.5;
 const MAX_RANGE: f32 = 40.0;
+/// The shortest range the wheel goes down to, so that it stays on whole
+/// cells from there.
+const MIN_WHEEL_RANGE: f32 = 1.0;
 /// How strongly the preview adds its light to the map.
 const PREVIEW_STRENGTH: f32 = 0.6;
 
@@ -35,8 +39,9 @@ pub struct LightTool {
     /// Radians, clockwise.
     pub rotation: f32,
     pub shadows: bool,
-    /// Snap to half cells. Ctrl inverts it.
+    /// Snap to half cells. Moving with Ctrl held inverts it.
     pub snap: bool,
+    wheel: Wheel,
     /// Where a drag setting the range started.
     drag: Option<Vec2>,
 }
@@ -52,6 +57,7 @@ impl Default for LightTool {
             rotation: 0.0,
             shadows: true,
             snap: false,
+            wheel: Wheel::default(),
             drag: None,
         }
     }
@@ -137,8 +143,15 @@ impl LightTool {
             ui.checkbox(&mut self.shadows, "Shadows")
                 .on_hover_text("Walls and other blockers cast shadows from this light.");
             ui.checkbox(&mut self.snap, "Snap")
-                .on_hover_text("Snap to half grid cells. Hold Ctrl to invert.");
+                .on_hover_text("Snap to half grid cells. Hold Ctrl while moving to invert.");
         });
+    }
+
+    /// Takes this frame's Ctrl wheel notches, before the map sees them.
+    /// Returns whether the map must leave the wheel alone.
+    pub fn claim_wheel(&mut self, ui: &egui::Ui) -> bool {
+        let chosen = self.chosen.is_some();
+        self.wheel.claim(ui, |m| chosen && m.command)
     }
 
     /// Handles input over the map and shows the light about to be placed.
@@ -153,6 +166,16 @@ impl LightTool {
     ) -> Changed {
         let mut changed = Changed::default();
         let modifiers = ui.input(|i| i.modifiers);
+        if !panning && response.hovered() {
+            // A drag sets the range itself.
+            let takes = self.chosen.is_some() && modifiers.command && self.drag.is_none();
+            let steps = self.wheel.steps(takes);
+            if steps != 0.0 {
+                self.step_range(steps);
+                // The slider beside the map has already been drawn.
+                ui.ctx().request_repaint();
+            }
+        }
         if !panning && !ui.ctx().egui_wants_keyboard_input() {
             let key = |m: Modifiers, k: Key| ui.input_mut(|i| i.consume_key(m, k));
             if self.drag.is_some() && key(Modifiers::NONE, Key::Escape) {
@@ -167,7 +190,7 @@ impl LightTool {
 
         let cell = t.doc.grid.cell_size;
         let step = cell * 0.5;
-        let snapping = self.snap != modifiers.command;
+        let snapping = self.wheel.snaps(self.snap);
         let snap = |p: Vec2| {
             if snapping {
                 (p / step).round() * step
@@ -235,6 +258,15 @@ impl LightTool {
         }
     }
 
+    /// Changes the range by whole cells, within its limits.
+    fn step_range(&mut self, cells: f32) {
+        if cells > 0.0 {
+            self.range = (self.range + cells).min(MAX_RANGE);
+        } else if cells < 0.0 && self.range > MIN_WHEEL_RANGE {
+            self.range = (self.range + cells).max(MIN_WHEEL_RANGE);
+        }
+    }
+
     fn turn(&mut self, by: f32) {
         self.rotation = (self.rotation + by).rem_euclid(std::f32::consts::TAU);
     }
@@ -264,9 +296,11 @@ impl LightTool {
         let stroke = egui::Stroke::new(1.0, ACCENT);
         painter.circle_stroke(at, radius, stroke);
         painter.circle_stroke(at, 3.0, stroke);
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.wheel.is_scaling() {
+            // Over the top of the circle, or the map's if that's out of view.
+            let top = (at.y - radius - 4.0).max(view.rect.top() + 20.0);
             painter.text(
-                at + egui::vec2(0.0, -radius - 4.0),
+                Pos2::new(at.x, top),
                 egui::Align2::CENTER_BOTTOM,
                 format!("{:.1} cells", self.range),
                 egui::FontId::proportional(13.0),
@@ -342,6 +376,23 @@ mod tests {
         assert_eq!(tool.range, 7.5);
         tool.set_range_from(500.0);
         assert_eq!(tool.range, MAX_RANGE);
+    }
+
+    #[test]
+    fn the_wheel_steps_the_range_by_whole_cells_within_its_limits() {
+        let mut tool = LightTool::default();
+        let mut step = |from: f32, cells: f32| {
+            tool.range = from;
+            tool.step_range(cells);
+            tool.range
+        };
+        assert_eq!(step(5.0, 1.0), 6.0);
+        assert_eq!(step(5.0, -3.0), 2.0);
+        assert_eq!(step(5.5, 1.0), 6.5);
+        assert_eq!(step(2.0, -5.0), 1.0);
+        assert_eq!(step(39.5, 1.0), MAX_RANGE);
+        // Already shorter than the wheel goes, it isn't made longer.
+        assert_eq!(step(0.5, -1.0), 0.5);
     }
 
     #[test]

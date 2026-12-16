@@ -138,6 +138,7 @@ const COLUMNS: [&[Group]; 3] = [
             &[
                 ("Click", "Place the light"),
                 ("Drag", "Place it, dragging out to set its range"),
+                ("Ctrl+wheel", "Change its range by 1 cell"),
                 ("R / Shift+R", "Turn it 90° / −90°"),
                 ("Alt+click", "Pick up a light from the map"),
                 ("Esc", "Drop the drag"),

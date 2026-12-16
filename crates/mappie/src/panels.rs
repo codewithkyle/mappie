@@ -1577,8 +1577,8 @@ impl App {
             Tool::Door if self.doors.chosen.is_none() => "Choose a door or window from the list",
             Tool::Door => "Click a wall to set it there  ·  F flip  ·  Alt+click to pick one up",
             Tool::Light => {
-                "Click to place  ·  Drag out to set its range  ·  R turn  ·  Alt+click to pick \
-                 one up"
+                "Click to place  ·  Drag out or Ctrl+wheel to set its range  ·  R turn  ·  \
+                 Alt+click to pick one up"
             }
             Tool::Terrain => {
                 "Drag to paint  ·  1-9 change layer  ·  [ ] brush size  ·  Alt+click picks the \
