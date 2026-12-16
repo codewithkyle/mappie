@@ -1406,6 +1406,54 @@ fn export_writes_the_whole_map_to_a_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What's exported is what the window shows, colour for colour.
+#[test]
+fn an_exports_colours_are_the_windows() {
+    let Some(mut h) = harness() else { return };
+    let dir = std::env::temp_dir().join(format!("mappie-ui-colours-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    key(&mut h, Modifiers::NONE, Key::T);
+    let app = h.state_mut();
+    app.view.show_grid = false;
+    app.export = crate::export::Settings {
+        pixels_per_cell: 16,
+        ..Default::default()
+    };
+    let grid = app.doc.as_ref().unwrap().doc.grid.clone();
+    h.hover_at(Pos2::new(5.0, 890.0));
+    h.run_steps(2);
+    let rect = h.state().viewport.last_view.unwrap().rect;
+    let settings = h.state().export;
+    // On whole pixels of the window, as the picture is.
+    let size = settings.size(&grid);
+    let corner = (rect.center() - egui::vec2(size.x as f32, size.y as f32) * 0.5).floor();
+    let off = corner + egui::vec2(size.x as f32, size.y as f32) * 0.5 - rect.center();
+    let mut camera = settings.camera(&grid);
+    camera.center -= Vec2::new(off.x, off.y) / camera.zoom;
+    h.state_mut().viewport.camera = camera;
+    h.run_steps(2);
+    let window = h.render().expect("render");
+
+    h.state_mut().export_to(dir.join("map.png"));
+    wait_for_export(&mut h);
+    let picture = image::open(dir.join("map.png")).unwrap().to_rgba8();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (mut worst, mut total) = (0, 0u64);
+    for (x, y, p) in picture.enumerate_pixels() {
+        let w = window.get_pixel(corner.x as u32 + x, corner.y as u32 + y);
+        for c in 0..3 {
+            let d = p[c].abs_diff(w[c]);
+            worst = worst.max(d);
+            total += u64::from(d);
+        }
+    }
+    let mean = total as f64 / (picture.width() * picture.height() * 3) as f64;
+    assert!(
+        worst <= 1,
+        "a colour is off by {worst}, {mean:.3} on average"
+    );
+}
+
 #[test]
 fn exports_for_tabletops_with_walls_doors_and_lights() {
     let Some(mut h) = harness() else { return };
