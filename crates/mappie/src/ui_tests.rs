@@ -5577,3 +5577,319 @@ fn a_roofs_edge_doesnt_keep_what_lies_under_it_from_being_dragged() {
     click(&mut h, on_edge, Modifiers::NONE);
     assert_eq!(selection(&h)[0].kind, Kind::Roof);
 }
+
+/// Stands in for a model: each request waits to be let go on, then puts up
+/// a torch, says so, and is done.
+struct Pretend {
+    go: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    placed: usize,
+}
+
+impl mappie_assistant::Provider for Pretend {
+    fn send(
+        &mut self,
+        _: &str,
+        _: &[mappie_assistant::provider::Tool],
+        next: mappie_assistant::provider::Next,
+        _: &mappie_assistant::Stop,
+    ) -> Result<mappie_assistant::provider::Reply, String> {
+        use mappie_assistant::provider::{Call, Next, Reply};
+        let Next::Prompt(prompt) = next else {
+            // Told how it went. Wait before saying it's done.
+            let _ = self.go.lock().unwrap().recv();
+            return Ok(Reply {
+                text: "Put up a torch.".into(),
+                ..Default::default()
+            });
+        };
+        if prompt.ends_with("fail") {
+            return Err("the line went dead".into());
+        }
+        self.asked.lock().unwrap().push(prompt);
+        self.placed += 1;
+        let at = ["N", "S", "E"][self.placed - 1];
+        Ok(Reply {
+            calls: vec![Call {
+                id: "1".into(),
+                name: "place".into(),
+                input: serde_json::json!({"things": [{"name": at, "light": "torch", "at": at}]}),
+            }],
+            usage: mappie_assistant::Usage {
+                input: 1234,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    fn clear(&mut self) {}
+}
+
+/// A map with two rooms side by side, the assistant's tab open, and a
+/// [`Pretend`] model. Sending on the first lets a request go on; the second
+/// is what was asked. Then the middles of the two rooms on screen.
+#[allow(clippy::type_complexity)]
+fn assistant_app() -> Option<(
+    Harness<'static, App>,
+    std::sync::mpsc::Sender<()>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    [Pos2; 2],
+)> {
+    let mut h = levels_app()?;
+    let (left, _) = around_middle(&h, Vec2::new(-6.0, -3.0));
+    let (right, _) = around_middle(&h, Vec2::new(6.0, 3.0));
+    let middle = (left.x + right.x) * 0.5;
+    let (go, wait) = std::sync::mpsc::channel();
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let app = h.state_mut();
+        let open = app.doc.as_mut().unwrap();
+        for (a, b) in [(left.x, middle), (middle, right.x)] {
+            let id = open.doc.next_id;
+            open.doc.next_id += 1;
+            open.doc.levels[app.level].walls.push(mappie_doc::Wall {
+                id,
+                points: vec![
+                    Vec2::new(a, left.y),
+                    Vec2::new(b, left.y),
+                    Vec2::new(b, right.y),
+                    Vec2::new(a, right.y),
+                ],
+                closed: true,
+                texture: String::new(),
+                color: mappie_doc::Color::WHITE,
+                kind: 0,
+                joint: 0,
+                normalize_uv: false,
+                shadow: false,
+                blocks: mappie_doc::Blocks::LightAndVision,
+                blocked_side: Default::default(),
+            });
+        }
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        let asked = std::sync::Arc::clone(&asked);
+        app.assistant.pretend = Some(std::sync::Arc::new(move || {
+            Box::new(Pretend {
+                go: wait.clone(),
+                asked: asked.clone(),
+                placed: 0,
+            })
+        }));
+    }
+    let (_, a) = around_middle(&h, Vec2::new(-3.0, 0.0));
+    let (_, b) = around_middle(&h, Vec2::new(3.0, 0.0));
+    Some((h, go, asked, [a, b]))
+}
+
+/// Chooses Claude, with a key in the tests' own store.
+fn set_up_assistant(h: &mut Harness<App>) {
+    let app = h.state_mut();
+    app.settings.assistant.maker = Some(crate::keys::Maker::Anthropic);
+    let keys = &app.assistant.setup.keys;
+    keys.store(crate::keys::Maker::Anthropic, "pretend-key")
+        .unwrap();
+    h.step();
+}
+
+fn ask(h: &mut Harness<App>, prompt: &str) {
+    h.run_steps(2);
+    h.event(Event::Text(prompt.into()));
+    h.step();
+    key(h, Modifiers::NONE, Key::Enter);
+}
+
+#[test]
+fn the_assistant_is_off_until_its_set_up() {
+    let Some((mut h, _go, _asked, [room, _])) = assistant_app() else {
+        return;
+    };
+    button(&mut h, "Assistant");
+    h.run_steps(2);
+    shot(&mut h, "assistant-off");
+    click(&mut h, room, Modifiers::NONE);
+    assert_eq!(
+        h.state().assistant.room,
+        None,
+        "there's nothing to pick for"
+    );
+
+    button(&mut h, "Set Up…");
+    h.run_steps(2);
+    assert!(h.state().assistant.setup.open);
+    h.get_by_label("GPT").click();
+    h.run_steps(3);
+    h.get_by_label("Claude").click();
+    h.run_steps(3);
+    wait_until(&mut h, |app| {
+        let ctx = egui::Context::default();
+        let maker = crate::keys::Maker::Anthropic;
+        app.assistant.setup.place(&ctx, maker).is_some()
+    });
+    h.run_steps(2);
+    shot(&mut h, "assistant-setup");
+    h.get_by_role(Role::PasswordInput).click();
+    h.run_steps(2);
+    h.event(Event::Text("pretend-key".into()));
+    h.run_steps(2);
+    button(&mut h, "Save Key");
+    wait_until(&mut h, |app| {
+        let ctx = egui::Context::default();
+        let maker = crate::keys::Maker::Anthropic;
+        app.assistant
+            .setup
+            .place(&ctx, maker)
+            .is_some_and(crate::keys::Place::has_key)
+    });
+    h.run_steps(2);
+    shot(&mut h, "assistant-setup-key");
+    let saved = serde_json::to_string(&h.state().settings).unwrap();
+    assert!(saved.contains("Anthropic") && !saved.contains("pretend-key"));
+    button(&mut h, "Close");
+    assert!(!h.state().assistant.setup.open);
+    click(&mut h, room, Modifiers::NONE);
+    assert!(h.state().assistant.room.is_some());
+}
+
+#[test]
+fn the_assistant_furnishes_the_room_thats_picked() {
+    let Some((mut h, go, asked, [a, b])) = assistant_app() else {
+        return;
+    };
+    set_up_assistant(&mut h);
+    button(&mut h, "Assistant");
+    h.hover_at(a);
+    h.run_steps(3);
+    shot(&mut h, "assistant-pointing");
+    assert_eq!(h.state().assistant.room, None);
+    click(&mut h, a, Modifiers::NONE);
+    let spots = |h: &Harness<App>| h.state().assistant.room.as_ref().unwrap().spots.len();
+    assert_eq!(spots(&h), 1);
+    // Shift+click adds the other room, and takes it out again.
+    click(&mut h, b, Modifiers::SHIFT);
+    assert_eq!(spots(&h), 2);
+    shot(&mut h, "assistant-two-rooms");
+    click(&mut h, b + egui::vec2(8.0, 8.0), Modifiers::SHIFT);
+    assert_eq!(spots(&h), 1);
+    click(&mut h, a, Modifiers::SHIFT);
+    assert_eq!(spots(&h), 1, "there's always one");
+
+    let before = h.state().doc.as_ref().unwrap().history.state();
+    ask(&mut h, "light it up");
+    wait_until(&mut h, |app| {
+        let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+        level.lights.len() == 1
+    });
+    assert!(asked.lock().unwrap()[0].ends_with("light it up"));
+    // It shows at once, and nothing else can be changed until it's done.
+    assert!(h.state().is_busy());
+    h.run_steps(2);
+    shot(&mut h, "assistant-working");
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(current_level(&h).lights.len(), 1);
+    go.send(()).unwrap();
+    wait_until(&mut h, |app| !app.is_busy());
+    h.run_steps(2);
+    shot(&mut h, "assistant-done");
+
+    // A follow-up is the same conversation, and a step of its own.
+    ask(&mut h, "more");
+    go.send(()).unwrap();
+    wait_until(&mut h, |app| !app.is_busy());
+    assert_eq!(current_level(&h).lights.len(), 2);
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    h.state_mut().undo(false);
+    assert_eq!(current_level(&h).lights.len(), 1);
+    h.state_mut().undo(false);
+    assert_eq!(current_level(&h).lights.len(), 0);
+    assert_eq!(h.state().doc.as_ref().unwrap().history.state(), before);
+
+    // Things can be selected by hand now, until it's cleared.
+    button(&mut h, "Clear");
+    assert_eq!(h.state().assistant.room, None);
+}
+
+#[test]
+fn cancelling_the_assistant_takes_back_what_it_did() {
+    let Some((mut h, go, _asked, [a, _])) = assistant_app() else {
+        return;
+    };
+    set_up_assistant(&mut h);
+    button(&mut h, "Assistant");
+    click(&mut h, a, Modifiers::NONE);
+    let before = h.state().doc.as_ref().unwrap().history.state();
+    ask(&mut h, "light it up");
+    wait_until(&mut h, |app| {
+        let level = &app.doc.as_ref().unwrap().doc.levels[app.level];
+        level.lights.len() == 1
+    });
+    button(&mut h, "Cancel");
+    h.run_steps(2);
+    shot(&mut h, "assistant-cancelled");
+    assert!(!h.state().is_busy());
+    let history = &h.state().doc.as_ref().unwrap().history;
+    assert_eq!((history.state(), history.redo_label()), (before, None));
+    assert_eq!(current_level(&h).lights.len(), 0);
+    assert_eq!(h.state().assistant.prompt, "light it up", "to try again");
+    // The old thread going on changes nothing.
+    go.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    h.run_steps(3);
+    assert_eq!(current_level(&h).lights.len(), 0);
+
+    // It can be asked again, and a request that fails says why.
+    h.state_mut().assistant.prompt = "fail".into();
+    let ctx = h.ctx.clone();
+    h.state_mut().send_request(&ctx);
+    wait_until(&mut h, |app| !app.is_busy());
+    h.run_steps(2);
+    h.get_by_label("The line went dead.");
+    h.state_mut().assistant.prompt = "again".into();
+    h.state_mut().send_request(&ctx);
+    go.send(()).unwrap();
+    wait_until(&mut h, |app| !app.is_busy());
+    assert_eq!(current_level(&h).lights.len(), 1);
+
+    // Another map has nothing to do with this one's room.
+    h.state_mut().create(Default::default());
+    assert_eq!(h.state().assistant.room, None);
+}
+
+/// The whole way through with a real model, which costs a little. Run by
+/// hand, with ANTHROPIC_API_KEY set:
+/// `cargo test --release -p mappie real_model -- --ignored`
+#[test]
+#[ignore = "costs money"]
+fn a_real_model_furnishes_a_room() {
+    use mappie_assistant::{Anthropic, Stop, provider::Next};
+    let Some(mut h) = harness_for("House with two floors.mappie") else {
+        return;
+    };
+    let claude = || -> Box<dyn mappie_assistant::Provider> {
+        let key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY");
+        Box::new(Anthropic::new(key, "claude-haiku-5-5", "medium"))
+    };
+    // What the Test button sends.
+    let hello = Next::Prompt("Are you there?".into());
+    let reply = claude().send("Answer with one word.", &[], hello, &Stop::default());
+    assert!(!reply.unwrap().text.is_empty());
+
+    set_up_assistant(&mut h);
+    h.state_mut().assistant.pretend = Some(std::sync::Arc::new(claude));
+    h.state_mut().load_level(1);
+    button(&mut h, "Assistant");
+    let view = h.state().viewport.last_view.unwrap();
+    let room = view.to_screen(Vec2::new(14.5, 8.0) * 256.0);
+    h.hover_at(room);
+    h.run_steps(3);
+    shot(&mut h, "real-pointing");
+    click(&mut h, room, Modifiers::NONE);
+    ask(&mut h, "a small bedroom with a writing desk");
+    wait_until(&mut h, |app| !app.is_busy());
+    h.run_steps(5);
+    shot(&mut h, "real-done");
+    ask(&mut h, "add a rug and a candle on the desk");
+    wait_until(&mut h, |app| !app.is_busy());
+    h.run_steps(5);
+    shot(&mut h, "real-more");
+}

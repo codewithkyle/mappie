@@ -31,6 +31,9 @@ pub struct Settings {
     pub hide_below: bool,
     /// The export dialog's choices last time.
     pub export: crate::export::Settings,
+    /// Which AI the assistant uses. Its key is never kept here
+    /// ([`crate::keys`]).
+    pub assistant: crate::assistant_setup::Choice,
     /// How big the asset browsers' cells are, if they've been resized.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell_size: Option<f32>,
@@ -160,6 +163,13 @@ mod tests {
                     ..Default::default()
                 },
                 ..Default::default()
+            },
+            assistant: crate::assistant_setup::Choice {
+                maker: Some(crate::keys::Maker::Ollama),
+                claude: "claude-opus-5-5".into(),
+                gpt: "gpt-6-luna".into(),
+                ollama: "gemma4:26b".into(),
+                address: "192.168.1.50".into(),
             },
             cell_size: Some(96.0),
             groups: [("Bloom".to_owned(), true), ("Lighting".to_owned(), false)].into(),

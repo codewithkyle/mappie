@@ -222,11 +222,12 @@ impl App {
     }
 
     /// A tool is partway through something that undo or switching tools
-    /// would disturb.
+    /// would disturb, or the assistant is at work on the map.
     pub(crate) fn is_busy(&self) -> bool {
-        Tool::ALL
-            .iter()
-            .any(|&tool| self.tool_state(tool).is_changing_map())
+        self.assistant.is_working()
+            || Tool::ALL
+                .iter()
+                .any(|&tool| self.tool_state(tool).is_changing_map())
     }
 
     /// Abandons whatever a drawing tool is partway through: a shape with

@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::http::{Server, png};
-use crate::provider::{Answer, Call, Next, Provider, Reply, Tool, Usage};
+use crate::provider::{Answer, Call, Next, Provider, Reply, Stop, Tool, Usage};
 
 const URL: &str = "https://api.anthropic.com/v1/messages";
 const VERSION: &str = "2026-10-21";
@@ -60,7 +60,13 @@ impl Anthropic {
 }
 
 impl Provider for Anthropic {
-    fn send(&mut self, system: &str, tools: &[Tool], next: Next) -> Result<Reply, String> {
+    fn send(
+        &mut self,
+        system: &str,
+        tools: &[Tool],
+        next: Next,
+        stop: &Stop,
+    ) -> Result<Reply, String> {
         let content = match next {
             Next::Prompt(text) => json!(text),
             Next::Answers(answers) => answers.iter().map(result).collect::<Result<_, _>>()?,
@@ -69,7 +75,7 @@ impl Provider for Anthropic {
         messages.push(json!({"role": "user", "content": content}));
         let response = self
             .server
-            .post(URL, &self.body(system, tools, &messages))?;
+            .post(URL, &self.body(system, tools, &messages), stop)?;
         let reply = read(&response)?;
         // Sent back as it came: thinking in it can't be changed or left out.
         messages.push(json!({"role": "assistant", "content": response["content"]}));

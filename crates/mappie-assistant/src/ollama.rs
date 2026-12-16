@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::http::{Server, png};
-use crate::provider::{Answer, Call, Next, Provider, Reply, Tool, Usage};
+use crate::provider::{Answer, Call, Next, Provider, Reply, Stop, Tool, Usage};
 
 pub const ADDRESS: &str = "http://localhost:11434";
 /// It's as fast as the computer it's on, and first has to load the model.
@@ -50,7 +50,8 @@ pub fn models(address: &str) -> Result<Vec<Model>, String> {
     let list = list["models"].as_array().into_iter().flatten();
     list.filter_map(|m| Some((m, m["name"].as_str()?)))
         .map(|(m, name)| {
-            let more = server.post(&format!("{address}/api/show"), &json!({"model": name}))?;
+            let url = format!("{address}/api/show");
+            let more = server.post(&url, &json!({"model": name}), &Stop::default())?;
             Ok(model(name, m, &more))
         })
         .collect()
@@ -110,23 +111,30 @@ impl Ollama {
             "model": self.model.name,
             "messages": all,
             "tools": tools,
-            "stream": false,
+            // So that it can be stopped, and the computer it's on left alone.
+            "stream": true,
             "options": {"num_ctx": self.model.context.unwrap_or(CONTEXT).min(CONTEXT)},
         })
     }
 }
 
 impl Provider for Ollama {
-    fn send(&mut self, system: &str, tools: &[Tool], next: Next) -> Result<Reply, String> {
+    fn send(
+        &mut self,
+        system: &str,
+        tools: &[Tool],
+        next: Next,
+        stop: &Stop,
+    ) -> Result<Reply, String> {
         let mut messages = self.messages.clone();
         match next {
             Next::Prompt(text) => messages.push(json!({"role": "user", "content": text})),
             Next::Answers(answers) => messages.extend(results(&answers)?),
         }
         let url = format!("{}/api/chat", self.address);
-        let response = self
-            .server
-            .post(&url, &self.body(system, tools, &messages))?;
+        let response =
+            self.server
+                .post_streamed(&url, &self.body(system, tools, &messages), stop)?;
         let reply = read(&response)?;
         messages.push(response["message"].clone());
         self.messages = messages;
@@ -209,7 +217,6 @@ mod tests {
         // No more than it can do.
         let body = o.body("", &[], &[]);
         assert_eq!(body["options"]["num_ctx"], 8192);
-        assert_eq!(body["stream"], false);
         let cloud = json!({"remote_host": "https://ollama.com"});
         let m = model("big", &cloud, &json!({"capabilities": ["completion"]}));
         assert!(!m.tools && !m.sees);
@@ -238,5 +245,62 @@ mod tests {
         assert_eq!(sent[0]["tool_name"], "see_assets");
         assert_eq!(sent[1]["role"], "user");
         assert_eq!(sent[1]["images"].as_array().unwrap().len(), 1);
+    }
+
+    /// Reads a request, then answers it a line at a time, as Ollama does.
+    /// Returns how many lines it got to send.
+    fn serve(lines: usize) -> (String, std::thread::JoinHandle<usize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let served = std::thread::spawn(move || {
+            let (mut out, _) = listener.accept().unwrap();
+            let mut from = BufReader::new(out.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while from.read_line(&mut line).unwrap() > 2 {
+                let lower = line.to_lowercase();
+                if let Some(n) = lower.strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            from.read_exact(&mut vec![0; length]).unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
+                        Connection: close\r\n\r\n";
+            out.write_all(head.as_bytes()).unwrap();
+            for i in 1..=lines {
+                let part = json!({"message": {"content": "a"}, "done": i == lines});
+                if writeln!(out, "{part}").is_err() {
+                    return i - 1;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lines
+        });
+        (address, served)
+    }
+
+    #[test]
+    fn it_can_be_stopped_partway_through_an_answer() {
+        let m = model("m", &json!({}), &json!({}));
+        let (address, served) = serve(5);
+        let mut o = Ollama::new(&address, m.clone());
+        let stop = Stop::default();
+        let reply = o.send("", &[], Next::Prompt("hi".into()), &stop);
+        assert_eq!(reply.unwrap().text, "aaaaa");
+        assert_eq!(o.messages.len(), 2);
+        assert_eq!(served.join().unwrap(), 5);
+
+        let (address, served) = serve(1000);
+        let mut o = Ollama::new(&address, m);
+        let told = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            told.stop();
+        });
+        let reply = o.send("", &[], Next::Prompt("hi".into()), &stop);
+        assert_eq!(reply.unwrap_err(), crate::provider::STOPPED);
+        // Hanging up is what makes Ollama stop.
+        assert!(served.join().unwrap() < 1000);
     }
 }

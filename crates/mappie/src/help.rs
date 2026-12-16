@@ -40,6 +40,14 @@ const COLUMNS: [&[Group]; 3] = [
             ],
         ),
         (
+            "Assistant",
+            &[
+                ("Click", "Pick the room to furnish"),
+                ("Shift+click", "Add another room to it, or take it out"),
+                ("Enter / Shift+Enter", "Send / new line"),
+            ],
+        ),
+        (
             "Editing points",
             &[
                 (

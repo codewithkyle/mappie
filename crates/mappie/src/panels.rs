@@ -67,20 +67,25 @@ pub enum SideTab {
     #[default]
     Properties,
     Global,
+    Assistant,
 }
 
 impl App {
     pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
+        // While the assistant works the map can be looked at, not changed.
+        let free = !self.assistant.is_working();
         egui::MenuBar::new().ui(ui, |ui| {
-            self.menus(ui);
+            ui.add_enabled_ui(free, |ui| self.menus(ui));
             if self.doc.is_some() {
                 ui.separator();
-                self.history_buttons(ui);
+                ui.add_enabled_ui(free, |ui| self.history_buttons(ui));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.zoom_controls(ui);
                     ui.separator();
-                    self.view_toggles(ui);
-                    self.level_picker(ui);
+                    ui.add_enabled_ui(free, |ui| {
+                        self.view_toggles(ui);
+                        self.level_picker(ui);
+                    });
                 });
             }
         });
@@ -131,6 +136,9 @@ impl App {
             ui.separator();
             if item(ui, true, "Asset Packs…", "") {
                 self.open_packs();
+            }
+            if item(ui, true, "AI Assistant…", "") {
+                self.open_assistant_setup();
             }
             ui.separator();
             if ui.button("Quit").clicked() {
@@ -462,13 +470,27 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.side_tab, SideTab::Properties, "Properties");
             ui.selectable_value(&mut self.side_tab, SideTab::Global, "Global");
+            let was = self.side_tab;
+            ui.selectable_value(&mut self.side_tab, SideTab::Assistant, "Assistant");
+            if self.side_tab == SideTab::Assistant && was != SideTab::Assistant {
+                // Its room picker needs the mouse.
+                self.cancel_drawing();
+                self.pasting = None;
+            }
         });
         ui.separator();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| match self.side_tab {
-                SideTab::Properties => self.properties_tab(ui),
-                SideTab::Global => self.global_tab(ui),
+            .show(ui, |ui| {
+                if self.side_tab == SideTab::Assistant {
+                    self.assistant_tab(ui);
+                    return;
+                }
+                let free = !self.assistant.is_working();
+                ui.add_enabled_ui(free, |ui| match self.side_tab {
+                    SideTab::Global => self.global_tab(ui),
+                    _ => self.properties_tab(ui),
+                });
             });
     }
 
@@ -1528,6 +1550,12 @@ impl App {
 
     /// One line on what the current tool can do right now.
     fn hint(&self) -> &'static str {
+        if self.assistant.is_working() {
+            return "The assistant is working. The map can be changed again once it's done.";
+        }
+        if self.side_tab == SideTab::Assistant && self.assistant.room.is_none() {
+            return "Point at a room and click it to furnish it";
+        }
         if self.pasting.is_some() {
             return "Click to put it down  ·  R turn  ·  Ctrl+wheel scale  ·  Alt+wheel turn  ·  \
                     Ctrl+move to place off the grid  ·  Esc cancels";

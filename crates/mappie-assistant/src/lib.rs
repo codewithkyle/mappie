@@ -19,12 +19,12 @@ pub mod sheet;
 pub mod tools;
 
 pub use anthropic::Anthropic;
-pub use assistant::{Assistant, Outcome};
+pub use assistant::{Assistant, Event, Outcome};
 pub use drawn::{Drawn, DrawnSizes};
 pub use ollama::Ollama;
 pub use openai::OpenAi;
 pub use place::{Change, Placement, Report, change, place};
-pub use provider::{Provider, Usage};
+pub use provider::{Provider, Stop, Usage};
 pub use room::Room;
 pub use search::{Assets, Style};
 pub use shape::Block;

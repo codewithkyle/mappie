@@ -13,7 +13,9 @@ egui-pop-phosphor = "0.15.0"
 fastrand = "2"
 glam = "0.34.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
+keyring = "4.2.0"
 mappie-assets = { version = "0.6.1", path = "../mappie-assets" }
+mappie-assistant = { version = "0.6.1", path = "../mappie-assistant" }
 mappie-doc = { version = "0.6.1", path = "../mappie-doc" }
 mappie-render = { version = "0.6.1", path = "../mappie-render" }
 rfd = "0.17.2"

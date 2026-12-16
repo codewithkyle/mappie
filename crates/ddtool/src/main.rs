@@ -866,15 +866,17 @@ fn assist(
     verbose: bool,
     lib: &mappie_assets::AssetLibrary,
 ) -> Result<()> {
-    use mappie_assistant::{Assets, Assistant, DrawnSizes, assistant::Event};
+    use mappie_assistant::{Assets, Assistant, DrawnSizes, Event, Stop};
     let (assets, sizes) = (Assets::new(lib), DrawnSizes::new(lib));
     let mut assistant = Assistant::new(lib, &assets, &sizes, level, vec![at]);
+    let stop = Stop::default();
     for (i, prompt) in prompts.iter().enumerate() {
         println!("> {prompt}");
         let start = Instant::now();
-        let done = assistant.run(doc, model.provider.as_mut(), prompt, |e| match e {
+        let done = assistant.run(doc, model.provider.as_mut(), prompt, &stop, |e| match e {
             Event::Said(text) => println!("  {text}"),
-            Event::Called { call, answer } if verbose => {
+            Event::Calling(_) => {}
+            Event::Called { call, answer, .. } if verbose => {
                 println!("[{}] {}\n{answer}", call.name, call.input);
             }
             Event::Called { call, .. } => println!("  [{}]", call.name),

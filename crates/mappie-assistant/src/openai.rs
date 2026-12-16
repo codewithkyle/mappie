@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::http::{Server, png};
-use crate::provider::{Answer, Call, Next, Provider, Reply, Tool, Usage};
+use crate::provider::{Answer, Call, Next, Provider, Reply, Stop, Tool, Usage};
 
 const URL: &str = "https://api.openai.com/v1/responses";
 /// Room for thinking and a long batch of placements.
@@ -60,7 +60,13 @@ impl OpenAi {
 }
 
 impl Provider for OpenAi {
-    fn send(&mut self, system: &str, tools: &[Tool], next: Next) -> Result<Reply, String> {
+    fn send(
+        &mut self,
+        system: &str,
+        tools: &[Tool],
+        next: Next,
+        stop: &Stop,
+    ) -> Result<Reply, String> {
         let mut items = self.items.clone();
         match next {
             Next::Prompt(text) => items.push(json!({"role": "user", "content": text})),
@@ -70,7 +76,9 @@ impl Provider for OpenAi {
                 }
             }
         }
-        let response = self.server.post(URL, &self.body(system, tools, &items))?;
+        let response = self
+            .server
+            .post(URL, &self.body(system, tools, &items), stop)?;
         let reply = read(&response)?;
         // Sent back as they came, thinking included.
         items.extend(response["output"].as_array().into_iter().flatten().cloned());

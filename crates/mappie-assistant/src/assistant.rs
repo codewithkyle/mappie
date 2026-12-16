@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::drawn::DrawnSizes;
 use crate::place::{Change, Names, Placement, Report, change, place};
-use crate::provider::{Answer, Call, Next, Provider, Usage};
+use crate::provider::{Answer, Call, Next, Provider, STOPPED, Stop, Usage};
 use crate::room::{Room, usual_scale};
 use crate::search::{Assets, Style};
 use crate::sheet;
@@ -28,11 +28,13 @@ pub struct Assistant<'a> {
     lib: &'a AssetLibrary,
     assets: &'a Assets,
     sizes: &'a DrawnSizes<'a>,
-    level: usize,
+    /// Where the room's level is in the map, which can change as levels
+    /// come and go.
+    pub level: usize,
     /// Points in the spaces that make up the room.
-    picked: Vec<Vec2>,
+    pub picked: Vec<Vec2>,
     /// What it has put on the map.
-    added: HashSet<ElementId>,
+    pub added: HashSet<ElementId>,
     names: Names,
 }
 
@@ -52,7 +54,13 @@ pub struct Outcome {
 /// Something that happened while it works, to show.
 pub enum Event<'e> {
     Said(&'e str),
-    Called { call: &'e Call, answer: &'e str },
+    Calling(&'e Call),
+    Called {
+        call: &'e Call,
+        answer: &'e str,
+        /// What it changed on the map, if anything.
+        edit: Option<&'e Edit>,
+    },
 }
 
 /// What a request works on.
@@ -98,12 +106,14 @@ impl<'a> Assistant<'a> {
             .ok_or_else(|| "the room is empty; pick it again".into())
     }
 
-    /// Does what `prompt` asks, changing `doc` as it goes.
+    /// Does what `prompt` asks, changing `doc` as it goes, until it's done
+    /// or told to stop.
     pub fn run(
         &mut self,
         doc: &mut Document,
         provider: &mut dyn Provider,
         prompt: &str,
+        stop: &Stop,
         mut on_event: impl FnMut(Event),
     ) -> Outcome {
         let mut out = Outcome::default();
@@ -128,7 +138,7 @@ impl<'a> Assistant<'a> {
                 out.problem = Some("it took too many steps, so it was stopped".into());
                 break;
             }
-            let reply = match provider.send(&system, &tools, next) {
+            let reply = match provider.send(&system, &tools, next, stop) {
                 Ok(reply) => reply,
                 Err(problem) => {
                     out.problem = Some(problem);
@@ -144,15 +154,30 @@ impl<'a> Assistant<'a> {
                 out.said = reply.text;
                 break;
             }
-            let answers = reply.calls.iter().map(|call| {
-                let answer = self.answer(&mut work, call);
+            let mut answers = Vec::new();
+            for call in &reply.calls {
+                if stop.is_stopped() {
+                    break;
+                }
+                on_event(Event::Calling(call));
+                let (answer, edit) = self.answer(&mut work, call);
                 on_event(Event::Called {
                     call,
                     answer: &answer.text,
+                    edit: edit.as_ref(),
                 });
-                answer
-            });
-            next = Next::Answers(answers.collect());
+                match (&mut work.edit, edit) {
+                    (Some(all), Some(edit)) => all.extend(edit),
+                    (all @ None, edit) => *all = edit,
+                    (_, None) => {}
+                }
+                answers.push(answer);
+            }
+            if stop.is_stopped() {
+                out.problem = Some(STOPPED.into());
+                break;
+            }
+            next = Next::Answers(answers);
         }
         if out.problem.is_some() {
             // It's been left waiting for answers, so it can't go on from
@@ -163,24 +188,31 @@ impl<'a> Assistant<'a> {
         out
     }
 
-    fn answer(&mut self, work: &mut Work, call: &Call) -> Answer {
+    /// Does what `call` asks. Also returns what that changed on the map.
+    fn answer(&mut self, work: &mut Work, call: &Call) -> (Answer, Option<Edit>) {
+        let mut edit = None;
+        let mut keep = |(told, made): (String, Edit)| {
+            edit = (!made.is_empty()).then_some(made);
+            told
+        };
         let (result, picture) = match call.name.as_str() {
             "search_assets" => (self.search(work, &call.input), None),
             "see_assets" => match self.see(work, &call.input) {
                 Ok((text, picture)) => (Ok(text), Some(picture)),
                 Err(e) => (Err(e), None),
             },
-            "place" => (self.place(work, &call.input), None),
-            "change" => (self.change(work, &call.input), None),
+            "place" => (self.place(work, &call.input).map(&mut keep), None),
+            "change" => (self.change(work, &call.input).map(&mut keep), None),
             other => (Err(format!("there's no tool called {other}")), None),
         };
-        Answer {
+        let answer = Answer {
             id: call.id.clone(),
             name: call.name.clone(),
             failed: result.is_err(),
             text: result.unwrap_or_else(|e| e),
             picture,
-        }
+        };
+        (answer, edit)
     }
 
     fn search(&self, work: &Work, input: &Value) -> Result<String, String> {
@@ -235,7 +267,7 @@ impl<'a> Assistant<'a> {
         Ok((told, sheet::sheet(&pictures)))
     }
 
-    fn place(&mut self, work: &mut Work, input: &Value) -> Result<String, String> {
+    fn place(&mut self, work: &mut Work, input: &Value) -> Result<(String, Edit), String> {
         #[derive(Deserialize)]
         struct Input {
             things: Vec<Placement>,
@@ -256,10 +288,10 @@ impl<'a> Assistant<'a> {
         for r in &reports {
             self.added.extend(r.placed.iter().chain(&r.lit));
         }
-        Ok(keep(&mut work.edit, edit, &reports))
+        Ok((told(&reports), edit))
     }
 
-    fn change(&mut self, work: &mut Work, input: &Value) -> Result<String, String> {
+    fn change(&mut self, work: &mut Work, input: &Value) -> Result<(String, Edit), String> {
         #[derive(Deserialize)]
         struct Input {
             changes: Vec<Change>,
@@ -278,18 +310,12 @@ impl<'a> Assistant<'a> {
             &drawn,
         );
         self.added.extend(reports.iter().flat_map(|r| &r.lit));
-        Ok(keep(&mut work.edit, edit, &reports))
+        Ok((told(&reports), edit))
     }
 }
 
-/// Adds `edit` to what the request has done, and tells how it went.
-fn keep(all: &mut Option<Edit>, edit: Edit, reports: &[Report]) -> String {
-    if !edit.is_empty() {
-        match all {
-            Some(all) => all.extend(edit),
-            None => *all = Some(edit),
-        }
-    }
+/// Tells how it went.
+fn told(reports: &[Report]) -> String {
     reports.iter().map(|r| format!("{r}\n")).collect()
 }
 
@@ -311,7 +337,7 @@ mod tests {
     }
 
     impl Provider for Script {
-        fn send(&mut self, _: &str, _: &[Tool], next: Next) -> Result<Reply, String> {
+        fn send(&mut self, _: &str, _: &[Tool], next: Next, _: &Stop) -> Result<Reply, String> {
             self.sent.push(match next {
                 Next::Prompt(p) => p,
                 Next::Answers(a) => a
@@ -375,7 +401,14 @@ mod tests {
             ],
             sent: Vec::new(),
         };
-        let out = a.run(&mut doc, &mut model, "Light it up", |_| {});
+        // What it tells of as it goes does the same to a copy.
+        let (stop, mut copy) = (Stop::default(), doc.clone());
+        let out = a.run(&mut doc, &mut model, "Light it up", &stop, |e| {
+            if let Event::Called { edit: Some(e), .. } = e {
+                e.clone().redo(&mut copy);
+            }
+        });
+        assert_eq!(copy.levels[0].lights, doc.levels[0].lights);
         assert_eq!(out.said, "Lit the room.");
         assert_eq!((out.steps, out.usage.output), (4, 30));
         assert!(out.problem.is_none());
@@ -395,11 +428,22 @@ mod tests {
             json!({"changes": [{"what": "S", "remove": true}]}),
         )]);
         model.replies = vec![reply, again];
-        let second = a.run(&mut doc, &mut model, "Other side", |_| {});
+        let second = a.run(&mut doc, &mut model, "Other side", &stop, |_| {});
         assert_eq!(second.problem.as_deref(), Some("the line went dead"));
         assert!(model.sent.is_empty());
         assert_eq!(doc.levels[0].lights.len(), 1);
         second.edit.unwrap().undo(&mut doc);
+
+        // Told to stop, it does no more.
+        model.replies = vec![calls(&[("place", glow("E")), ("place", glow("W"))])];
+        let third = a.run(&mut doc, &mut model, "More", &stop, |e| {
+            if let Event::Called { .. } = e {
+                stop.stop();
+            }
+        });
+        assert_eq!(third.problem.as_deref(), Some(STOPPED));
+        assert_eq!(doc.levels[0].lights.len(), 2);
+        third.edit.unwrap().undo(&mut doc);
         out.edit.unwrap().undo(&mut doc);
         assert!(doc.levels[0].lights.is_empty());
     }

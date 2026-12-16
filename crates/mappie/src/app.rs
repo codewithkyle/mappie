@@ -16,6 +16,7 @@ use mappie_render::backdrop::Picture;
 use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
+use crate::assistant::AssistantTab;
 use crate::browser;
 use crate::caves::CaveTool;
 use crate::doors::DoorTool;
@@ -154,6 +155,7 @@ pub struct App {
     /// The keyboard shortcuts window is showing.
     pub(crate) shortcuts_open: bool,
     pub(crate) side_tab: SideTab,
+    pub(crate) assistant: AssistantTab,
     pub(crate) export: export::Settings,
     /// What the tabletop file will have to say, while its dialog is open.
     pub(crate) tabletop_check: Option<export::Check>,
@@ -359,6 +361,7 @@ impl App {
             export_open: false,
             shortcuts_open: false,
             side_tab: SideTab::default(),
+            assistant: AssistantTab::default(),
             export: export_settings,
             tabletop_check: None,
             export_job: None,
@@ -412,6 +415,7 @@ impl App {
             saved_state: 0,
             settings_changed: false,
         });
+        self.assistant.forget_map();
         self.pasting = None;
         {
             // The last map's textures would otherwise stay loaded for as
@@ -658,6 +662,7 @@ impl App {
             || self.deleting_level
             || self.export_open
             || self.packs_open
+            || self.assistant.setup.open
             || !self.map_packs.is_empty()
             || self.shortcuts_open
             || self.save_prefab.is_some()
@@ -1066,6 +1071,7 @@ impl App {
         self.catalog_job = None;
         self.set_catalogs(catalogs);
         self.tools_assets_changed();
+        self.assistant.assets_changed();
         self.thumb_renderer = None;
         {
             let mut renderer = self.render_state.renderer.write();
@@ -1092,7 +1098,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_dirty() {
+        let closing = ctx.input(|i| i.viewport().close_requested()) && !self.allow_close;
+        if closing {
+            self.cancel_request("Mappie was closing");
+        }
+        if closing && self.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Pending::Quit);
         }
@@ -1113,6 +1123,7 @@ impl eframe::App for App {
         self.collect_packs(&ctx);
         self.thumbs.begin_frame();
         self.finish_export();
+        self.collect_assistant(&ctx);
         if !self.is_modal() {
             self.shortcuts(&ctx);
         }
@@ -1125,7 +1136,10 @@ impl eframe::App for App {
             egui::Panel::left("tools")
                 .resizable(false)
                 .exact_size(panels::RAIL_WIDTH)
-                .show(ui, |ui| self.tool_rail(ui));
+                .show(ui, |ui| {
+                    let free = !self.assistant.is_working();
+                    ui.add_enabled_ui(free, |ui| self.tool_rail(ui));
+                });
             if self.tool.info().assets {
                 egui::Panel::left("assets")
                     .resizable(true)
@@ -1133,7 +1147,8 @@ impl eframe::App for App {
                     .size_range(164.0..=720.0)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        self.asset_column(ui);
+                        let free = !self.assistant.is_working();
+                        ui.add_enabled_ui(free, |ui| self.asset_column(ui));
                     });
             }
             egui::Panel::right("side")
@@ -1146,6 +1161,7 @@ impl eframe::App for App {
                 });
         }
         let modal = self.is_modal();
+        let for_assistant = self.assistant_has_map(&ctx);
         // Enter or Esc that ends typing in a box is the box's alone. Left
         // in, it reaches the map in the same frame, where the box no longer
         // has the keyboard: Enter then finishes a shape that's half drawn,
@@ -1216,13 +1232,18 @@ impl eframe::App for App {
                         alpha: t.alpha.as_ref(),
                     })
                 };
+                let mut panning = self.viewport.panning || modal || self.assistant.is_working();
+                if for_assistant && self.pasting.is_none() {
+                    panning |= self
+                        .assistant
+                        .on_map(ui, &response, &view, open, self.level, panning);
+                }
                 let mut target = Target {
                     doc: &mut open.doc,
                     level: self.level,
                     history: &mut open.history,
                     selection: &mut open.selection,
                 };
-                let panning = self.viewport.panning || modal;
                 if let Some(p) = &mut self.pasting {
                     let cell = target.doc.grid.cell_size;
                     let place = p.placer.ui(
@@ -1342,6 +1363,7 @@ impl eframe::App for App {
         self.delete_level_dialog(&ctx);
         self.export_dialog(&ctx);
         self.packs_dialog(&ctx);
+        self.assistant_setup_dialog(&ctx);
         self.map_packs_dialog(&ctx);
         self.save_prefab_dialog(&ctx);
         if self.shortcuts_open {

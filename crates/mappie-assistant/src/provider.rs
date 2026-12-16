@@ -1,6 +1,10 @@
 //! What the loop needs of an AI provider. Each keeps the conversation in its
 //! own format, so that nothing it sent is lost or reworded on the way back.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use image::RgbaImage;
 use serde_json::Value;
 
@@ -64,10 +68,47 @@ impl std::ops::AddAssign for Usage {
     }
 }
 
-pub trait Provider {
+/// Tells a request to stop, from another thread. Once told, it stays told.
+#[derive(Debug, Clone, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+/// What a request that was told to stop fails with.
+pub const STOPPED: &str = "it was stopped";
+
+impl Stop {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Waits for `time`, or until told to stop, which fails.
+    pub(crate) fn wait(&self, time: Duration) -> Result<(), String> {
+        let until = Instant::now() + time;
+        while !self.is_stopped() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        Err(STOPPED.into())
+    }
+}
+
+pub trait Provider: Send {
     /// Adds `next` to the conversation and waits for the reply. If it fails,
-    /// the conversation is as it was, so it can be tried again.
-    fn send(&mut self, system: &str, tools: &[Tool], next: Next) -> Result<Reply, String>;
+    /// the conversation is as it was, so it can be tried again. `stop` can
+    /// cut the waiting short, though not always at once.
+    fn send(
+        &mut self,
+        system: &str,
+        tools: &[Tool],
+        next: Next,
+        stop: &Stop,
+    ) -> Result<Reply, String>;
     /// Starts over.
     fn clear(&mut self);
     /// Whether the model can look at pictures.

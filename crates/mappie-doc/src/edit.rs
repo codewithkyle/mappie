@@ -586,7 +586,9 @@ impl Edit {
         self.changes.is_empty() && self.payload.is_none()
     }
 
-    fn redo(&mut self, doc: &mut Document) {
+    /// Makes the edit again, or makes it on a copy of the document it was
+    /// made on.
+    pub fn redo(&mut self, doc: &mut Document) {
         self.apply(doc, false);
     }
 
