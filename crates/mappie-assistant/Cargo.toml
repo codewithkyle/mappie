@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 glam = "0.34.2"
+image = { version = "0.25.10", default-features = false }
 mappie-assets = { version = "0.6.1", path = "../mappie-assets" }
 mappie-doc = { version = "0.6.1", path = "../mappie-doc" }
 serde = { version = "1.0.229", features = ["derive"] }

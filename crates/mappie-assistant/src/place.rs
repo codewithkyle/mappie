@@ -50,7 +50,8 @@ const MOST: usize = 24;
 pub struct Placement {
     /// What later placements call it.
     pub name: String,
-    pub asset: Option<AssetPath>,
+    /// Its id, from a search.
+    pub asset: Option<String>,
     /// A light instead of an asset.
     pub light: Option<LightKind>,
     pub on: Option<String>,
@@ -133,12 +134,14 @@ pub type Names = HashMap<String, Vec<ElementId>>;
 
 /// Places what fits of `batch` in `room`, on `doc`'s level `level`, keeping
 /// `room` and `named` up to date. Undoing the edit takes back all of it.
+/// `asset` gives the asset an id means, or says what's wrong with it.
 pub fn place(
     doc: &mut Document,
     level: usize,
     room: &mut Room,
     named: &mut Names,
     batch: &[Placement],
+    asset: &dyn Fn(&str) -> Result<AssetPath, String>,
     drawn: &dyn Fn(&str) -> Option<Drawn>,
 ) -> (Edit, Vec<Report>) {
     let others = doc.levels.iter().find_map(usual_scale);
@@ -147,6 +150,7 @@ pub fn place(
         room,
         edit: EditBuilder::new(doc, level, "Assistant"),
         named,
+        asset,
         drawn,
         scale: scale.unwrap_or(DEFAULT_SCALE),
     };
@@ -236,6 +240,7 @@ struct Placer<'a> {
     room: &'a mut Room,
     edit: EditBuilder<'a>,
     named: &'a mut Names,
+    asset: &'a dyn Fn(&str) -> Result<AssetPath, String>,
     drawn: &'a dyn Fn(&str) -> Option<Drawn>,
     scale: f32,
 }
@@ -365,15 +370,16 @@ impl Placer<'_> {
         self.room.cell
     }
 
-    fn thing(&self, asset: &str) -> Result<Thing, String> {
-        let drawn = (self.drawn)(asset).ok_or("there's no such asset")?;
+    fn thing(&self, id: &str) -> Result<Thing, String> {
+        let asset = (self.asset)(id)?;
+        let drawn = (self.drawn)(&asset).ok_or("its picture can't be read")?;
         Ok(Thing {
-            asset: asset.to_owned(),
             drawn,
             half: drawn.size * self.scale * 0.5,
-            front: names::front(asset, drawn.size),
-            flat: names::is_flat(asset),
-            seat: names::is_seat(asset),
+            front: names::front(&asset, drawn.size),
+            flat: names::is_flat(&asset),
+            seat: names::is_seat(&asset),
+            asset,
         })
     }
 
@@ -1142,11 +1148,18 @@ mod tests {
         Some(Drawn::whole(cells * CELL))
     }
 
+    fn asset(id: &str) -> Result<AssetPath, String> {
+        let known = drawn(id).is_some();
+        known
+            .then(|| id.into())
+            .ok_or_else(|| "no such asset".into())
+    }
+
     /// Places `batch` at full size in the left room of [`house`].
     fn run(doc: &mut Document, batch: &str) -> (Room, Vec<Report>, Edit) {
         let mut r = room_with(doc, &[], drawn);
         let batch: Vec<Placement> = serde_json::from_str(batch).unwrap();
-        let (edit, reports) = place(doc, 0, &mut r, &mut Names::new(), &batch, &drawn);
+        let (edit, reports) = place(doc, 0, &mut r, &mut Names::new(), &batch, &asset, &drawn);
         (r, reports, edit)
     }
 

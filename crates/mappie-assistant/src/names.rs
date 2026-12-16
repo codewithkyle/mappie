@@ -17,7 +17,7 @@ pub fn plain(path: &str) -> String {
 
 /// Whether a word of a file's name is a size ("3x2") or tells variants
 /// apart ("C", "A12", "07", "40%").
-fn is_variant(word: &str) -> bool {
+pub(crate) fn is_variant(word: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let letters = word.bytes().take_while(u8::is_ascii_uppercase).count();
     let rest = &word[letters..];

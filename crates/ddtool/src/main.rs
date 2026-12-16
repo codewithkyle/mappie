@@ -151,6 +151,29 @@ enum Command {
         #[arg(long, default_value = "samples")]
         packs: PathBuf,
     },
+    /// Search for objects as the assistant does.
+    Search {
+        /// What to look for: "walnut bed".
+        query: Vec<String>,
+        /// Colours to list first, as a level's style.
+        #[arg(long, value_delimiter = ',')]
+        style: Vec<String>,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+    },
+    /// Draw the numbered sheet of pictures the assistant chooses from.
+    Sheet {
+        /// Ids from a search: 812, 812/walnut or 812/walnut/2.
+        ids: Vec<String>,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+    },
     /// Place things in a room as the assistant does, from a JSON list of
     /// placements, and save the result as a .mappie file.
     Place {
@@ -305,6 +328,56 @@ fn main() -> Result<()> {
             &dd,
             &packs,
         )?,
+        Command::Search {
+            query,
+            style,
+            dd,
+            packs,
+        } => {
+            use mappie_assistant::{Assets, DrawnSizes, Style};
+            let lib = open_assets(&dd, &packs)?;
+            let start = Instant::now();
+            let assets = Assets::new(&lib);
+            let sorted = start.elapsed();
+            let start = Instant::now();
+            let style = Style {
+                colours: style,
+                ..assets.style(&mappie_doc::Document::new(1, 1), 0)
+            };
+            let results = assets.search(&query.join(" "), &style);
+            let searched = start.elapsed();
+            let sizes = DrawnSizes::new(&lib);
+            let start = Instant::now();
+            print!("{}", results.describe(|p| sizes.get(p), 0.8, 256.0));
+            println!(
+                "\n{} kinds sorted out in {sorted:.2?}, searched in {searched:.2?}, sizes read in {:.2?}",
+                assets.kinds(),
+                start.elapsed()
+            );
+        }
+        Command::Sheet {
+            ids,
+            out,
+            dd,
+            packs,
+        } => {
+            use mappie_assistant::{Assets, sheet};
+            let lib = open_assets(&dd, &packs)?;
+            let assets = Assets::new(&lib);
+            let mut pictures = Vec::new();
+            for id in &ids {
+                let covered = assets
+                    .covered(id, &Default::default())
+                    .map_err(anyhow::Error::msg)?;
+                for (id, path) in covered {
+                    if pictures.len() < sheet::MOST {
+                        pictures.push(lib.load_image(path)?);
+                        println!("{} = {id}", pictures.len());
+                    }
+                }
+            }
+            sheet::sheet(&pictures).save(&out)?;
+        }
         Command::Place {
             map,
             plan,
@@ -559,7 +632,7 @@ fn place(
     dd: &Path,
     packs: &Path,
 ) -> Result<()> {
-    use mappie_assistant::{DrawnSizes, Placement, Room};
+    use mappie_assistant::{Assets, DrawnSizes, Placement, Room};
     use mappie_doc::spaces::Spaces;
     anyhow::ensure!(
         out.extension().is_some_and(|e| e == "mappie"),
@@ -580,12 +653,20 @@ fn place(
     let assets = open_assets(dd, packs)?;
     let sizes = DrawnSizes::new(&assets);
     let drawn = |p: &str| sizes.get(p);
+    let found = Assets::new(&assets);
+    let style = found.style(&doc, level);
+    // Full paths are handy here; the assistant only gets ids.
+    let asset = |id: &str| match assets.contains(id) {
+        true => Ok(id.to_owned()),
+        false => found.resolve(id, &style),
+    };
     let mut room = Room::new(&doc, level, &spaces, &[picked], &Default::default(), drawn)
         .context("the room is empty")?;
     let start = Instant::now();
     let mut names = Default::default();
-    let (_, reports) =
-        mappie_assistant::place(&mut doc, level, &mut room, &mut names, &plan, &drawn);
+    let (_, reports) = mappie_assistant::place(
+        &mut doc, level, &mut room, &mut names, &plan, &asset, &drawn,
+    );
     let took = start.elapsed();
     for r in &reports {
         println!("{r}");

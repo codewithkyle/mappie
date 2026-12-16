@@ -556,7 +556,14 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
    - **Walls' art:** `Side::depth` is how far it reaches in. Paths count for at most 0.2 cells: cliffs' rock ends near their middle line, and the rest is shade.
    - **Scale** is the level's median, then another level's, then 0.8.
    - **Lights:** candle, torch and hearth presets, all casting shadows, since without them a candle by a wall lit the grass outside.
-   - **See it:** `ddtool place MAP PLAN.json --at x,y -o OUT.mappie`, then `ddtool render`. Assets are still full paths there; short ids come with search. 13 placements took 24 ms, reading art included.
+   - **See it:** `ddtool place MAP PLAN.json --at x,y -o OUT.mappie`, then `ddtool render`. It takes ids from a search, or full paths. 13 placements took 24 ms, reading art included.
+67. **Searching for assets** (2026-12-16; the fourth part of spec 5). `mappie-assistant/src/search.rs`: `Assets::new(lib)` sorts every object into kinds, variants and colours together (about 12,500 kinds in the sample packs, 290 ms, so do it once and off the UI thread). `search` takes about 15 ms.
+   - **Ids** are "812", "812/walnut" or "812/walnut/2"; what's left off is picked by the level's style. They count on which packs are loaded, so never save one.
+   - **Ranking:** name over folder, best in both; plain names first; colours narrow a kind rather than count as a match. Wrecked, grisly and parts of things ("lid", "frame") come last unless asked for.
+   - **Style** (`Assets::style`) is the level's woods and the pack maker it uses most, going by `author` in `pack.json`. Other makers rank lower and are marked, since BluBerrey's ink style clashes with FA's.
+   - **Recolourable art** is left out where there's finished art: as it comes, it's plain red.
+   - **Pictures:** `sheet.rs` draws up to 24 numbered, cropped to their art. They show what names don't: FA's plain beds are bare mattresses, with blankets and pillows separate.
+   - **See it:** `ddtool search walnut bed`, `ddtool sheet 812/walnut 90 -o sheet.png`.
 
 ## Format knowledge (learned the hard way)
 

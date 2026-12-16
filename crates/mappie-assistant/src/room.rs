@@ -689,16 +689,27 @@ fn floor(level: &Level, mask: &Mask, cell: f32) -> Option<String> {
 }
 
 /// The level's objects that are things, rather than shading or rubble.
-fn things(level: &Level) -> impl Iterator<Item = &Object> {
+pub(crate) fn things(level: &Level) -> impl Iterator<Item = &Object> {
     let objects = level.objects.iter();
     objects.filter(|o| !names::is_effect(&o.texture) && !names::is_strewn(&o.texture))
 }
 
 /// The scale most of the level's things are at.
-pub(crate) fn usual_scale(level: &Level) -> Option<f32> {
+pub fn usual_scale(level: &Level) -> Option<f32> {
     let mut scales: Vec<f32> = things(level).map(|o| o.transform.scale.x.abs()).collect();
     scales.sort_by(f32::total_cmp);
     scales.get(scales.len() / 2).copied()
+}
+
+/// The woods the level's things are made of, the most used first.
+pub fn woods(level: &Level) -> Vec<(String, usize)> {
+    let mut woods: BTreeMap<String, usize> = BTreeMap::new();
+    for wood in things(level).filter_map(|o| names::wood(&o.texture)) {
+        *woods.entry(wood).or_default() += 1;
+    }
+    let mut woods: Vec<(String, usize)> = woods.into_iter().collect();
+    woods.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    woods
 }
 
 /// What the level's things are mostly like, so that new ones match.
@@ -707,12 +718,7 @@ fn style(level: &Level) -> String {
     if things.is_empty() {
         return "Style: nothing on this level to match yet.\n".into();
     }
-    let mut woods: BTreeMap<String, usize> = BTreeMap::new();
-    for wood in things.iter().filter_map(|o| names::wood(&o.texture)) {
-        *woods.entry(wood).or_default() += 1;
-    }
-    let mut woods: Vec<(String, usize)> = woods.into_iter().collect();
-    woods.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let woods = woods(level);
     let scale = usual_scale(level).unwrap_or(1.0);
     let mut out = String::from("Style on this level:");
     if !woods.is_empty() {

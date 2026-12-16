@@ -1919,6 +1919,7 @@ name = "mappie-assistant"
 version = "0.6.1"
 dependencies = [
  "glam",
+ "image",
  "mappie-assets",
  "mappie-doc",
  "serde",

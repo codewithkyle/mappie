@@ -7,9 +7,12 @@ pub mod drawn;
 pub mod names;
 pub mod place;
 pub mod room;
+pub mod search;
 pub mod shape;
+pub mod sheet;
 
 pub use drawn::{Drawn, DrawnSizes};
 pub use place::{Placement, Report, place};
 pub use room::Room;
+pub use search::{Assets, Style};
 pub use shape::Block;
