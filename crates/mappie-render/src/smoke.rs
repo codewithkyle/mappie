@@ -81,7 +81,22 @@ impl SmokeGpu {
                 Difference::Everywhere => None,
             }
         });
-        let painted = kept.unwrap_or_else(|| painted(device, queue, smoke));
+        let painted = kept.unwrap_or_else(|| {
+            let area = &smoke.area;
+            let size = glam::UVec2::new(area.width, area.height).max(glam::UVec2::ONE);
+            distance_texture(device, queue, size, &self::painted(smoke))
+        });
+        Self::with_painted(device, layout, sampler, smoke, painted)
+    }
+
+    /// `smoke`, as much of it as `painted` says.
+    pub(crate) fn with_painted(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        smoke: &Smoke,
+        painted: wgpu::TextureView,
+    ) -> Self {
         let bind_group = painted_group(
             device,
             layout,
@@ -103,13 +118,11 @@ fn edge(smoke: &Smoke) -> f32 {
     smoke.edge.clamp(0.0, smoke::MAX_EDGE) * smoke.area.samples_per_cell as f32
 }
 
-/// How much of `smoke` is painted where, 0..1, fading out at its edge.
-fn painted(device: &wgpu::Device, queue: &wgpu::Queue, smoke: &Smoke) -> wgpu::TextureView {
-    let area = &smoke.area;
+/// How much of `smoke` is painted where, 0..1, fading out at its edge, as
+/// [`f16_bits`].
+pub(crate) fn painted(smoke: &Smoke) -> Vec<u16> {
     // Half floats, as 256 levels would show as bands in a wide, dark fade.
-    let amounts: Vec<u16> = (area.blurred(edge(smoke)).into_iter())
+    (smoke.area.blurred(edge(smoke)).into_iter())
         .map(f16_bits)
-        .collect();
-    let size = glam::UVec2::new(area.width, area.height).max(glam::UVec2::ONE);
-    distance_texture(device, queue, size, &amounts)
+        .collect()
 }

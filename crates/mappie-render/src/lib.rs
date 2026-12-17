@@ -27,6 +27,7 @@ pub mod headless;
 pub mod lighting;
 mod luts;
 pub mod mesh;
+pub mod mvtt;
 mod path_shadows;
 mod preview;
 mod smoke;
@@ -47,7 +48,7 @@ use wgpu::util::DeviceExt;
 
 use backdrop::Backdrop;
 use bloom::{Bloom, BloomKey};
-use lighting::{Baked, LightBaker, LightGrid, OverheadMap, WaterLight};
+use lighting::{Baked, LightBaker, LightGrid, OverheadMap, ReadCookie, Sources, WaterLight};
 use luts::Luts;
 use mesh::{Batch, SceneMesh, Vertex};
 use path_shadows::{PathShadows, SHADE_FORMAT};
@@ -276,6 +277,15 @@ struct LightMap {
     soft: Option<wgpu::TextureView>,
     /// What lights the level's water, if it has any.
     water: Option<WaterLight>,
+}
+
+/// What the lighting reads of a level, drawn over its grid
+/// ([`LightBaker::bake`] explains each).
+struct LightSees {
+    albedo: wgpu::TextureView,
+    glow: wgpu::TextureView,
+    mask: wgpu::TextureView,
+    overhead: Option<OverheadMap>,
 }
 
 struct TerrainGpu {
@@ -578,6 +588,8 @@ pub struct Renderer {
     shaded_path_pipeline: wgpu::RenderPipeline,
     /// Art in a custom colour.
     recolor_pipeline: wgpu::RenderPipeline,
+    /// Pictures of what glows ([`TextureKind::Glow`]).
+    glow_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     covered_pipeline: wgpu::RenderPipeline,
     overhead_pipeline: wgpu::RenderPipeline,
@@ -737,6 +749,16 @@ impl Renderer {
             &sprite_shader,
             &vertex_layout,
             ("vs_main", "fs_recolored"),
+            &MAP_TARGETS,
+            premultiplied,
+        );
+        let glow_pipeline = pipeline(
+            device,
+            "glow picture",
+            &[&globals_layout, &textures.layout],
+            &sprite_shader,
+            &vertex_layout,
+            ("vs_main", "fs_glow"),
             &MAP_TARGETS,
             premultiplied,
         );
@@ -1088,6 +1110,7 @@ impl Renderer {
             sprite_pipeline,
             shaded_path_pipeline,
             recolor_pipeline,
+            glow_pipeline,
             mask_pipeline,
             covered_pipeline,
             overhead_pipeline,
@@ -2045,6 +2068,15 @@ impl Renderer {
                 },
                 kind => (self.textures.get(kind, &batch.texture), None),
             };
+            if batch.kind == TextureKind::Glow {
+                if let Some(art) = art {
+                    pass.set_pipeline(&self.glow_pipeline);
+                    pass.set_bind_group(1, art.bind_group(batch.wrap), &[]);
+                    pass.draw_indexed(batch.indices.clone(), 0, 0..1);
+                    pass.set_pipeline(&self.sprite_pipeline);
+                }
+                continue;
+            }
             let Some(art) = art.or_else(|| {
                 // A missing asset shows as the checker; its shadow is just skipped.
                 (!matches!(batch.kind, TextureKind::Shadow(_))).then_some(&self.textures.missing)
@@ -2101,12 +2133,33 @@ impl Renderer {
         if outdoors {
             self.cover(device, queue, doc, level_index, assets);
         }
-        let Some(scene) = &self.scene else { return };
         let settings = &doc.lighting;
-        if !settings.enabled {
+        let Some(scene) = self.scene.as_ref().filter(|_| settings.enabled) else {
             return;
-        }
+        };
         let grid = LightGrid::new(scene.map_size, doc.grid.cell_size, settings);
+        let drawn_roofs = outdoors && has_drawn_roofs(level);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let seen = self.draw_for_light(device, queue, &mut encoder, &grid, outdoors, drawn_roofs);
+        let read = |path: &str| assets.load_image(path).ok();
+        let sources = Sources::of(level, settings);
+        self.bake_light(device, queue, encoder, &read, &sources, grid, seen, covered);
+    }
+
+    /// Draws what the lighting reads of the loaded level over `grid`: its
+    /// art, what blocks light, and, `outdoors`, what covers it
+    /// ([`Renderer::cover`]), with its heights if it has `drawn_roofs` or
+    /// anything's above it.
+    fn draw_for_light(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        grid: &LightGrid,
+        outdoors: bool,
+        drawn_roofs: bool,
+    ) -> Option<LightSees> {
+        let scene = self.scene.as_ref()?;
         let target = |label, format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -2121,7 +2174,9 @@ impl Renderer {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
@@ -2131,8 +2186,6 @@ impl Renderer {
             .chain(scene.above.iter().map(|(_, c)| c).filter(|c| c.top > 0.0))
             .filter(|_| outdoors)
             .collect();
-        let drawn_roofs =
-            outdoors && (level.roofs.iter()).any(|r| r.kind == mappie_doc::RoofKind::Roof);
         let albedo = target("lighting albedo", lighting::ALBEDO_FORMAT);
         let glow = target("lighting glow", GLOW_FORMAT);
         let mask = target("occluder mask", lighting::MASK_FORMAT);
@@ -2145,12 +2198,11 @@ impl Renderer {
         };
         let globals = self.globals_for(&camera, grid.size.as_vec2(), 0.0, true);
         queue.write_buffer(&self.bake_globals, 0, bytemuck::bytes_of(&globals));
-        let mut encoder = device.create_command_encoder(&Default::default());
         let mut masks = Masks::default();
         let arts = std::iter::once(&scene.art);
         masks.fit(device, &self.over_view_layout, grid.size, arts);
         let globals = &self.bake_globals_bind_group;
-        self.draw_masks(&mut encoder, globals, &masks, &scene.art);
+        self.draw_masks(encoder, globals, &masks, &scene.art);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting albedo"),
@@ -2181,7 +2233,7 @@ impl Renderer {
         // others the mask says enough.
         let has_heights = drawn_roofs || coverings.len() > 1;
         let overhead = has_heights.then(|| {
-            let texture = OverheadMap::texture(device, &grid);
+            let texture = OverheadMap::texture(device, grid);
             let top = texture.create_view(&wgpu::TextureViewDescriptor {
                 mip_level_count: Some(1),
                 ..Default::default()
@@ -2200,23 +2252,47 @@ impl Renderer {
             let highest = coverings.iter().map(|c| c.top).fold(0.0, f32::max);
             OverheadMap {
                 texture,
-                top: highest * doc.grid.cell_size / grid.texel,
+                top: highest * scene.cell_size / grid.texel,
             }
         });
+        Some(LightSees {
+            albedo,
+            glow,
+            mask,
+            overhead,
+        })
+    }
+
+    /// Lights the loaded level from `sources` and what `seen` has of it,
+    /// and submits `encoder`.
+    #[allow(clippy::too_many_arguments)]
+    fn bake_light(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        read: ReadCookie,
+        sources: &Sources,
+        grid: LightGrid,
+        seen: Option<LightSees>,
+        covered: bool,
+    ) {
+        let (Some(scene), Some(seen)) = (&self.scene, seen) else {
+            return;
+        };
         let shore = scene.art.water.as_ref();
         let Baked { light, water } = self.baker.bake(
             device,
             queue,
             &mut encoder,
-            assets,
+            read,
             &grid,
-            doc.grid.cell_size,
-            level,
-            settings,
-            &albedo,
-            &glow,
-            &mask,
-            overhead.as_ref(),
+            scene.cell_size,
+            sources,
+            &seen.albedo,
+            &seen.glow,
+            &seen.mask,
+            seen.overhead.as_ref(),
             shore.map(|w| (&w.shore, w.samples_per_cell)),
             covered,
             self.geometry_generation,
@@ -2224,11 +2300,11 @@ impl Renderer {
         queue.submit([encoder.finish()]);
         self.light = Some(LightMap {
             view: light,
-            world_size: world,
+            world_size: grid.world_size(),
             grid,
-            cell_size: doc.grid.cell_size,
-            albedo,
-            glow,
+            cell_size: scene.cell_size,
+            albedo: seen.albedo,
+            glow: seen.glow,
             bloom: None,
             soft: None,
             water,
@@ -2384,6 +2460,12 @@ fn map_target(
             view_formats: &[],
         })
         .create_view(&Default::default())
+}
+
+/// Whether any of `level`'s roofs are drawn by hand, at heights of their
+/// own.
+fn has_drawn_roofs(level: &Level) -> bool {
+    (level.roofs.iter()).any(|r| r.kind == mappie_doc::RoofKind::Roof)
 }
 
 /// The textures a level's terrain blends.

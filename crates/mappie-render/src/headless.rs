@@ -5,14 +5,15 @@ use glam::{IVec2, UVec2};
 use image::RgbaImage;
 use mappie_assets::AssetLibrary;
 use mappie_doc::Document;
+use mappie_doc::mvtt::File;
 
 use crate::backdrop::{Backdrop, Picture};
-use crate::{Camera, LoadReport, Renderer, ViewOptions};
+use crate::{Camera, LoadReport, Renderer, ViewOptions, mvtt};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// The most drawn at once. Bigger images are made of pieces, so their size
 /// isn't limited by the GPU and they don't need one huge render target.
-const TILE_SIZE: u32 = 4096;
+pub(crate) const TILE_SIZE: u32 = 4096;
 
 pub struct Headless {
     device: wgpu::Device,
@@ -137,6 +138,29 @@ impl Headless {
         self.renderer
             .render_image(&self.device, &self.queue, camera, size, options)
             .expect("the headless format can be read back")
+    }
+
+    /// [`Renderer::save_mvtt`]
+    pub fn save_mvtt(
+        &mut self,
+        doc: &Document,
+        level: usize,
+        assets: &AssetLibrary,
+        options: &mvtt::Options,
+    ) -> Result<File, String> {
+        self.renderer
+            .save_mvtt(&self.device, &self.queue, doc, level, assets, options)
+    }
+
+    /// [`Renderer::mvtt_picture`]
+    pub fn mvtt_picture(
+        &mut self,
+        file: &File,
+        size: UVec2,
+        options: &ViewOptions,
+    ) -> Result<RgbaImage, String> {
+        self.renderer
+            .mvtt_picture(&self.device, &self.queue, file, size, options)
     }
 
     /// [`Renderer::picture`]
@@ -308,7 +332,7 @@ impl Renderer {
 
 /// Cuts an image of `size` into pieces at most `side` across, as (top-left
 /// corner, size).
-fn tiles(size: UVec2, side: u32) -> Vec<(UVec2, UVec2)> {
+pub(crate) fn tiles(size: UVec2, side: u32) -> Vec<(UVec2, UVec2)> {
     let starts = |length: u32| (0..length).step_by(side as usize);
     let mut pieces = Vec::new();
     for y in starts(size.y) {

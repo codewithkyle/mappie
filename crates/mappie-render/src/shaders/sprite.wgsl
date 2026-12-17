@@ -158,6 +158,32 @@ fn sprite_glow(v: VsOut, c: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32
     return vec4(sum / (n * n), c.a);
 }
 
+/// Samples per side of a [`fs_glow`] picture in each texel of the lighting
+/// grid, so its smaller versions, averaged as they're encoded, dim little.
+const GLOW_PICTURE_TAPS: i32 = 4;
+
+/// A picture of what glows, added to what's there: its colours as light,
+/// times the glow's strength.
+@fragment
+fn fs_glow(v: VsOut) -> MapOut {
+    let dx = dpdx(v.uv);
+    let dy = dpdy(v.uv);
+    var n = 1;
+    if globals.bake > 0.5 {
+        n = GLOW_PICTURE_TAPS;
+    }
+    let each = 1.0 / f32(n);
+    var sum = vec3(0.0);
+    for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+            let f = (vec2(f32(i), f32(j)) + 0.5) * each - 0.5;
+            let uv = v.uv + dx * f.x + dy * f.y;
+            sum += srgb_to_linear(textureSampleGrad(tex, samp, uv, dx * each, dy * each).rgb);
+        }
+    }
+    return MapOut(vec4(0.0), vec4(sum * each * each * v.glow.a, 0.0));
+}
+
 /// Light-blocking coverage, for the lighting's occluder mask: red where
 /// it's as tall as the walls, otherwise its height in blue
 /// (`mesh::occluder_color`). The pipeline keeps the largest of each.

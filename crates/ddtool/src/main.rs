@@ -76,6 +76,35 @@ enum Command {
         #[command(flatten)]
         lighting: LightingArgs,
     },
+    /// Export a level as Mappie's own tabletop file (.mvtt), for an app that
+    /// lights it itself.
+    ExportMvtt {
+        map: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Pixels per grid cell in the pictures.
+        #[arg(long, default_value_t = 140)]
+        ppc: u32,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        /// Put in the lower levels, blurred this many cells, where this one
+        /// is empty.
+        #[arg(long, value_name = "BLUR")]
+        lower_levels: Option<f32>,
+        /// Light the file's level from the file alone and compare that with
+        /// the map's own picture, with the doors as they are and then with
+        /// each the other way. The pictures and their difference (8 times
+        /// as strong) go in this folder.
+        #[arg(long, value_name = "FOLDER")]
+        check: Option<PathBuf>,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+        #[command(flatten)]
+        lighting: LightingArgs,
+    },
     /// Export a map (.dungeondraft_map or .mappie) for tabletop apps, as a
     /// Universal VTT file: a picture plus walls, doors and lights.
     ExportVtt {
@@ -319,6 +348,24 @@ fn main() -> Result<()> {
             lower_levels,
             &lighting,
         )?,
+        Command::ExportMvtt {
+            map,
+            out,
+            ppc,
+            level,
+            lower_levels,
+            check,
+            dd,
+            packs,
+            lighting,
+        } => {
+            let options = mappie_render::mvtt::Options {
+                pixels_per_cell: ppc,
+                below: lower_levels,
+            };
+            let check = check.as_deref();
+            export_mvtt(&map, &out, &options, level, check, &dd, &packs, &lighting)?;
+        }
         Command::ExportVtt {
             map,
             out,
@@ -1146,6 +1193,125 @@ impl LightingArgs {
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_mvtt(
+    map: &Path,
+    out: &Path,
+    options: &mappie_render::mvtt::Options,
+    level: usize,
+    check: Option<&Path>,
+    dd: &Path,
+    packs: &Path,
+    lighting: &LightingArgs,
+) -> Result<()> {
+    use mappie_doc::mvtt::File;
+    let mut doc = load_doc(&map.to_path_buf())?;
+    lighting.apply(&mut doc).map_err(|e| anyhow::anyhow!(e))?;
+    if level >= doc.levels.len() {
+        anyhow::bail!("the map has {} level(s)", doc.levels.len());
+    }
+    let assets = open_assets(dd, packs)?;
+    let mut headless = mappie_render::headless::Headless::new().map_err(anyhow::Error::msg)?;
+    // Not counted: the editor has it loaded already.
+    headless.load_level(&doc, level, &assets);
+    let start = std::time::Instant::now();
+    let file = headless
+        .save_mvtt(&doc, level, &assets, options)
+        .map_err(anyhow::Error::msg)?;
+    let made = start.elapsed();
+    let writer = std::io::BufWriter::new(
+        std::fs::File::create(out).with_context(|| format!("writing {}", out.display()))?,
+    );
+    file.write(writer)?;
+    println!(
+        "{}: {:.1} MB, made in {:.2} s and written in {:.2}: {} lines, {} openings, {} lights",
+        out.display(),
+        std::fs::metadata(out)?.len() as f64 / 1e6,
+        made.as_secs_f64(),
+        (start.elapsed() - made).as_secs_f64(),
+        file.map.lines.len(),
+        file.map.openings.len(),
+        file.map.lights.len()
+    );
+    let mut parts: Vec<(&String, usize)> = file.parts.iter().map(|(n, d)| (n, d.len())).collect();
+    parts.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+    for (name, size) in parts.iter().take(8) {
+        println!("  {name}: {:.2} MB unpacked", *size as f64 / 1e6);
+    }
+
+    let Some(folder) = check else { return Ok(()) };
+    std::fs::create_dir_all(folder)?;
+    let mut read = File::read(std::io::BufReader::new(std::fs::File::open(out)?))?;
+    let size = glam::UVec2::new(doc.grid.width, doc.grid.height) * options.pixels_per_cell;
+    let shown = mappie_render::ViewOptions {
+        show_grid: false,
+        ..Default::default()
+    };
+    for (name, flip) in [("as-is", false), ("doors-flipped", true)] {
+        if flip {
+            let flipped: Vec<u64> = read.map.openings.iter().map(|o| o.id).collect();
+            if flipped.is_empty() {
+                continue;
+            }
+            for o in &mut read.map.openings {
+                o.closed = !o.closed;
+            }
+            for p in &mut doc.levels[level].portals {
+                p.closed ^= flipped.contains(&p.id);
+            }
+        }
+        headless.load_level(&doc, level, &assets);
+        let ours = headless.picture(&mappie_render::backdrop::Picture {
+            doc: &doc,
+            level,
+            assets: &assets,
+            camera: mappie_render::Camera {
+                center: doc.grid.world_size() * 0.5,
+                zoom: options.pixels_per_cell as f32 / doc.grid.cell_size,
+            },
+            size,
+            options: shown,
+            tabletop: None,
+            below: options.below,
+        });
+        let theirs = headless
+            .mvtt_picture(&read, size, &shown)
+            .map_err(anyhow::Error::msg)?;
+        println!("{name}: {}", difference(&ours, &theirs));
+        let mut apart = image::RgbaImage::new(size.x, size.y);
+        for (to, (a, b)) in apart.pixels_mut().zip(ours.pixels().zip(theirs.pixels())) {
+            let d = |c: usize| a[c].abs_diff(b[c]).saturating_mul(8);
+            *to = image::Rgba([d(0), d(1), d(2), 255]);
+        }
+        for (what, image) in [("mappie", &ours), ("file", &theirs), ("difference", &apart)] {
+            image.save(folder.join(format!("{name}-{what}.png")))?;
+        }
+    }
+    Ok(())
+}
+
+/// How far apart two pictures of one size are, in steps of 255.
+fn difference(a: &image::RgbaImage, b: &image::RgbaImage) -> String {
+    let mut counts = [0u64; 256];
+    let mut total = 0u64;
+    for (a, b) in a.pixels().zip(b.pixels()) {
+        let apart = (0..3).map(|c| a[c].abs_diff(b[c]));
+        total += apart.clone().map(u64::from).sum::<u64>();
+        counts[usize::from(apart.max().unwrap_or(0))] += 1;
+    }
+    let pixels: u64 = counts.iter().sum();
+    let over = |n: usize| 100.0 * counts[n + 1..].iter().sum::<u64>() as f64 / pixels as f64;
+    format!(
+        "average difference {:.3} of 255, {:.3}% of pixels off by more than 2, {:.3}% by more \
+         than 8, {:.4}% by more than 32, most {}",
+        total as f64 / (pixels * 3) as f64,
+        over(2),
+        over(8),
+        over(32),
+        counts.iter().rposition(|&n| n > 0).unwrap_or(0)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

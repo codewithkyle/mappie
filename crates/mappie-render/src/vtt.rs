@@ -23,14 +23,16 @@ use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use mappie_doc::edit::{ElementRef, Kind};
 use mappie_doc::geom::{distance_to_segment, signed_area};
+use mappie_doc::mvtt::LineKind;
 use mappie_doc::vtt::{self, Line, Point, Uvtt};
 use mappie_doc::{
-    Blocks, Color, Document, Grid, Level, Lighting, Object, Portal, PortalKind, Wall, area,
+    BlockedSide, Blocks, Color, Document, ElementId, Grid, Height, Level, Lighting, Object, Portal,
+    PortalKind, Wall, area,
 };
 
 use crate::mesh::{self, path_centerline};
 use crate::textures::AlphaMask;
-use seal::Piece;
+pub(crate) use seal::{Piece, seal};
 
 /// The longest side a WebP picture can have.
 pub const MAX_WEBP_SIDE: u32 = 16384;
@@ -131,43 +133,14 @@ pub fn build<'a>(
         Blocks::Vision => options.vision_only,
         Blocks::LightAndVision => true,
     };
-    let mut pieces = Vec::new();
-    let mut add = |blocks: Blocks, points: Vec<Vec2>, object: bool| {
-        if wanted(blocks) && points.len() >= 2 {
-            pieces.push(Piece { points, object });
-        }
+    let of_kind = |kind| match kind {
+        LineKind::Wall | LineKind::Cave => options.walls,
+        LineKind::Path | LineKind::Object => options.paths_and_objects,
     };
-
-    if options.walls {
-        for w in &level.walls {
-            let gaps = mesh::wall_gaps(w, &level.portals);
-            for line in wall_lines(w, &gaps) {
-                add(w.blocks, line, false);
-            }
-        }
-        if let Some(cave) = &level.cave
-            && cave.blocks != Blocks::None
-        {
-            let loops = cave.area.outlines(cell);
-            for (run, closed) in mesh::cave_edges(cave, &loops, cell) {
-                let mut line = simplify_line(&run, CAVE_SIMPLIFY * cell);
-                if closed {
-                    line.push(line[0]);
-                }
-                add(cave.blocks, line, false);
-            }
-        }
-    }
-    if options.paths_and_objects {
-        for p in &level.paths {
-            add(p.blocks, path_line(p), false);
-        }
-        for o in level.objects.iter().filter(|o| wanted(o.blocks)) {
-            for ring in object_outlines(o, sprite(&o.texture)) {
-                add(o.blocks, ring, true);
-            }
-        }
-    }
+    let mut pieces: Vec<Piece> = blockers(level, cell, |k, b| of_kind(k) && wanted(b), sprite)
+        .into_iter()
+        .map(|b| b.piece)
+        .collect();
     let doors: Vec<(&Portal, Opening)> = level
         .portals
         .iter()
@@ -175,7 +148,7 @@ pub fn build<'a>(
         .collect();
     let ends: Vec<Vec2> = doors.iter().flat_map(|(_, o)| o.ends()).collect();
     let map = size * cell;
-    let (sealed, gaps) = seal::seal(&mut pieces, &ends, map, cell);
+    let (sealed, gaps) = seal(&mut pieces, &ends, map, cell);
     for piece in &pieces {
         let mut line: Line = (piece.points.iter())
             .map(|&p| Point::cells(p, cell))
@@ -205,6 +178,74 @@ pub fn build<'a>(
         }));
     }
     Export { file, sealed, gaps }
+}
+
+/// Something that blocks sight, and what it is.
+pub(crate) struct Blocker {
+    pub id: Option<ElementId>,
+    pub kind: LineKind,
+    pub blocks: Blocks,
+    pub side: BlockedSide,
+    pub height: Height,
+    pub piece: Piece,
+}
+
+/// What blocks sight on `level` and is `wanted`, as lines: walls, open where
+/// their doors are, then the cave, paths and objects.
+pub(crate) fn blockers<'a>(
+    level: &Level,
+    cell: f32,
+    wanted: impl Fn(LineKind, Blocks) -> bool,
+    sprite: impl Fn(&str) -> Option<Sprite<'a>>,
+) -> Vec<Blocker> {
+    let mut out = Vec::new();
+    let mut add = |points: Vec<Vec2>, id, kind, blocks, side, height| {
+        if points.len() >= 2 {
+            let object = kind == LineKind::Object;
+            out.push(Blocker {
+                id,
+                kind,
+                blocks,
+                side,
+                height,
+                piece: Piece { points, object },
+            });
+        }
+    };
+    let both = BlockedSide::Both;
+    let walls = level.walls.iter();
+    for w in walls.filter(|w| wanted(LineKind::Wall, w.blocks)) {
+        let gaps = mesh::wall_gaps(w, &level.portals);
+        for line in wall_lines(w, &gaps) {
+            let (id, side) = (Some(w.id), w.blocked_side);
+            add(line, id, LineKind::Wall, w.blocks, side, Height::Full);
+        }
+    }
+    let cave = level.cave.as_ref();
+    if let Some(cave) =
+        cave.filter(|c| c.blocks != Blocks::None && wanted(LineKind::Cave, c.blocks))
+    {
+        let loops = cave.area.outlines(cell);
+        for (run, closed) in mesh::cave_edges(cave, &loops, cell) {
+            let mut line = simplify_line(&run, CAVE_SIMPLIFY * cell);
+            if closed {
+                line.push(line[0]);
+            }
+            add(line, None, LineKind::Cave, cave.blocks, both, Height::Full);
+        }
+    }
+    let paths = level.paths.iter();
+    for p in paths.filter(|p| wanted(LineKind::Path, p.blocks)) {
+        let (id, side) = (Some(p.id), p.blocked_side);
+        add(path_line(p), id, LineKind::Path, p.blocks, side, p.height);
+    }
+    let objects = level.objects.iter();
+    for o in objects.filter(|o| wanted(LineKind::Object, o.blocks)) {
+        for ring in object_outlines(o, sprite(&o.texture)) {
+            add(ring, Some(o.id), LineKind::Object, o.blocks, both, o.height);
+        }
+    }
+    out
 }
 
 /// Whether `level` has light from outside: the sun or the sky.
@@ -485,7 +526,7 @@ fn slice(points: &[Vec2], along: &[f32], a: f32, b: f32) -> Vec<Vec2> {
 }
 
 /// Where a portal opens, in world space.
-struct Opening {
+pub(crate) struct Opening {
     center: Vec2,
     /// Along it, from its first end to its second.
     direction: Vec2,
@@ -494,7 +535,7 @@ struct Opening {
 }
 
 impl Opening {
-    fn ends(&self) -> [Vec2; 2] {
+    pub(crate) fn ends(&self) -> [Vec2; 2] {
         [
             self.center - self.direction * self.radius,
             self.center + self.direction * self.radius,
@@ -503,7 +544,11 @@ impl Opening {
 }
 
 /// Where `p` opens, or nothing if it's in a wall that isn't `wanted`.
-fn opening(p: &Portal, level: &Level, wanted: impl Fn(Blocks) -> bool) -> Option<Opening> {
+pub(crate) fn opening(
+    p: &Portal,
+    level: &Level,
+    wanted: impl Fn(Blocks) -> bool,
+) -> Option<Opening> {
     let in_wall = p.wall.and_then(|at| {
         let w = level.walls.iter().find(|w| w.id == at.wall)?;
         let n = w.points.len();
@@ -655,7 +700,7 @@ pub(crate) fn simplify_line(line: &[Vec2], tolerance: f32) -> Vec<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mappie_doc::{BlockedSide, Cave, Height, Light, PathElement, Transform, WallAttachment};
+    use mappie_doc::{Cave, Light, PathElement, Transform, WallAttachment};
 
     const CELL: f32 = 256.0;
 

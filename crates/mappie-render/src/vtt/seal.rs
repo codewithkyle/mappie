@@ -30,7 +30,7 @@ const POINT_PREFERENCE: f32 = 0.02;
 
 /// One line of the export, in world space.
 #[derive(Debug, Clone)]
-pub(super) struct Piece {
+pub(crate) struct Piece {
     pub points: Vec<Vec2>,
     /// An object's outline, with no loose ends.
     pub object: bool,
@@ -71,7 +71,7 @@ struct Hit {
 /// there on purpose; `map` is the map's far corner (its near one is the
 /// origin), as ends at or past its edge open onto nothing. Returns how many
 /// ends were moved, and the gaps.
-pub(super) fn seal(
+pub(crate) fn seal(
     pieces: &mut [Piece],
     doors: &[Vec2],
     map: Vec2,

@@ -124,6 +124,35 @@ impl Renderer {
         picture: &Picture,
     ) -> Result<RgbaImage, String> {
         let &Picture {
+            level,
+            camera,
+            size,
+            options,
+            ..
+        } = picture;
+        let under = self.lower_picture(device, queue, picture)?;
+        self.level_picture(
+            device,
+            queue,
+            picture,
+            level,
+            &camera,
+            size,
+            options,
+            under.as_ref(),
+        )
+    }
+
+    /// What of `picture` the lower levels are, if they're to show and any
+    /// can, in as few pixels as their blur lets it be. The level it's of is
+    /// loaded again afterwards.
+    pub(crate) fn lower_picture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        picture: &Picture,
+    ) -> Result<Option<RgbaImage>, String> {
+        let &Picture {
             doc,
             level,
             assets,
@@ -137,7 +166,7 @@ impl Renderer {
             None => Vec::new(),
         };
         if lower.is_empty() {
-            return self.level_picture(device, queue, picture, level, &camera, size, options, None);
+            return Ok(None);
         }
 
         let cell = doc.grid.cell_size * camera.zoom;
@@ -174,17 +203,7 @@ impl Renderer {
         }
         // Even if that failed, as something else may be showing it.
         self.load_level(device, queue, doc, level, assets);
-        let under = under?;
-        self.level_picture(
-            device,
-            queue,
-            picture,
-            level,
-            &camera,
-            size,
-            options,
-            under.as_ref(),
-        )
+        under
     }
 
     /// Draws `level`, which is loaded, over `under`, lit as `picture` is.
@@ -287,7 +306,7 @@ fn blurred(image: RgbaImage, sigma: f32) -> RgbaImage {
 
 /// Runs `f` on every row of `image` and its number, sharing them out among
 /// the processor's cores.
-fn each_row(image: &mut RgbaImage, f: impl Fn(usize, &mut [u8]) + Sync) {
+pub(crate) fn each_row(image: &mut RgbaImage, f: impl Fn(usize, &mut [u8]) + Sync) {
     let stride = image.width() as usize * 4;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let rows = (image.height() as usize).div_ceil(threads).max(1);

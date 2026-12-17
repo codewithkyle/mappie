@@ -112,32 +112,55 @@ impl WaterGpu {
     ) -> Self {
         let mask = &water.area;
         let spc = mask.samples_per_cell.max(1) as f32;
-        let cells =
-            |d: Vec<f32>| -> Vec<u16> { d.into_iter().map(|d| f16_bits(d / spc)).collect() };
         // A stroke moves the shore only where it is, so only the
         // distances it could have altered are worked out again.
         let kept = last.and_then(|l| match mask.difference(&l.water.area) {
             Difference::None => Some(l.shore),
             Difference::Within(changed) => {
                 let (region, near) = mask.signed_distance_near(REACH * spc, changed);
-                write_distances(queue, &l.shore, region, &cells(near));
+                write_distances(queue, &l.shore, region, &in_cells(near, spc));
                 Some(l.shore)
             }
             Difference::Everywhere => None,
         });
-        let shore = kept.unwrap_or_else(|| {
-            let distances = cells(mask.signed_distance(REACH * spc));
+        let shore_view = kept.unwrap_or_else(|| {
             let size = glam::UVec2::new(mask.width, mask.height).max(glam::UVec2::ONE);
-            distance_texture(device, queue, size, &distances)
+            distance_texture(device, queue, size, &shore(water))
         });
+        let spc = mask.samples_per_cell.max(1);
+        Self::with_shore(device, layout, sampler, water, shore_view, spc)
+    }
+
+    /// `water`, whose shore is as far as `shore` says, `samples_per_cell`
+    /// of it to a cell.
+    pub(crate) fn with_shore(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        water: &Water,
+        shore: wgpu::TextureView,
+        samples_per_cell: u32,
+    ) -> Self {
         let params = Params::new(water);
         Self {
             water: water.clone(),
             bind_group: painted_group(device, layout, sampler, "water", &shore, &params),
             shore,
-            samples_per_cell: mask.samples_per_cell.max(1),
+            samples_per_cell,
         }
     }
+}
+
+/// Distances in samples, `spc` of them to a cell, as [`f16_bits`] of cells.
+fn in_cells(distances: Vec<f32>, spc: f32) -> Vec<u16> {
+    distances.into_iter().map(|d| f16_bits(d / spc)).collect()
+}
+
+/// How far each of its samples is from `water`'s shore, in cells, positive
+/// in it, as [`f16_bits`].
+pub(crate) fn shore(water: &Water) -> Vec<u16> {
+    let spc = water.area.samples_per_cell.max(1) as f32;
+    in_cells(water.area.signed_distance(REACH * spc), spc)
 }
 
 /// What something painted is drawn with, water and smoke alike: a texture
@@ -266,9 +289,28 @@ pub(crate) fn f16_bits(x: f32) -> u16 {
     sign | rounded as u16
 }
 
+/// The number `bits` stand for, the other way from [`f16_bits`].
+pub(crate) fn from_f16(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let (exp, mantissa) = (i32::from(bits >> 10 & 0x1f), f32::from(bits & 0x3ff));
+    sign * match exp {
+        0 => mantissa * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_floats_come_back() {
+        for x in [0.0, 1.0, -2.0, 0.5, 16.0, -0.0625, 1000.0, 1.0 / 1024.0] {
+            assert_eq!(from_f16(f16_bits(x)), x);
+        }
+        assert_eq!(from_f16(1), 2f32.powi(-24));
+    }
 
     #[test]
     fn half_floats() {

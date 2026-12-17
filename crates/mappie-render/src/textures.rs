@@ -60,6 +60,9 @@ pub enum TextureKind {
     /// Not an asset's: how dark paths' shade is, drawn over the view
     /// beforehand, by which of those textures it is.
     PathShade(usize),
+    /// Not an asset's: a picture of the light given off at each spot
+    /// ([`mappie_doc::mvtt::Glow`]), sRGB-encoded.
+    Glow,
 }
 
 /// Shadow silhouettes are baked at most this big; they're blurry anyway.
@@ -357,6 +360,21 @@ impl TextureCache {
         self.textures.clear();
     }
 
+    /// Keeps `img` as `name`, as if it were the art there.
+    pub(crate) fn insert(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        kind: TextureKind,
+        name: &str,
+        img: RgbaImage,
+    ) {
+        let prepared = prepare(img, device.limits().max_texture_dimension_2d, kind);
+        let texture = upload(device, queue, &self.layout, &self.samplers, name, &prepared);
+        let kept = self.textures.entry(kind).or_default();
+        kept.insert(name.to_owned(), texture);
+    }
+
     /// Loads every path not already cached. Decoding runs on all cores.
     /// Returns the paths that failed, with the reason.
     pub fn load_all<'a>(
@@ -517,7 +535,8 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
         | TextureKind::Red
         | TextureKind::Recolored
         | TextureKind::ShadedPath
-        | TextureKind::PathShade(_) => {}
+        | TextureKind::PathShade(_)
+        | TextureKind::Glow => {}
     }
     if img.width() > max_dim || img.height() > max_dim {
         let scale = max_dim as f32 / img.width().max(img.height()) as f32;

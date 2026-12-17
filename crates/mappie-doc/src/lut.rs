@@ -150,6 +150,17 @@ impl Cube {
         colors.flat_map(|c| [c[0], c[1], c[2], 255]).collect()
     }
 
+    /// One from its colours as [`Cube::rgba`] gives them, if there are as
+    /// many as `side` says.
+    pub fn from_rgba(side: u32, rgba: &[u8]) -> Option<Self> {
+        let colors = rgba.chunks_exact(4);
+        let fits = side > 1 && side <= MAX_SIDE && rgba.len() == side.pow(3) as usize * 4;
+        fits.then(|| Self {
+            side,
+            texels: colors.flat_map(|c| [c[0], c[1], c[2]]).collect(),
+        })
+    }
+
     /// Whether this is `other` itself, or a clone of it.
     pub fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.texels, &other.texels)

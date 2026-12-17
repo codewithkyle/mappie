@@ -19,6 +19,7 @@ mod import;
 pub mod levels;
 pub mod look;
 pub mod lut;
+pub mod mvtt;
 pub mod points;
 pub mod portals;
 pub mod resize;

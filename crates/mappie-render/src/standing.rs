@@ -18,6 +18,8 @@ use wgpu::util::DeviceExt;
 
 use crate::mesh::{self, MISSING_SIZE};
 use crate::textures::{AlphaMask, TextureCache, TextureKind, Wrap, in_parallel};
+#[cfg(doc)]
+use crate::water::DISTANCE_FORMAT;
 use crate::water::{distance_texture, f16_bits};
 
 /// Further from any object than water ever asks, in cells.
@@ -298,25 +300,66 @@ fn upload(
 ) -> Outline {
     let view = distance_texture(device, queue, distances.size, &distances.data);
     Outline {
-        bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("outline in water"),
-            layout: &textures.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(textures.sampler(Wrap::Clamp)),
-                },
-            ],
-        }),
+        bind_group: bind(device, textures, &view),
         half: distances.half,
     }
 }
 
+/// What distances are drawn through.
+fn bind(
+    device: &wgpu::Device,
+    textures: &TextureCache,
+    distances: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("outline in water"),
+        layout: &textures.layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(distances),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(textures.sampler(Wrap::Clamp)),
+            },
+        ],
+    })
+}
+
 impl Standing {
+    /// Distances over the whole map, `map` world units big, in cells `cell`
+    /// world units across, as a texture of [`DISTANCE_FORMAT`] holds them.
+    pub(crate) fn from_map(
+        device: &wgpu::Device,
+        textures: &TextureCache,
+        distances: &wgpu::TextureView,
+        map: Vec2,
+        cell: f32,
+    ) -> Self {
+        let corners = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ];
+        let vertices = corners.map(|uv| Vertex {
+            pos: (Vec2::from(uv) * map).into(),
+            uv,
+            stretch: cell,
+        });
+        Self {
+            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("standing in water"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            batches: vec![(bind(device, textures, distances), 0..6)],
+        }
+    }
+
     /// Draws the distances with the current pipeline, globals bound.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_vertex_buffer(0, self.vertices.slice(..));

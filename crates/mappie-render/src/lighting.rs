@@ -8,16 +8,17 @@ use std::collections::HashMap;
 
 use glam::{UVec2, Vec2};
 use image::RgbaImage;
-use mappie_assets::AssetLibrary;
-use mappie_doc::{Level, Lighting};
+use mappie_doc::{Color, Level, Light, Lighting, Sky, Sun};
 use wgpu::util::DeviceExt;
+
+use crate::mesh::HeightClasses;
 
 /// Smallest lighting texel, in world units (a grid cell is 256).
 const MIN_TEXEL: f32 = 8.0;
 /// Largest lighting grid side; big maps get coarser texels instead.
 const MAX_GRID_DIM: f32 = 1536.0;
 /// Light textures are resampled to this size.
-const COOKIE_SIZE: u32 = 256;
+pub(crate) const COOKIE_SIZE: u32 = 256;
 const MAX_CASCADES: u32 = 7;
 /// Must match `BASE_INTERVAL` in light_cascade.wgsl.
 const BASE_INTERVAL: f32 = 2.0;
@@ -39,6 +40,38 @@ const REACH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 /// make mips write this one.
 pub const OVERHEAD_FORMAT: wgpu::TextureFormat = LIGHT_FORMAT;
 
+/// What lights a level, and what stands in the light's way that isn't in
+/// the occluder mask. It's the whole of what the bake reads besides
+/// pictures of the level.
+pub struct Sources<'a> {
+    pub settings: Lighting,
+    pub ambient: Color,
+    pub sun: Sun,
+    pub sky: Sky,
+    pub lights: &'a [Light],
+    /// The heights in the mask's blue.
+    pub heights: HeightClasses,
+    /// [`crate::mesh::one_way_occluders`]
+    pub one_way: Vec<Vec<Vec2>>,
+}
+
+impl<'a> Sources<'a> {
+    pub fn of(level: &'a Level, settings: &Lighting) -> Self {
+        Self {
+            settings: *settings,
+            ambient: level.ambient_light,
+            sun: level.sun,
+            sky: level.sky,
+            lights: &level.lights,
+            heights: HeightClasses::of(level, settings.wall_height),
+            one_way: crate::mesh::one_way_occluders(level),
+        }
+    }
+}
+
+/// Reads a light's picture by its name, if it's there.
+pub type ReadCookie<'a> = &'a dyn Fn(&str) -> Option<RgbaImage>;
+
 /// Placement of the lighting grid: texel (0, 0) starts at world (0, 0).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightGrid {
@@ -58,7 +91,11 @@ impl LightGrid {
     }
 
     pub fn new(map_size: Vec2, cell_size: f32, settings: &Lighting) -> Self {
-        let texel = Self::texel_for(map_size);
+        Self::with_texel(Self::texel_for(map_size), map_size, cell_size, settings)
+    }
+
+    /// The same, `texel` world units to a texel.
+    pub fn with_texel(texel: f32, map_size: Vec2, cell_size: f32, settings: &Lighting) -> Self {
         let texels = (map_size / texel).ceil().max(Vec2::ONE);
         // Enough cascades to cover the map, or as far as the light gets.
         let cascades_for = |reach: f32| {
@@ -133,7 +170,7 @@ struct GridUniform {
 /// The heights of the distance fields after the walls' (lower ones, then
 /// taller ones; see [`crate::mesh::HeightClasses`]), in texels, as
 /// `GridUniform::class_heights` holds them.
-fn class_heights(classes: &crate::mesh::HeightClasses, texels_per_cell: f32) -> [[f32; 4]; 3] {
+fn class_heights(classes: &HeightClasses, texels_per_cell: f32) -> [[f32; 4]; 3] {
     let mut out = [[0.0; 4]; 3];
     for (i, h) in classes.low.iter().chain(&classes.tall).enumerate() {
         out[i / 4][i % 4] = h * texels_per_cell;
@@ -180,12 +217,12 @@ struct GpuOneWay {
 /// How far a one-way line may move when its points are thinned, in texels.
 const ONE_WAY_SIMPLIFY: f32 = 0.25;
 
-/// `level`'s walls and paths that stop light one way, as segments for the
-/// shaders; one that joins nothing if there are none, as the buffer can't
-/// be empty.
-fn one_way_segments(level: &Level, texel: f32) -> Vec<GpuOneWay> {
+/// Lines that stop light one way (in world space,
+/// [`crate::mesh::one_way_occluders`]), as segments for the shaders; one
+/// that joins nothing if there are none, as the buffer can't be empty.
+fn one_way_segments(lines: &[Vec<Vec2>], texel: f32) -> Vec<GpuOneWay> {
     let mut out = Vec::new();
-    for line in crate::mesh::one_way_occluders(level) {
+    for line in lines {
         let line: Vec<Vec2> = line.iter().map(|&p| p / texel).collect();
         let mut line = crate::vtt::simplify_line(&line, ONE_WAY_SIMPLIFY);
         line.dedup();
@@ -612,7 +649,9 @@ impl OverheadMap {
             format: OVERHEAD_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING,
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
     }
@@ -803,33 +842,39 @@ impl LightBaker {
         self.cookie_array = None;
     }
 
-    /// Light textures for `level`'s lights as array layers, and each light's layer.
+    /// The picture of a light's falloff called `path`, [`COOKIE_SIZE`]
+    /// square, from `read` the first time.
+    pub(crate) fn cookie(&mut self, path: &str, read: ReadCookie) -> &RgbaImage {
+        if !self.cookies.contains_key(path) {
+            let side = COOKIE_SIZE;
+            let img = match read(path) {
+                Some(img) if img.dimensions() == (side, side) => img,
+                Some(img) => {
+                    let filter = image::imageops::FilterType::Triangle;
+                    image::imageops::resize(&img, side, side, filter)
+                }
+                None => radial_falloff(),
+            };
+            self.cookies.insert(path.to_owned(), img);
+        }
+        &self.cookies[path]
+    }
+
+    /// Light textures for `lights` as array layers, and each light's layer.
     fn cookies(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        assets: &AssetLibrary,
-        level: &Level,
+        read: ReadCookie,
+        lights: &[Light],
     ) -> (wgpu::TextureView, Vec<u32>) {
-        let mut paths: Vec<&str> = level.lights.iter().map(|l| l.texture.as_str()).collect();
+        let mut paths: Vec<&str> = lights.iter().map(|l| l.texture.as_str()).collect();
         paths.sort_unstable();
         paths.dedup();
         for &path in &paths {
-            if !self.cookies.contains_key(path) {
-                let img = match assets.load_image(path) {
-                    Ok(img) => image::imageops::resize(
-                        &img,
-                        COOKIE_SIZE,
-                        COOKIE_SIZE,
-                        image::imageops::FilterType::Triangle,
-                    ),
-                    Err(_) => radial_falloff(),
-                };
-                self.cookies.insert(path.to_owned(), img);
-            }
+            self.cookie(path, read);
         }
-        let layers = level
-            .lights
+        let layers = lights
             .iter()
             .map(|l| paths.binary_search(&l.texture.as_str()).unwrap_or(0) as u32)
             .collect();
@@ -874,9 +919,10 @@ impl LightBaker {
         (view, layers)
     }
 
-    /// Encodes the passes that light `level`. `albedo` is the map's colors,
-    /// `glow` what glows there (linear light), and `mask` its occluders (red > 0.5) and where the sky is covered
-    /// (green > 0.5), both rendered over `grid`. Covered, there's no sun,
+    /// Encodes the passes that light a level from `sources`. `albedo` is the
+    /// map's colors, `glow` what glows there (linear light), and `mask` its
+    /// occluders (red > 0.5) and where the sky is covered (green > 0.5), all
+    /// rendered over `grid`. Covered, there's no sun,
     /// or all of it unless `covered`. `overhead` is what's over the level,
     /// if there's more than the mask's green tells (rooms' own roofs, all
     /// as high as their walls). `shore` is how far everything is from
@@ -889,11 +935,10 @@ impl LightBaker {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        assets: &AssetLibrary,
+        read: ReadCookie,
         grid: &LightGrid,
         cell_size: f32,
-        level: &Level,
-        settings: &Lighting,
+        sources: &Sources,
         albedo: &wgpu::TextureView,
         glow: &wgpu::TextureView,
         mask: &wgpu::TextureView,
@@ -902,8 +947,9 @@ impl LightBaker {
         covered: bool,
         geometry: u64,
     ) -> Baked {
-        let (cookies, layers) = self.cookies(device, queue, assets, level);
-        let mut lights: Vec<GpuLight> = level
+        let settings = &sources.settings;
+        let (cookies, layers) = self.cookies(device, queue, read, sources.lights);
+        let mut lights: Vec<GpuLight> = sources
             .lights
             .iter()
             .zip(layers)
@@ -926,11 +972,11 @@ impl LightBaker {
         if lights.is_empty() {
             lights.push(bytemuck::Zeroable::zeroed());
         }
-        let classes = crate::mesh::HeightClasses::of(level, settings.wall_height);
-        let [ar, ag, ab, _] = level.ambient_light.to_f32();
-        let sun = &level.sun;
+        let classes = &sources.heights;
+        let [ar, ag, ab, _] = sources.ambient.to_f32();
+        let sun = &sources.sun;
         let [sr, sg, sb, _] = sun.color.to_f32();
-        let sky = &level.sky;
+        let sky = &sources.sky;
         let [kr, kg, kb, _] = sky.color.to_f32();
         let base = GridUniform {
             size: grid.size.into(),
@@ -958,7 +1004,7 @@ impl LightBaker {
             overhead_top: overhead.map_or(0.0, |o| o.top),
             sky_color: [kr, kg, kb].map(|c| c * sky.intensity),
             _pad2: 0,
-            class_heights: class_heights(&classes, cell_size / grid.texel),
+            class_heights: class_heights(classes, cell_size / grid.texel),
             clouds: [
                 sun.cloud_threshold(),
                 sun.cloud_size.max(0.1) * cell_size / grid.texel,
@@ -1108,7 +1154,7 @@ impl LightBaker {
         }
 
         // What the cascades work in, for daylight and then bounced light.
-        let one_way = one_way_segments(level, grid.texel);
+        let one_way = one_way_segments(&sources.one_way, grid.texel);
         let one_way_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("one-way lines"),
             contents: bytemuck::cast_slice(&one_way),

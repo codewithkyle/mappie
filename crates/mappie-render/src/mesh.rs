@@ -422,6 +422,12 @@ impl HeightClasses {
                     .map(|p| p.height),
             )
             .filter_map(Height::cells);
+        Self::from_cells(heights, wall_height)
+    }
+
+    /// Those of `heights`, in cells, of whatever isn't as tall as the walls
+    /// whatever they're set to.
+    pub fn from_cells(heights: impl Iterator<Item = f32>, wall_height: f32) -> Self {
         let mut steps: Vec<u8> = heights.map(height_step).collect();
         steps.sort_unstable();
         steps.dedup();
@@ -1078,7 +1084,7 @@ impl SceneMesh {
     }
 
     /// A sprite centered on the transform, `half` its unscaled half-size.
-    fn quad(
+    pub(crate) fn quad(
         &mut self,
         kind: TextureKind,
         texture: &str,
@@ -1543,7 +1549,7 @@ pub(crate) fn wall_gaps(w: &Wall, portals: &[Portal]) -> Vec<(f32, f32)> {
 }
 
 /// `p`'s picture where it stands, turned the way it faces.
-fn portal(mesh: &mut SceneMesh, p: &Portal, tex_size: Vec2) {
+pub(crate) fn portal(mesh: &mut SceneMesh, p: &Portal, tex_size: Vec2) {
     let mut t = p.transform;
     if let Some(dir) = p.direction {
         t.rotation = dir.y.atan2(dir.x);
