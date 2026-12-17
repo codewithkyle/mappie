@@ -171,6 +171,8 @@ pub struct App {
     /// Unsaved changes were dealt with; let the window close.
     allow_close: bool,
     title: String,
+    /// Takes the pointer across the window when a number is dragged past its edge.
+    endless: crate::endless::EndlessDrag,
     pub(crate) error: Option<String>,
     /// Something worth knowing that isn't an error, until dismissed.
     pub(crate) notice: Option<String>,
@@ -372,6 +374,7 @@ impl App {
             exported: None,
             allow_close: false,
             title: String::new(),
+            endless: Default::default(),
             error: None,
             notice: None,
         };
@@ -1141,8 +1144,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.endless.input(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.endless.update(&ctx);
         let closing = ctx.input(|i| i.viewport().close_requested()) && !self.allow_close;
         if closing {
             self.cancel_request("Mappie was closing");

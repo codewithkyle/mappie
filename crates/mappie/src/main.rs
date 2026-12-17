@@ -9,6 +9,7 @@ mod browser;
 mod brush;
 mod caves;
 mod doors;
+mod endless;
 mod export;
 mod help;
 mod inspector;

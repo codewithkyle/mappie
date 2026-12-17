@@ -768,6 +768,10 @@ Ask the user which tools matter most before going deep. The original plan was "e
     - A room's wall brings out the Wall tool, its floor the Room tool.
     - **Only what the tools have settings for is copied.** The Room tool got a floor Tint for this. Not copied: the tint of walls and patterns, glow, what things block, their height, a path's fades, an object's own colour, a portal's chosen kind.
     - The scale, range and intensity sliders no longer pull a value that's past their ends back in, as things on the map can be.
+74. **Number boxes drag past the screen's edge** (2026-12-16, ticket #28). `endless.rs`: when a number box is being dragged and the pointer reaches the window's edge, it comes back in on the other side, as in Blender. Before, the pointer was stuck at the edge, and as egui counts right *minus down*, the hand's slight drift downwards ran the value to its minimum.
+    - **`App::raw_input_hook`** tells egui the pointer kept going; `EndlessDrag::update` moves it. Wayland only moves a pointer that's locked, and only once it's let go, so that takes two frames. Other systems move it at once.
+    - **It covers every `DragValue`**, as egui keeps an `f64` under the id of the one being dragged (`dragging_number`). That's egui's own business and could change in an update; the tests in `endless.rs` would fail. Slider handles are left alone, as they stay with the pointer.
+    - **Tried for real** in Hyprland, nested in a headless sway with two screens and a virtual mouse and keyboard (Hyprland only locks the pointer for a window with the keyboard). Not tried on X11, Windows or macOS.
 
 ## Roadmap after that
 
