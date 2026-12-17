@@ -55,7 +55,8 @@ use clap::Parser;
 pub struct Args {
     /// Map to open (.mappie or .dungeondraft_map).
     pub map: Option<PathBuf>,
-    /// Dungeondraft's built-in assets, instead of the ones chosen in the app.
+    /// Dungeondraft's own assets (Dungeondraft.pck), on for this run as well
+    /// as the packs turned on in the app.
     #[arg(long)]
     pub dd: Option<PathBuf>,
     /// Folders of .dungeondraft_pack files to use this run, as well as the

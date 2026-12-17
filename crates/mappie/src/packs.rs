@@ -24,8 +24,6 @@ const VERSION_WIDTH: f32 = 56.0;
 /// Which packs to read.
 #[derive(Clone)]
 pub struct Wanted {
-    /// Dungeondraft's own assets.
-    pub dungeondraft: Option<PathBuf>,
     /// Folders and pack files whose packs are always on.
     pub always: Vec<PathBuf>,
     /// Folders and pack files whose packs can be turned on.
@@ -86,22 +84,11 @@ pub struct Library {
     pub cave_walls: Vec<Asset>,
 }
 
-/// Looks through every folder for packs, then reads Dungeondraft's own assets
-/// and the packs that are on.
+/// Looks through every folder for packs, then reads the packs that are on.
+/// Dungeondraft's own assets are one of them, if they've been added.
 pub fn load(wanted: &Wanted) -> Library {
     let mut lib = AssetLibrary::new();
     let mut errors = Vec::new();
-    match &wanted.dungeondraft {
-        Some(dd) => {
-            if let Err(e) = lib.add_pack(dd) {
-                errors.push(format!("Dungeondraft assets ({}): {e}", dd.display()));
-            }
-        }
-        None => errors.push(
-            "Dungeondraft's own assets aren't set up yet. Find them in File, Asset Packs."
-                .to_owned(),
-        ),
-    }
 
     let mut found = HashMap::new();
     let mut available: Vec<Available> = Vec::new();
@@ -135,7 +122,11 @@ pub fn load(wanted: &Wanted) -> Library {
     }
     available.sort_by_cached_key(|p| p.name.to_lowercase());
 
-    for pack in &available {
+    // Dungeondraft's own assets go first, so that they're what's used when a
+    // pack has something at the same path.
+    let mut order: Vec<&Available> = available.iter().collect();
+    order.sort_by_key(|p| p.path.extension().is_none_or(|e| e != "pck"));
+    for pack in order {
         if (pack.always || wanted.turned_on.contains(&pack.id))
             && let Err(e) = lib.add_pack(&pack.path)
         {
@@ -176,7 +167,6 @@ pub fn catalogs(assets: &AssetLibrary) -> Catalogs {
 
 /// What the window was asked to do.
 enum Action {
-    ChooseDungeondraft,
     AddFolder,
     AddFiles,
     Remove(PathBuf),
@@ -210,15 +200,6 @@ impl App {
             }
         });
         match action {
-            Some(Action::ChooseDungeondraft) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Dungeondraft assets", &["pck"])
-                    .set_file_name("Dungeondraft.pck")
-                    .pick_file()
-                {
-                    self.set_dungeondraft(path);
-                }
-            }
             Some(Action::AddFolder) => {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                     self.add_pack_sources(vec![folder]);
@@ -226,7 +207,7 @@ impl App {
             }
             Some(Action::AddFiles) => {
                 if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Dungeondraft pack", &["dungeondraft_pack"])
+                    .add_filter("Dungeondraft pack", &["dungeondraft_pack", "pck"])
                     .pick_files()
                 {
                     self.add_pack_sources(files);
@@ -352,10 +333,9 @@ impl App {
         }
 
         ui.add_space(4.0);
-        let unset = self.packs_available.is_empty() || self.dungeondraft.is_none();
         egui::CollapsingHeader::new("Locations")
             .id_salt("pack locations")
-            .default_open(unset)
+            .default_open(self.settings.packs.is_empty())
             .show(ui, |ui| {
                 if let Some(a) = self.locations_ui(ui) {
                     action = Some(a);
@@ -375,23 +355,9 @@ impl App {
         action
     }
 
-    /// Where Dungeondraft's own assets and the packs are kept.
+    /// Where the packs are kept.
     fn locations_ui(&self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
-        let (place, change) = match &self.dungeondraft {
-            Some(path) => (path.display().to_string(), "Change…"),
-            None => ("Not set".to_owned(), "Find…"),
-        };
-        if row(
-            ui,
-            icon::PACKAGE,
-            "Dungeondraft's own assets",
-            &place,
-            "",
-            |ui| ui.button(change).clicked(),
-        ) {
-            action = Some(Action::ChooseDungeondraft);
-        }
         for source in &self.command_line_packs {
             let note = format!("{}, this run only", self.pack_count(source));
             let place = source.display().to_string();
@@ -480,13 +446,6 @@ impl App {
         }
     }
 
-    fn set_dungeondraft(&mut self, path: PathBuf) {
-        self.settings.dungeondraft = Some(path.clone());
-        self.dungeondraft = Some(path);
-        self.save_settings();
-        self.reload_packs();
-    }
-
     /// Reads the packs again in the background. If that's already happening,
     /// it's done over once finished, so there's only ever one of these and
     /// the window can keep taking changes.
@@ -496,7 +455,6 @@ impl App {
             return;
         }
         let wanted = Wanted {
-            dungeondraft: self.dungeondraft.clone(),
             always: self.command_line_packs.clone(),
             offered: self.settings.packs.clone(),
             turned_on: self.settings.turned_on.clone(),

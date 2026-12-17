@@ -12,7 +12,9 @@ const RECENT_KEPT: usize = 10;
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Dungeondraft's built-in assets (`Dungeondraft.pck`).
+    /// Where Dungeondraft's own assets were set up before they became a pack
+    /// like any other. Only read, to move them to `packs`.
+    #[serde(skip_serializing)]
     pub dungeondraft: Option<PathBuf>,
     /// Folders of packs and single pack files.
     pub packs: Vec<PathBuf>,
@@ -45,6 +47,27 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Makes Dungeondraft's own assets, if they were set up the old way, a
+    /// pack that's turned on, so they stay as they were. True if anything
+    /// changed.
+    pub fn move_dungeondraft_to_packs(&mut self) -> bool {
+        let Some(path) = self.dungeondraft.take() else {
+            return false;
+        };
+        let full = absolute(&path);
+        if !self.packs.iter().any(|p| absolute(p) == full) {
+            self.packs.push(full);
+        }
+        // It has no pack.json, so it goes by its file name, as in the list.
+        if let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned())
+            && !self.turned_on.contains(&id)
+        {
+            self.turned_on.push(id);
+            self.turned_on.sort();
+        }
+        true
+    }
+
     /// Where settings are kept. Tests never touch the real ones.
     pub fn default_path() -> Option<PathBuf> {
         if cfg!(test) {
@@ -142,13 +165,31 @@ mod tests {
     }
 
     #[test]
+    fn dungeondraft_set_up_the_old_way_becomes_a_pack_thats_on() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"dungeondraft": "/opt/dd/Dungeondraft.pck", "packs": ["/packs"], "turned_on": ["ABC"]}"#,
+        )
+        .unwrap();
+        assert!(settings.move_dungeondraft_to_packs());
+        assert_eq!(settings.dungeondraft, None);
+        assert_eq!(
+            settings.packs,
+            [PathBuf::from("/packs"), "/opt/dd/Dungeondraft.pck".into()]
+        );
+        assert_eq!(settings.turned_on, ["ABC", "Dungeondraft"]);
+        assert!(!settings.move_dungeondraft_to_packs());
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(!saved.contains("\"dungeondraft\""), "{saved}");
+    }
+
+    #[test]
     fn settings_come_back_as_they_were_saved() {
         let dir = std::env::temp_dir().join(format!("mappie-settings-{}", std::process::id()));
         let path = dir.join("nested/settings.json");
         assert_eq!(Settings::load(&path), Ok(Settings::default()));
 
         let settings = Settings {
-            dungeondraft: Some("/opt/dd.pck".into()),
+            dungeondraft: None,
             packs: vec!["/packs".into()],
             turned_on: vec!["ABC123".into()],
             recent: vec!["/maps/a.mappie".into()],

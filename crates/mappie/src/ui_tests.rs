@@ -2428,7 +2428,8 @@ fn packs_stay_off_until_they_are_ticked() {
     h.state_mut().turn_packs(&ids, true);
     wait_for_packs(&mut h);
     let app = h.state();
-    assert_eq!(app.assets.packs().len(), ids.len() + 1);
+    // Dungeondraft's own assets are among them.
+    assert_eq!(app.assets.packs().len(), ids.len());
     assert!(app.doc.as_ref().unwrap().report.failed.is_empty());
     assert!(app.catalog.as_ref().unwrap().assets.len() > 1000);
 
@@ -2457,7 +2458,8 @@ fn packs_stay_off_until_they_are_ticked() {
     h.state_mut().remove_pack_source(&source);
     wait_for_packs(&mut h);
     assert!(h.state().settings.packs.is_empty());
-    assert!(h.state().packs_available.is_empty());
+    // Only Dungeondraft's own assets, from the command line, are left.
+    assert_eq!(all_packs(&h), ["Dungeondraft"]);
 }
 
 #[test]
@@ -2560,7 +2562,12 @@ fn packs_and_recent_maps_are_there_next_time() {
         .state_mut()
         .add_pack_sources(vec![root().join("samples")]);
     wait_for_packs(&mut first);
-    let id = all_packs(&first)[0].clone();
+    // The first pack that's not Dungeondraft's own, which is always on.
+    let id = (first.state().packs_available.iter())
+        .find(|p| !p.always)
+        .unwrap()
+        .id
+        .clone();
     first.state_mut().turn_packs(&[id], true);
     first.state_mut().open(&map);
     wait_for_packs(&mut first);
@@ -2609,7 +2616,14 @@ fn without_dungeondraft_a_map_can_still_be_started() {
         packs: vec![],
         settings: None,
     });
-    assert!(h.query_by_label_contains("aren't set up yet").is_some());
+    // Nothing asks for Dungeondraft's own assets.
+    assert!(h.state().asset_errors.is_empty());
+    assert!(h.query_by_label_contains("Dungeondraft's own").is_none());
+    h.state_mut().open_packs();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Dungeondraft's own").is_none());
+    h.state_mut().packs_open = false;
+    h.run_steps(2);
     button(&mut h, "New Map…");
     // Dungeondraft's grounds aren't there, but an untextured one is.
     assert!(h.query_by_label("Grass").is_none());
@@ -2618,6 +2632,30 @@ fn without_dungeondraft_a_map_can_still_be_started() {
     let open = h.state().doc.as_ref().unwrap();
     assert_eq!(open.doc.levels[0].terrain.as_ref().unwrap().slots, [None]);
     h.run_steps(2);
+}
+
+#[test]
+fn dungeondraft_is_turned_on_like_any_other_pack() {
+    let dd = root().join("dd");
+    if !dd.join("Dungeondraft.pck").exists() {
+        return;
+    }
+    let mut h = build(crate::Args {
+        map: None,
+        dd: None,
+        packs: vec![],
+        settings: None,
+    });
+    h.state_mut().add_pack_sources(vec![dd]);
+    wait_for_packs(&mut h);
+    assert_eq!(all_packs(&h), ["Dungeondraft"]);
+    assert!(h.state().assets.packs().is_empty());
+    h.state_mut().turn_packs(&["Dungeondraft".into()], true);
+    wait_for_packs(&mut h);
+    assert_eq!(h.state().assets.packs().len(), 1);
+    assert!(h.state().asset_errors.is_empty());
+    button(&mut h, "New Map…");
+    assert!(h.query_all_by_label("Grass").next().is_some());
 }
 
 /// Whole cells around the middle of the map, on screen. `cells` count from

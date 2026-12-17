@@ -341,7 +341,8 @@ pub fn pack_meta(path: impl AsRef<Path>) -> Result<Option<PackMeta>, Error> {
 /// and a library pointed at a whole drive shouldn't be walked to the end.
 const MAX_PACK_DEPTH: usize = 8;
 
-/// Every `.dungeondraft_pack` in `dir` and the folders inside it, sorted.
+/// Every `.dungeondraft_pack` in `dir` and the folders inside it, and every
+/// `.pck` (Dungeondraft's own assets, put with the packs), sorted.
 /// Only trouble reading `dir` itself is an error.
 pub fn find_packs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, Error> {
     let mut packs = Vec::new();
@@ -359,7 +360,10 @@ pub fn find_packs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, Error> {
                 if depth < MAX_PACK_DEPTH {
                     folders.push((path, depth + 1, None));
                 }
-            } else if path.extension().is_some_and(|e| e == "dungeondraft_pack") {
+            } else if path
+                .extension()
+                .is_some_and(|e| e == "dungeondraft_pack" || e == "pck")
+            {
                 packs.push(path);
             }
         }
@@ -587,6 +591,7 @@ mod tests {
         for file in [
             "b.dungeondraft_pack",
             "vendor/set/a.dungeondraft_pack",
+            "vendor/Dungeondraft.pck",
             "notes.txt",
         ] {
             std::fs::write(dir.join(file), "").unwrap();
@@ -596,6 +601,7 @@ mod tests {
             found,
             [
                 dir.join("b.dungeondraft_pack"),
+                dir.join("vendor/Dungeondraft.pck"),
                 dir.join("vendor/set/a.dungeondraft_pack"),
             ]
         );

@@ -55,9 +55,8 @@ pub struct App {
     pub(crate) settings: Settings,
     /// Where settings are kept, if they can be.
     settings_path: Option<PathBuf>,
-    /// Dungeondraft's own assets.
-    pub(crate) dungeondraft: Option<PathBuf>,
-    /// Pack folders named when starting the app, used for this run only.
+    /// Pack folders and files named when starting the app, used for this run
+    /// only.
     pub(crate) command_line_packs: Vec<PathBuf>,
     /// How many packs each folder or file held.
     pub(crate) packs_found: HashMap<PathBuf, usize>,
@@ -262,22 +261,23 @@ impl App {
         for (group, open) in &settings.groups {
             theme::set_fold(&cc.egui_ctx, group, *open);
         }
+        let moved = settings.move_dungeondraft_to_packs();
         // When run from the repository, its Dungeondraft install and samples.
         let found = |p: &str| Path::new(p).exists().then(|| PathBuf::from(p));
-        let dungeondraft = args
-            .dd
-            .clone()
-            .or_else(|| settings.dungeondraft.clone())
-            .or_else(|| found("dd/Dungeondraft.pck"));
-        let command_line_packs = args.packs.clone();
-        if command_line_packs.is_empty()
+        let dungeondraft = args.dd.clone().or_else(|| found("dd/Dungeondraft.pck"));
+        // Dungeondraft's own assets are a pack like any other, on for this
+        // run when named on the command line.
+        let command_line_packs: Vec<PathBuf> = dungeondraft
+            .into_iter()
+            .chain(args.packs.iter().cloned())
+            .collect();
+        if args.packs.is_empty()
             && let Some(samples) = found("samples").map(|p| settings::absolute(&p))
             && !settings.packs.contains(&samples)
         {
             settings.packs.push(samples);
         }
         let wanted = Wanted {
-            dungeondraft: dungeondraft.clone(),
             always: command_line_packs.clone(),
             offered: settings.packs.clone(),
             turned_on: settings.turned_on.clone(),
@@ -305,7 +305,6 @@ impl App {
             asset_errors,
             settings,
             settings_path,
-            dungeondraft,
             command_line_packs,
             packs_found,
             packs_available,
@@ -382,6 +381,9 @@ impl App {
             notice: None,
         };
         app.scan_prefabs();
+        if moved {
+            app.save_settings();
+        }
         if let Some(map) = &args.map {
             app.open(map);
         }
