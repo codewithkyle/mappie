@@ -19,6 +19,7 @@ use mappie_doc::{Document, ElementId};
 
 use crate::app::{App, OpenDoc};
 use crate::assistant_setup::{Setup, problem_label, sentence};
+use crate::brand;
 use crate::panels::SideTab;
 use crate::picker::{Mode, Pick, Picker, Room};
 use crate::select::Changed;
@@ -481,6 +482,8 @@ impl App {
             .setup
             .is_ready(&ctx, &self.settings.assistant)
         {
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| brand::mascot(ui, 120.0));
             theme::section(ui, "AI Assistant");
             ui.label(
                 "Describe a room, and the assistant furnishes it with things from your asset \

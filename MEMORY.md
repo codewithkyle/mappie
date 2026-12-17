@@ -754,6 +754,11 @@ Ask the user which tools matter most before going deep. The original plan was "e
     - **The picker** has the mouse until a room is picked (tools are told the view is panning), and again while Shift is held, until the first request. `Spaces::find` takes 2 to 5 ms, so it's simply redone when the history's state changes.
     - **Keys** are only in the system's secure store, through `keyring`, or else the provider's environment variable. Tests use a store in memory. `cargo test -p mappie real_store -- --ignored` tries the real one with a dummy key (passes on Linux; not tried on Windows or macOS), and `real_model -- --ignored` furnishes a room with Claude for under a cent.
     - **Not tried yet:** streaming from a real Ollama (only from a stand-in server), and anything on Windows.
+72. **The logo in the app** (2026-12-16). `assets/` has the user's originals; `assets/make-app-art.sh` (ImageMagick 7) makes the copies built into the program, in `crates/mappie/art/`. Rerun it and commit the results if an original changes.
+    - **Changed from the originals:** the wordmark and the three marks beside the mascot are cream (`#f4d7a4`), since their dark brown can't be seen on the app's background; the icon leaves the marks out so the mascot is bigger at 16 px.
+    - **`brand.rs`** shows them, resized on the CPU to the exact pixels (egui has no mipmaps, so shrinking a big texture looks jagged). They're on the welcome screen (smaller in short windows, then just the name as text; the screen scrolls if it still doesn't fit), in Help > About Mappie, and on the Assistant tab until it's set up.
+    - **Windows:** `build.rs` puts the icon and name in `mappie.exe` with `winresource` (does nothing elsewhere). Release builds have no console window, so a crash message or `--help` isn't seen there.
+    - **Linux:** Wayland takes a window's icon from a `.desktop` file, which there isn't one of.
 
 ## Roadmap after that
 

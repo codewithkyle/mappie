@@ -2,7 +2,7 @@
 //! panel and status bar.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, Layout, RichText};
 use mappie_doc::arrange::{self, Arrange};
@@ -10,6 +10,7 @@ use mappie_doc::edit::{Element, History, Kind};
 use mappie_doc::{AssetPath, Color, Document, levels};
 
 use crate::app::{App, Pending, Tool};
+use crate::brand;
 use crate::browser;
 use crate::inspector;
 use crate::place::PasteMode;
@@ -275,6 +276,9 @@ impl App {
         ui.menu_button("Help", |ui| {
             if item(ui, true, "Keyboard Shortcuts", "F1") {
                 self.shortcuts_open = true;
+            }
+            if ui.button("About Mappie").clicked() {
+                self.about_open = true;
             }
         });
     }
@@ -1422,11 +1426,29 @@ impl App {
         let fill = ui.visuals().extreme_bg_color;
         ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
         let recent = self.settings.recent.clone();
-        let list = recent.len() as f32 * 31.0;
+        // Everything under the pictures, which get what's left of the height.
+        let mut below = 165.0 + self.asset_errors.len() as f32 * 22.0;
+        if !recent.is_empty() {
+            below += 40.0 + recent.len() as f32 * 31.0;
+        }
+        let spare = ui.available_height() - below - 12.0;
+        let scroll = egui::ScrollArea::vertical().auto_shrink(false);
+        scroll.show(ui, |ui| self.welcome_contents(ui, spare, recent));
+    }
+
+    fn welcome_contents(&mut self, ui: &mut egui::Ui, spare: f32, recent: Vec<PathBuf>) {
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.5 - 110.0 - list * 0.5).max(0.0));
-            ui.heading(RichText::new("Mappie").size(30.0));
-            ui.add_space(4.0);
+            if let Some((mascot, name)) = brand::welcome_sizes(spare) {
+                ui.add_space((spare - mascot - name) * 0.5);
+                brand::mascot(ui, mascot);
+                ui.add_space(6.0);
+                brand::wordmark(ui, name);
+                ui.add_space(14.0);
+            } else {
+                ui.add_space((spare * 0.5).max(0.0));
+                ui.heading(RichText::new("Mappie").size(30.0));
+                ui.add_space(4.0);
+            }
             ui.weak("Start a new map, or open a Dungeondraft map or a Mappie file.");
             ui.add_space(14.0);
             ui.horizontal(|ui| {

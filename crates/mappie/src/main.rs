@@ -1,6 +1,10 @@
+// A release build on Windows has no black console window behind it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod assistant;
 mod assistant_setup;
+mod brand;
 mod browser;
 mod brush;
 mod caves;
@@ -66,6 +70,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Mappie")
+            .with_icon(brand::icon())
             .with_inner_size([1400.0, 900.0]),
         ..Default::default()
     };

@@ -17,6 +17,7 @@ use mappie_render::{LoadReport, Renderer, ViewOptions};
 
 use crate::Args;
 use crate::assistant::AssistantTab;
+use crate::brand;
 use crate::browser;
 use crate::caves::CaveTool;
 use crate::doors::DoorTool;
@@ -154,6 +155,8 @@ pub struct App {
     export_open: bool,
     /// The keyboard shortcuts window is showing.
     pub(crate) shortcuts_open: bool,
+    /// The About window is showing.
+    pub(crate) about_open: bool,
     pub(crate) side_tab: SideTab,
     pub(crate) assistant: AssistantTab,
     pub(crate) export: export::Settings,
@@ -360,6 +363,7 @@ impl App {
             deleting_level: false,
             export_open: false,
             shortcuts_open: false,
+            about_open: false,
             side_tab: SideTab::default(),
             assistant: AssistantTab::default(),
             export: export_settings,
@@ -665,6 +669,7 @@ impl App {
             || self.assistant.setup.open
             || !self.map_packs.is_empty()
             || self.shortcuts_open
+            || self.about_open
             || self.save_prefab.is_some()
             || self.prefabs.is_asking()
     }
@@ -1368,6 +1373,9 @@ impl eframe::App for App {
         self.save_prefab_dialog(&ctx);
         if self.shortcuts_open {
             self.shortcuts_open = help::shortcuts(&ctx);
+        }
+        if self.about_open {
+            self.about_open = brand::about(&ctx);
         }
         self.thumbs.end_frame();
         self.keep_cell_size(&ctx);

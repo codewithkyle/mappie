@@ -1968,6 +1968,39 @@ fn with_no_map_it_offers_to_open_one() {
     shot(&mut h, "welcome");
 }
 
+#[test]
+fn the_about_window_says_which_version_it_is() {
+    let Some(mut h) = bare_app() else { return };
+    button(&mut h, "Help");
+    button(&mut h, "About Mappie");
+    h.run_steps(2);
+    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+    assert!(h.query_by_label(&version).is_some());
+    shot(&mut h, "about");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.query_by_label(&version).is_none());
+}
+
+/// In a small window with a long list of recent maps the pictures get
+/// smaller, then give way, so that everything can still be reached.
+#[test]
+fn the_welcome_screen_fits_a_small_window() {
+    let Some(mut h) = bare_app() else { return };
+    let recent = |n: usize| (0..n).map(|i| PathBuf::from(format!("/maps/Map {i}.mappie")));
+    for (size, maps) in [
+        ((1400.0, 900.0), 10),
+        ((900.0, 620.0), 4),
+        ((800.0, 600.0), 10),
+    ] {
+        h.set_size(egui::vec2(size.0, size.1));
+        h.state_mut().settings.recent = recent(maps).collect();
+        h.run_steps(3);
+        let packs = h.get_by_label("Manage Packs…").rect();
+        assert!(packs.bottom() < size.1, "{size:?} with {maps}: {packs:?}");
+        shot(&mut h, &format!("welcome-{}x{}", size.0, size.1));
+    }
+}
+
 /// The app with Dungeondraft's own assets and no packs or map.
 fn bare_app() -> Option<Harness<'static, App>> {
     let dd = root().join("dd/Dungeondraft.pck");
