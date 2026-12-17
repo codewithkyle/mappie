@@ -1165,6 +1165,8 @@ impl eframe::App for App {
                     self.side_panel(ui);
                 });
         }
+        // However it came about: a click on a tab, a tool, or a notice.
+        (self.assistant).tab_is_open(self.side_tab == panels::SideTab::Assistant);
         let modal = self.is_modal();
         let for_assistant = self.assistant_has_map(&ctx);
         // Enter or Esc that ends typing in a box is the box's alone. Left

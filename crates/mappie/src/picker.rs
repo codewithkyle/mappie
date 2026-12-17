@@ -197,15 +197,11 @@ fn picture(
     let inside: Vec<bool> = (0..w * h)
         .map(|i| {
             let (x, y) = (i % w, i / w);
-            let at = (
-                low.0 + x.wrapping_sub(1) * step,
-                low.1 + y.wrapping_sub(1) * step,
-            );
-            (1..w - 1).contains(&x)
-                && (1..h - 1).contains(&y)
-                && at.0 < width
-                && at.1 < height
-                && set(at.0, at.1)
+            if !(1..w - 1).contains(&x) || !(1..h - 1).contains(&y) {
+                return false;
+            }
+            let at = (low.0 + (x - 1) * step, low.1 + (y - 1) * step);
+            at.0 < width && at.1 < height && set(at.0, at.1)
         })
         .collect();
     let deep = depth(&inside, w);

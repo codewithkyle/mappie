@@ -5837,8 +5837,70 @@ fn the_assistant_furnishes_the_room_thats_picked() {
     assert_eq!(current_level(&h).lights.len(), 0);
     assert_eq!(h.state().doc.as_ref().unwrap().history.state(), before);
 
-    // Things can be selected by hand now, until it's cleared.
+    // Clear lets go of the room, and so does leaving the tab.
     button(&mut h, "Clear");
+    assert_eq!(h.state().assistant.room, None);
+    click(&mut h, a, Modifiers::NONE);
+    assert_eq!(spots(&h), 1);
+    button(&mut h, "Global");
+    assert_eq!(h.state().assistant.room, None);
+}
+
+#[test]
+fn leaving_the_assistants_tab_starts_afresh() {
+    let Some((mut h, go, asked, [a, _])) = assistant_app() else {
+        return;
+    };
+    set_up_assistant(&mut h);
+    button(&mut h, "Assistant");
+    click(&mut h, a, Modifiers::NONE);
+    ask(
+        &mut h,
+        "light it up, with a torch on every wall, and make it feel like somewhere old",
+    );
+    go.send(()).unwrap();
+    wait_until(&mut h, |app| !app.is_busy());
+    for prompt in ["more", "and one more"] {
+        ask(&mut h, prompt);
+        go.send(()).unwrap();
+        wait_until(&mut h, |app| !app.is_busy());
+    }
+    h.run_steps(3);
+    shot(&mut h, "assistant-chat");
+    h.get_by_label("and one more");
+
+    // When there isn't the height for it all, the latest is what shows, and
+    // the prompt box stays in view below it.
+    h.set_size(egui::vec2(1400.0, 480.0));
+    h.run_steps(5);
+    shot(&mut h, "assistant-chat-short");
+    let last = h.get_by_label("and one more").rect();
+    let typing = h.get_by_role_and_label(Role::TextInput, "Request");
+    assert!(last.bottom() < typing.rect().top() && typing.rect().bottom() < 480.0);
+    h.set_size(egui::vec2(1400.0, 900.0));
+    h.run_steps(3);
+
+    // Choosing a tool leaves the tab too.
+    h.state_mut().set_tool(crate::tools::Tool::Wall);
+    h.run_steps(2);
+    assert_eq!(h.state().assistant.room, None);
+    button(&mut h, "Assistant");
+    assert!(h.query_by_label("and one more").is_none());
+    // What it did is still on the map.
+    assert_eq!(current_level(&h).lights.len(), 3);
+
+    // Left while it works, its answer is kept until it's been seen.
+    click(&mut h, a, Modifiers::NONE);
+    ask(&mut h, "again");
+    wait_until(&mut h, |_| asked.lock().unwrap().len() == 4);
+    button(&mut h, "Global");
+    go.send(()).unwrap();
+    wait_until(&mut h, |app| !app.is_busy());
+    h.run_steps(2);
+    assert!(h.state().assistant.room.is_some());
+    button(&mut h, "Assistant");
+    h.get_by_label("Put up a torch.");
+    button(&mut h, "Properties");
     assert_eq!(h.state().assistant.room, None);
 }
 

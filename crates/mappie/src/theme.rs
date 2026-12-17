@@ -55,6 +55,8 @@ pub fn apply(ctx: &egui::Context) {
         v.window_corner_radius = CornerRadius::same(8);
         v.menu_corner_radius = CornerRadius::same(6);
         v.slider_trailing_fill = true;
+        // Pure red, which it'd be, is hard to read on grey.
+        v.error_fg_color = Color32::from_rgb(255, 122, 112);
         v.selection.bg_fill = SELECTED;
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
 

@@ -10,7 +10,11 @@ use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 
-use eframe::egui::{self, Align, Key, KeyboardShortcut, Layout, Modifiers, RichText};
+use chrono::{DateTime, Local};
+use eframe::egui::{
+    self, Align, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText, ScrollArea,
+    TextStyle, TextWrapMode, WidgetText,
+};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_assistant::{Assets, DrawnSizes, Event, Provider, Stop, Usage};
@@ -160,6 +164,8 @@ fn work(
 /// A request and what came of it.
 struct Exchange {
     prompt: String,
+    asked: DateTime<Local>,
+    answered: DateTime<Local>,
     said: String,
     problem: Option<String>,
     usage: Usage,
@@ -169,6 +175,7 @@ struct Exchange {
 /// The request it's working on.
 struct Working {
     prompt: String,
+    asked: DateTime<Local>,
     doing: &'static str,
     /// It's made a change, which is the history's last step.
     recorded: bool,
@@ -188,6 +195,10 @@ pub struct AssistantTab {
     focus: bool,
     /// Latest last.
     log: Vec<Exchange>,
+    /// Scroll to the end of the chat.
+    to_end: bool,
+    /// The tab was open in the last frame.
+    was_open: bool,
     /// The packs' assets, sorted through once for all conversations.
     index: Arc<OnceLock<Assets>>,
     worker: Option<Worker>,
@@ -205,6 +216,15 @@ impl AssistantTab {
     /// The model forgets what's been said. The room stays.
     pub fn start_over(&mut self) {
         self.worker = None;
+    }
+
+    /// Told every frame whether the tab is open. Leaving it lets go of the
+    /// room and the conversation, unless a request is still running: then
+    /// its answer waits to be seen, and goes the next time the tab is left.
+    pub fn tab_is_open(&mut self, open: bool) {
+        if std::mem::replace(&mut self.was_open, open) && !open && !self.is_working() {
+            self.clear();
+        }
     }
 
     /// Starts afresh with another map, or none.
@@ -384,6 +404,8 @@ impl App {
         tab.focus = true;
         tab.log.push(Exchange {
             prompt: working.prompt,
+            asked: working.asked,
+            answered: Local::now(),
             said: done.said,
             problem: done.problem,
             usage: done.usage,
@@ -415,6 +437,8 @@ impl App {
         }
         tab.log.push(Exchange {
             prompt: working.prompt,
+            asked: working.asked,
+            answered: Local::now(),
             said: String::new(),
             problem: Some(why.to_owned()),
             usage: Usage::default(),
@@ -460,8 +484,10 @@ impl App {
         // If it's gone, so is its end of `told`, which is noticed there.
         let _ = worker.jobs.send(job);
         tab.worker = Some(worker);
+        tab.to_end = true;
         tab.working = Some(Working {
             prompt,
+            asked: Local::now(),
             doing: "Getting ready…",
             recorded: false,
             state: open.history.state(),
@@ -482,22 +508,9 @@ impl App {
             .setup
             .is_ready(&ctx, &self.settings.assistant)
         {
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| brand::mascot(ui, 120.0));
-            theme::section(ui, "AI Assistant");
-            ui.label(
-                "Describe a room, and the assistant furnishes it with things from your asset \
-                 packs.",
-            );
-            ui.add_space(4.0);
-            ui.weak(
-                "It works with Claude, GPT, or a model on your own computer through Ollama. \
-                 It's off until you set one up.",
-            );
-            ui.add_space(8.0);
-            if ui.button("Set Up…").clicked() {
-                self.open_assistant_setup();
-            }
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.not_set_up_ui(ui));
             return;
         }
         let working = self.assistant.is_working();
@@ -514,8 +527,38 @@ impl App {
             });
         });
         self.room_ui(ui);
-        self.prompt_ui(ui);
-        self.log_ui(ui);
+        ui.add_space(4.0);
+        ui.separator();
+        egui::Panel::bottom("assistant prompt")
+            .resizable(false)
+            .frame(Frame::NONE.inner_margin(Margin {
+                top: 8,
+                ..Margin::ZERO
+            }))
+            .show(ui, |ui| self.prompt_ui(ui));
+        ScrollArea::vertical()
+            .id_salt("assistant chat")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| self.chat_ui(ui));
+    }
+
+    fn not_set_up_ui(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.vertical_centered(|ui| brand::mascot(ui, 120.0));
+        theme::section(ui, "AI Assistant");
+        ui.label(
+            "Describe a room, and the assistant furnishes it with things from your asset packs.",
+        );
+        ui.add_space(4.0);
+        ui.weak(
+            "It works with Claude, GPT, or a model on your own computer through Ollama. It's off \
+             until you set one up.",
+        );
+        ui.add_space(8.0);
+        if ui.button("Set Up…").clicked() {
+            self.open_assistant_setup();
+        }
     }
 
     fn room_ui(&mut self, ui: &mut egui::Ui) {
@@ -563,45 +606,33 @@ impl App {
 
     fn prompt_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        ui.add_space(8.0);
-        if let Some(working) = &self.assistant.working {
-            ui.add(egui::Label::new(&working.prompt).wrap());
-            ui.add_space(4.0);
-            let doing = working.doing;
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(doing);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    cancel = ui
-                        .button("Cancel")
-                        .on_hover_text("Stop, and take back what it has done so far")
-                        .clicked();
-                });
-            });
-            if cancel {
-                self.cancel_request("you cancelled it");
-            }
-            return;
-        }
         let here = self.doc.as_ref().map(|o| o.doc.levels[self.level].id);
         let tab = &mut self.assistant;
-        let can = tab.room.as_ref().is_some_and(|r| Some(r.level) == here);
-        let hint = match (can, tab.log.is_empty()) {
+        let working = tab.is_working();
+        let picked = tab.room.as_ref().is_some_and(|r| Some(r.level) == here);
+        let can = picked && !working;
+        let hint = match (picked || working, tab.log.is_empty() && !working) {
             (false, _) => "Pick a room first",
             (true, true) => "A cosy bedroom with a double bed and a writing desk",
             (true, false) => "Ask for changes, or for more",
         };
         // Enter sends, so a new line takes Shift.
         let new_line = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
-        let typed = ui.add_enabled(
-            can,
-            egui::TextEdit::multiline(&mut tab.prompt)
-                .hint_text(hint)
-                .return_key(new_line)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        );
+        // A long request scrolls rather than push the chat away.
+        let typed = ScrollArea::vertical()
+            .id_salt("assistant request")
+            .max_height(160.0)
+            .show(ui, |ui| {
+                ui.add_enabled(
+                    can,
+                    egui::TextEdit::multiline(&mut tab.prompt)
+                        .hint_text(hint)
+                        .return_key(new_line)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner;
         typed.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, can, "Request"));
         if can && std::mem::take(&mut tab.focus) {
             typed.request_focus();
@@ -610,57 +641,146 @@ impl App {
             typed.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
         let ready = can && !tab.prompt.trim().is_empty();
         let mut send = entered && ready;
+        let mut cancel = false;
         ui.horizontal(|ui| {
-            send |= ui
-                .add_enabled(ready, egui::Button::new("Send"))
-                .on_hover_text("Enter sends. Shift+Enter starts a new line.")
-                .clicked();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if working {
+                    cancel = ui
+                        .button("Cancel")
+                        .on_hover_text("Stop, and take back what it has done so far")
+                        .clicked();
+                } else {
+                    send |= ui
+                        .add_enabled(ready, egui::Button::new("Send"))
+                        .on_hover_text("Enter sends. Shift+Enter starts a new line.")
+                        .clicked();
+                }
+            });
         });
         if send {
             self.send_request(&ctx);
         }
+        if cancel {
+            self.cancel_request("you cancelled it");
+        }
     }
 
-    /// What's been asked and what came of it, the latest first.
-    fn log_ui(&self, ui: &mut egui::Ui) {
-        for e in self.assistant.log.iter().rev() {
-            ui.add_space(6.0);
-            ui.separator();
-            ui.label(RichText::new(&e.prompt).strong());
-            if !e.said.is_empty() {
-                ui.label(&e.said);
-            }
-            if let Some(problem) = &e.problem {
-                problem_label(ui, &sentence(problem));
-            }
-            match (&e.problem, e.changed) {
-                (Some(_), true) => {
-                    ui.weak("What it did until then is still there. Undo takes it back.");
-                }
-                (Some(_), false) | (None, true) => {}
-                (None, false) => {
-                    ui.weak("It changed nothing on the map.");
-                }
-            }
-            let u = e.usage;
-            let sent = u.input + u.cache_read + u.cache_write;
-            if sent + u.output > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "{} tokens read, {} written",
-                        thousands(sent),
-                        thousands(u.output)
-                    ))
-                    .weak()
-                    .small(),
-                )
-                .on_hover_text(format!(
-                    "What the model's maker charges for. {} of those read were read before, \
-                     which costs much less.",
-                    thousands(u.cache_read)
-                ));
-            }
+    /// What's been asked and what came of it, the latest last.
+    fn chat_ui(&mut self, ui: &mut egui::Ui) {
+        let tab = &mut self.assistant;
+        for e in &tab.log {
+            your_message(ui, &e.prompt, e.asked);
+            assistants_message(ui, Some(e.answered), |ui| answer_ui(ui, e));
         }
+        if let Some(working) = &tab.working {
+            your_message(ui, &working.prompt, working.asked);
+            assistants_message(ui, None, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak(working.doing);
+                });
+            });
+        }
+        ui.add_space(8.0);
+        if std::mem::take(&mut tab.to_end) {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
+    }
+}
+
+/// How much of the chat's width a message leaves free at its far side.
+const INDENT: f32 = 28.0;
+const BUBBLE_MARGIN: Margin = Margin::symmetric(10, 7);
+
+fn bubble(fill: egui::Color32) -> Frame {
+    Frame::NONE
+        .fill(fill)
+        .corner_radius(8)
+        .inner_margin(BUBBLE_MARGIN)
+}
+
+/// Who a message is from, and when it came.
+fn heading(ui: &mut egui::Ui, who: &str, at: Option<DateTime<Local>>) {
+    ui.label(RichText::new(who).small().strong());
+    if let Some(at) = at {
+        let time = at.format("%-I:%M %p").to_string();
+        ui.label(RichText::new(time).small().weak());
+    }
+}
+
+/// A request, at the right and only as wide as it needs to be.
+fn your_message(ui: &mut egui::Ui, text: &str, at: DateTime<Local>) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            heading(ui, "You", Some(at));
+        });
+    });
+    let room = ui.available_width();
+    let margin = BUBBLE_MARGIN.sum().x;
+    let text = WidgetText::from(text).into_galley(
+        ui,
+        Some(TextWrapMode::Wrap),
+        room - INDENT - margin,
+        TextStyle::Body,
+    );
+    let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space((room - margin - text.size().x).max(0.0));
+        bubble(fill).show(ui, |ui| ui.label(text));
+    });
+}
+
+/// What the assistant has to say to it, at the left.
+fn assistants_message(
+    ui: &mut egui::Ui,
+    at: Option<DateTime<Local>>,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| heading(ui, "Assistant", at));
+    let widest = ui.available_width() - INDENT - BUBBLE_MARGIN.sum().x;
+    bubble(ui.visuals().widgets.inactive.weak_bg_fill).show(ui, |ui| {
+        ui.set_max_width(widest);
+        body(ui);
+    });
+}
+
+/// What came of a request.
+fn answer_ui(ui: &mut egui::Ui, e: &Exchange) {
+    if !e.said.is_empty() {
+        ui.label(&e.said);
+    }
+    if let Some(problem) = &e.problem {
+        problem_label(ui, &sentence(problem));
+    }
+    match (&e.problem, e.changed) {
+        (Some(_), true) => {
+            ui.weak("What it did until then is still there. Undo takes it back.");
+        }
+        (Some(_), false) | (None, true) => {}
+        (None, false) => {
+            ui.weak("It changed nothing on the map.");
+        }
+    }
+    let u = e.usage;
+    let sent = u.input + u.cache_read + u.cache_write;
+    if sent + u.output > 0 {
+        ui.label(
+            RichText::new(format!(
+                "{} tokens read, {} written",
+                thousands(sent),
+                thousands(u.output)
+            ))
+            .weak()
+            .small(),
+        )
+        .on_hover_text(format!(
+            "What the model's maker charges for. {} of those read were read before, which costs \
+             much less.",
+            thousands(u.cache_read)
+        ));
     }
 }
 

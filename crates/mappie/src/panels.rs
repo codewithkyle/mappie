@@ -483,13 +483,14 @@ impl App {
             }
         });
         ui.separator();
+        if self.side_tab == SideTab::Assistant {
+            // It scrolls by itself, as its prompt box stays put.
+            self.assistant_tab(ui);
+            return;
+        }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.side_tab == SideTab::Assistant {
-                    self.assistant_tab(ui);
-                    return;
-                }
                 let free = !self.assistant.is_working();
                 ui.add_enabled_ui(free, |ui| match self.side_tab {
                     SideTab::Global => self.global_tab(ui),
