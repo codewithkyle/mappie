@@ -186,6 +186,8 @@ impl Settings {
             time: 0.0,
             // That's the editor's faint one.
             show_below: false,
+            // And that's the dialog's quick one.
+            lower_blur: None,
         }
     }
 
@@ -346,6 +348,10 @@ impl Settings {
                              is blurred again.",
                         );
                     });
+                    ui.weak(
+                        "The map shows the blur as it will look. Scroll over it to \
+                         zoom in, and drag to move it.",
+                    );
                 });
             });
         });

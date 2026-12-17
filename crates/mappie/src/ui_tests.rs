@@ -5528,6 +5528,100 @@ fn exports_show_the_lower_levels_unless_told_not_to() {
 }
 
 #[test]
+fn the_export_dialog_shows_the_blur_on_the_map() {
+    let Some(mut h) = levels_app() else { return };
+    // Red and blue ground meeting in the middle, and nothing upstairs.
+    {
+        let app = h.state_mut();
+        let doc = &mut app.doc.as_mut().unwrap().doc;
+        let size = doc.grid.world_size();
+        doc.levels[0].terrain = None;
+        for (id, from, color) in [
+            (90001, 0.0, mappie_doc::Color::rgba(200, 40, 40, 255)),
+            (90002, 0.5, mappie_doc::Color::rgba(40, 40, 200, 255)),
+        ] {
+            let (x0, x1) = (size.x * from, size.x * (from + 0.5));
+            doc.levels[0].tiles.push(mappie_doc::Tiles {
+                id,
+                outline: vec![
+                    Vec2::new(x0, 0.0),
+                    Vec2::new(x1, 0.0),
+                    Vec2::new(x1, size.y),
+                    Vec2::new(x0, size.y),
+                ],
+                holes: Vec::new(),
+                tileset: "mappie:white".to_owned(),
+                color,
+                origin: Vec2::ZERO,
+                rotation: 0.0,
+                wall: None,
+            });
+        }
+    }
+    button(&mut h, &format!("{} Add above", crate::theme::icon::PLUS));
+    h.state_mut().view.show_grid = false;
+    h.run_steps(2);
+    let size = h.state().doc.as_ref().unwrap().doc.grid.world_size();
+    let cell = 256.0;
+    // How red the map is some cells from where the colours meet.
+    let red = |h: &mut Harness<App>, cells: f32| {
+        let view = h.state().viewport.last_view.unwrap();
+        let p = view.to_screen(size * 0.5 + Vec2::new(cells * cell, 0.0));
+        h.render()
+            .expect("render")
+            .get_pixel(p.x as u32, p.y as u32)
+            .0[0]
+    };
+    let faint = red(&mut h, -3.0);
+    assert!(faint < 110, "{faint}");
+
+    key(&mut h, Modifiers::COMMAND, Key::E);
+    h.state_mut().export.lower_blur = 0.0;
+    h.run_steps(2);
+    let map = map_rect(&h);
+    let near = h.state().viewport.last_view.unwrap();
+    // The dialog leaves the middle of the map in view.
+    let heading = h.get_by_label("Export Image").rect();
+    assert!(heading.left() > map.center().x + 100.0, "{heading:?}");
+    assert!(red(&mut h, -3.0) > 150, "as the export shows it, not faint");
+
+    // It's zoomed and dragged behind the dialog, and nothing else is.
+    let middle = near.to_screen(size * 0.5);
+    let before = h.state().viewport.camera;
+    for _ in 0..12 {
+        wheel_holding(&mut h, middle, Modifiers::NONE, 2.0);
+        h.run_steps(8);
+    }
+    let zoomed = h.state().viewport.camera;
+    assert!(zoomed.zoom > before.zoom * 2.0, "{before:?} {zoomed:?}");
+    let was = h.state().viewport.last_view.unwrap().to_screen(size * 0.5);
+    drag(&mut h, was, was + egui::vec2(-60.0, 20.0));
+    let now = h.state().viewport.last_view.unwrap().to_screen(size * 0.5);
+    assert!(
+        (now - was - egui::vec2(-60.0, 20.0)).length() < 12.0,
+        "{was} {now}"
+    );
+    assert!(selection(&h).is_empty());
+
+    // The slider blurs it as it's moved.
+    let sharp = (red(&mut h, -0.1), red(&mut h, 0.1));
+    assert!(sharp.0 > 150 && sharp.1 < 60, "{sharp:?}");
+    shot(&mut h, "export-blur-1-none");
+    h.state_mut().export.lower_blur = 0.25;
+    h.run_steps(2);
+    let soft = (red(&mut h, -0.1), red(&mut h, 0.1));
+    assert!(soft.0 + 20 < sharp.0 && soft.1 > sharp.1 + 40, "{soft:?}");
+    shot(&mut h, "export-blur-2-wide");
+
+    // Without the lower levels it's plain, and closed, faint again.
+    h.get_by_label("Show lower levels").click();
+    h.run_steps(2);
+    assert!(red(&mut h, -0.1) < 50);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(red(&mut h, -0.3).abs_diff(faint) < 4);
+}
+
+#[test]
 fn the_roof_tool_draws_roofs_and_openings() {
     let Some(mut h) = levels_app() else { return };
     key(&mut h, Modifiers::NONE, Key::U);

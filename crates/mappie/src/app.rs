@@ -788,6 +788,35 @@ impl App {
         true
     }
 
+    /// What to draw the map with: as usual, or while the export dialog is
+    /// open, with the lower levels as an export shows them, so their blur
+    /// can be chosen by eye.
+    fn map_options(&mut self) -> ViewOptions {
+        let Some(open) = self.doc.as_ref().filter(|_| self.export_open) else {
+            return self.view;
+        };
+        let lower_blur = self.export.below();
+        if lower_blur.is_some() {
+            let rs = &self.render_state;
+            let mut renderer = rs.renderer.write();
+            let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+            r.load_lower(&rs.device, &rs.queue, &open.doc, self.level, &self.assets);
+        }
+        ViewOptions {
+            // Without them it's plain there.
+            show_below: false,
+            lower_blur,
+            ..self.view
+        }
+    }
+
+    fn close_export(&mut self) {
+        self.export_open = false;
+        let mut renderer = self.render_state.renderer.write();
+        let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        r.unload_lower();
+    }
+
     fn export_dialog(&mut self, ctx: &egui::Context) {
         if !self.export_open {
             return;
@@ -797,12 +826,22 @@ impl App {
             ctx.request_repaint();
         }
         let Some(open) = &self.doc else {
-            self.export_open = false;
+            self.close_export();
             return;
         };
         let doc = &open.doc;
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
+        // To the side, with only what's around the map dimmed: the map shows
+        // what the settings do.
+        let map = (self.viewport.last_view).map_or(ctx.content_rect(), |v| v.rect);
+        let id = egui::Id::unique("export");
+        let mut modal = egui::Modal::new(id);
+        dim_around(ctx, id, map, modal.backdrop_color);
+        modal.backdrop_color = egui::Color32::TRANSPARENT;
+        modal.area = modal
+            .area
+            .anchor(egui::Align2::RIGHT_TOP, [-8.0, map.top() + 8.0]);
+        let shown = modal.show(ctx, |ui| {
             ui.set_width(360.0);
             ui.heading(match self.export.format {
                 export::Format::Vtt => "Export for Tabletop",
@@ -832,8 +871,9 @@ impl App {
                 }
             });
         });
+        self.viewport.behind_dialog(&shown.backdrop_response);
         if let Some(export) = choice {
-            self.export_open = false;
+            self.close_export();
             if export {
                 self.export_as();
             }
@@ -1181,6 +1221,7 @@ impl eframe::App for App {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             });
         }
+        let mut options = self.map_options();
         let changed = egui::CentralPanel::no_frame()
             .show(ui, |ui| {
                 let Some(open) = &mut self.doc else {
@@ -1211,9 +1252,10 @@ impl eframe::App for App {
                 } else {
                     0.0
                 };
+                options.time = self.view.time;
                 let (response, view) =
                     self.viewport
-                        .ui(ui, open.doc.grid.world_size(), self.view, wheel_zooms);
+                        .ui(ui, open.doc.grid.world_size(), options, wheel_zooms);
                 if self.tool == Tool::Room {
                     let level = &open.doc.levels[self.level];
                     self.room
@@ -1542,6 +1584,23 @@ fn as_mappie_file(path: PathBuf) -> PathBuf {
 
 /// What a map is called until it's saved.
 const UNTITLED: &str = "Untitled";
+
+/// Dims everything behind dialog `id` except `clear`, for one that leaves
+/// part of the window in view.
+fn dim_around(ctx: &egui::Context, id: egui::Id, clear: egui::Rect, color: egui::Color32) {
+    let layer = egui::LayerId::new(egui::Order::Middle, id.with("dim"));
+    let painter = ctx.layer_painter(layer);
+    let all = ctx.content_rect();
+    let (left, top, right, bottom) = (clear.left(), clear.top(), clear.right(), clear.bottom());
+    for (min, max) in [
+        (all.min, egui::pos2(all.right(), top)),
+        (egui::pos2(all.left(), bottom), all.max),
+        (egui::pos2(all.left(), top), egui::pos2(left, bottom)),
+        (egui::pos2(right, top), egui::pos2(all.right(), bottom)),
+    ] {
+        painter.rect_filled(egui::Rect { min, max }, 0.0, color);
+    }
+}
 
 /// How long the status bar says an export finished.
 pub(crate) const EXPORTED_NOTICE: Duration = Duration::from_secs(10);

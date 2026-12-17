@@ -18,7 +18,7 @@ pub const MAX_BLUR: f32 = 0.5;
 /// How wide a blur is in the pixels it's drawn at, at most: wider ones are
 /// drawn with fewer pixels instead. Stretching a picture this soft back
 /// out doesn't show.
-const BLUR_PIXELS: f32 = 4.0;
+pub(crate) const BLUR_PIXELS: f32 = 4.0;
 
 /// A picture of a level, for [`Renderer::picture`].
 pub struct Picture<'a> {
@@ -39,12 +39,16 @@ pub struct Picture<'a> {
 }
 
 /// What a piece of a picture is drawn over.
+#[derive(Clone)]
 pub(crate) struct Backdrop {
     pub view: wgpu::TextureView,
     /// Where the piece's top-left corner is on `view`, and how much of it
     /// the piece covers, as texture coordinates.
     pub from: [f32; 2],
     pub span: [f32; 2],
+    /// Shows only on the map, with the usual background around it, for a
+    /// view that goes past the map's edges.
+    pub clipped: bool,
 }
 
 impl Backdrop {
@@ -104,6 +108,7 @@ impl Backdrop {
             view: texture.create_view(&Default::default()),
             from: ((start - lo) / (hi - lo)).into(),
             span: ((end - start) / (hi - lo)).into(),
+            clipped: false,
         }
     }
 }

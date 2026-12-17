@@ -27,6 +27,7 @@ pub mod headless;
 pub mod lighting;
 pub mod mesh;
 mod path_shadows;
+mod preview;
 mod smoke;
 mod standing;
 pub mod terrain;
@@ -48,6 +49,7 @@ use bloom::{Bloom, BloomKey};
 use lighting::{Baked, LightBaker, LightGrid, OverheadMap, WaterLight};
 use mesh::{Batch, SceneMesh, Vertex};
 use path_shadows::{PathShadows, SHADE_FORMAT};
+use preview::{Defocus, Lower};
 use smoke::SmokeGpu;
 use standing::{NOWHERE, Outlines, Standing};
 use terrain::LayerCache;
@@ -128,6 +130,10 @@ pub struct ViewOptions {
     /// Whether the level below shows faintly where this one is empty, if
     /// it's loaded ([`Renderer::load_below`]).
     pub show_below: bool,
+    /// Shows the lower levels where this one is empty as an export does
+    /// ([`backdrop::Picture::below`]), blurred this much in cells, if
+    /// they're loaded ([`Renderer::load_lower`]).
+    pub lower_blur: Option<f32>,
 }
 
 impl Default for ViewOptions {
@@ -137,6 +143,7 @@ impl Default for ViewOptions {
             show_lighting: true,
             time: 0.0,
             show_below: false,
+            lower_blur: None,
         }
     }
 }
@@ -186,6 +193,8 @@ struct BlitParams {
     _pad: u32,
     backdrop_from: [f32; 2],
     backdrop_span: [f32; 2],
+    background: [f32; 3],
+    clipped: u32,
 }
 
 /// How strongly the look's tints colour what they tint: a fully
@@ -625,6 +634,9 @@ pub struct Renderer {
     background: wgpu::Color,
     /// What's shown there instead, while a picture is drawn over one.
     backdrop: Option<Backdrop>,
+    /// The lower levels, while they're shown as an export does.
+    lower: Option<Lower>,
+    defocus: Defocus,
 }
 
 impl Renderer {
@@ -1089,6 +1101,8 @@ impl Renderer {
             offscreen: None,
             background: BACKGROUND,
             backdrop: None,
+            lower: None,
+            defocus: Defocus::new(device),
         }
     }
 
@@ -1104,6 +1118,7 @@ impl Renderer {
     /// they might be drawn again, which is until then. Load a level again
     /// afterwards.
     pub fn forget_textures(&mut self) {
+        self.lower = None;
         self.textures.clear();
         self.outlines.clear();
         self.terrain_layers.clear();
@@ -1129,6 +1144,7 @@ impl Renderer {
         assets: &AssetLibrary,
     ) -> LoadReport {
         let start = Instant::now();
+        self.lower = None;
         let Some(level) = roofs::as_lit(doc, level_index) else {
             self.scene = None;
             self.light = None;
@@ -1176,6 +1192,7 @@ impl Renderer {
         level_index: usize,
         assets: &AssetLibrary,
     ) -> Vec<(String, String)> {
+        self.lower = None;
         match roofs::as_lit(doc, level_index) {
             Some(level) if self.scene.is_some() => {
                 let failed = self.build_geometry(device, queue, doc, &level, assets).1;
@@ -1599,6 +1616,20 @@ impl Renderer {
         options: &ViewOptions,
     ) {
         let viewport_px = viewport_px.max(UVec2::ONE);
+        if let Some(blur) = options.lower_blur
+            && self.backdrop.is_none()
+        {
+            let lit = options.show_lighting;
+            self.backdrop = self.lower_backdrop(device, queue, camera, viewport_px, blur, lit);
+            let options = ViewOptions {
+                show_below: options.show_below && self.backdrop.is_none(),
+                lower_blur: None,
+                ..*options
+            };
+            self.render(device, queue, encoder, camera, viewport_px, &options);
+            self.backdrop = None;
+            return;
+        }
         if self
             .offscreen
             .as_ref()
@@ -1684,6 +1715,8 @@ impl Renderer {
             _pad: 0,
             backdrop_from: backdrop.map_or([0.0; 2], |b| b.from),
             backdrop_span: backdrop.map_or([0.0; 2], |b| b.span),
+            background: [self.background.r, self.background.g, self.background.b].map(|c| c as f32),
+            clipped: u32::from(backdrop.is_some_and(|b| b.clipped)),
         };
         queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&params));
         let light_view = light.map_or(&self.textures.neutral.view, |l| &l.view);
@@ -2457,6 +2490,7 @@ mod shader_tests {
             ),
             ("blit", include_str!("shaders/blit.wgsl").to_owned()),
             ("bloom", include_str!("shaders/bloom.wgsl").to_owned()),
+            ("defocus", include_str!("shaders/defocus.wgsl").to_owned()),
         ];
         for (name, src) in shaders.into_iter().chain(crate::lighting::shader_sources()) {
             let module = naga::front::wgsl::parse_str(&src)

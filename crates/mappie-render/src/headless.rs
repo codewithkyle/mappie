@@ -64,6 +64,12 @@ impl Headless {
             .load_below(&self.device, &self.queue, doc, level, assets)
     }
 
+    /// [`Renderer::load_lower`]
+    pub fn load_lower(&mut self, doc: &Document, level: usize, assets: &AssetLibrary) {
+        self.renderer
+            .load_lower(&self.device, &self.queue, doc, level, assets);
+    }
+
     /// Relights the loaded level and waits for the GPU to finish, e.g. to
     /// time it.
     pub fn relight(&mut self, doc: &Document, level: usize, assets: &AssetLibrary) {

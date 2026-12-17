@@ -1261,6 +1261,7 @@ fn render(
         show_lighting: true,
         time: 0.0,
         show_below,
+        ..Default::default()
     };
     let img = headless.picture(&mappie_render::backdrop::Picture {
         doc: &doc,

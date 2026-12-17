@@ -285,3 +285,107 @@ fn tabletop_pictures_light_every_level_their_way() {
     // The map itself is lit as it was.
     assert_eq!(gpu.sized(&doc, 0, None, PX, None), shown);
 }
+
+/// The export dialog shows the blur in the window, drawn another way than
+/// exports are.
+#[test]
+fn the_window_shows_lower_levels_as_a_picture_does() {
+    let Some(mut gpu) = Gpu::new() else { return };
+    let mut doc = house();
+    let mut cellar = doc.levels[1].clone();
+    cellar.elevation = -3.0;
+    cellar.id = -3;
+    cellar.patterns = vec![floor(11.0, 17.0, Color::rgba(40, 200, 40, 255))];
+    doc.levels.push(cellar);
+    doc.levels[0].patterns[0].color = Color::rgba(255, 255, 255, 200);
+    gpu.0.load_level(&doc, 0, &gpu.1);
+    let plain = gpu.sized(&doc, 0, None, PX, None);
+    let look = |gpu: &mut Gpu, center, px: f32, size, blur, lit| {
+        let camera = Camera {
+            center,
+            zoom: px / CELL,
+        };
+        let options = ViewOptions {
+            show_grid: false,
+            show_lighting: lit,
+            lower_blur: blur,
+            ..Default::default()
+        };
+        gpu.0.render(&camera, size, &options)
+    };
+    let whole = UVec2::new(16, 8) * PX;
+    let middle = cells(8.0, 4.0);
+    let nothing = look(&mut gpu, middle, PX as f32, whole, Some(0.1), true);
+    assert_eq!(nothing, plain, "they aren't loaded yet");
+
+    // Over everything, close up, and past the map's corner.
+    let views = [
+        (middle, PX as f32, whole),
+        (cells(11.0, 4.0), 200.0, UVec2::new(901, 640)),
+        (cells(14.0, 1.0), 60.0, UVec2::new(500, 400)),
+    ];
+    for (center, px, size) in views {
+        for blur in [0.0, 0.01, 0.05, 0.25, 0.5] {
+            for lit in [true, false] {
+                gpu.0.load_level(&doc, 0, &gpu.1);
+                gpu.0.load_lower(&doc, 0, &gpu.1);
+                let shown = look(&mut gpu, center, px, size, Some(blur), lit);
+                // Of the whole map, to have what's around the view too.
+                let map = UVec2::new(16, 8) * px as u32;
+                let picture = gpu.0.picture(&Picture {
+                    doc: &doc,
+                    level: 0,
+                    assets: &gpu.1,
+                    camera: Camera {
+                        center: middle,
+                        zoom: px / CELL,
+                    },
+                    size: map,
+                    options: ViewOptions {
+                        show_grid: false,
+                        show_lighting: lit,
+                        ..Default::default()
+                    },
+                    tabletop: None,
+                    below: Some(blur),
+                });
+                let corner = center / CELL * px - size.as_vec2() * 0.5;
+                let (mut worst, mut sum, mut count) = (0, 0u64, 0u64);
+                for (x, y, p) in shown.enumerate_pixels() {
+                    let on_map = corner + Vec2::new(x as f32, y as f32) + 0.5;
+                    if on_map.cmplt(Vec2::ZERO).any() || on_map.cmpge(map.as_vec2()).any() {
+                        continue;
+                    }
+                    let q = picture.get_pixel(on_map.x as u32, on_map.y as u32);
+                    for c in 0..3 {
+                        let off = p[c].abs_diff(q[c]);
+                        worst = worst.max(off);
+                        sum += u64::from(off);
+                        count += 1;
+                    }
+                }
+                let mean = sum as f32 / count as f32;
+                eprintln!("{px} px, blur {blur}, lit {lit}: worst {worst}, mean {mean}");
+                assert!(mean < 0.5, "{px} px, blur {blur}, lit {lit}: {mean}");
+                assert!(
+                    blur == 0.0 || blur * px < 2.0 || worst <= 8,
+                    "{px} px, blur {blur}, lit {lit}: {worst}"
+                );
+            }
+        }
+    }
+
+    // Around the map there's only the background, and the level that was
+    // loaded still is, relit from its own walls.
+    gpu.0.load_level(&doc, 0, &gpu.1);
+    gpu.0.load_lower(&doc, 0, &gpu.1);
+    let (center, px, size) = views[2];
+    let past = look(&mut gpu, center, px, size, Some(0.5), true);
+    let bare = *past.get_pixel(size.x - 1, 0);
+    for x in 0..size.x {
+        assert_eq!(*past.get_pixel(x, 0), bare, "at {x}");
+    }
+    assert!(bare[0].abs_diff(bare[1]) < 4, "{bare:?}");
+    gpu.0.relight(&doc, 0, &gpu.1);
+    assert_eq!(look(&mut gpu, middle, PX as f32, whole, None, true), plain);
+}

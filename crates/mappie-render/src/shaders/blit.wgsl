@@ -40,6 +40,10 @@ struct Params {
     /// it the view covers.
     backdrop_from: vec2<f32>,
     backdrop_span: vec2<f32>,
+    /// What's around the map, sRGB-encoded, when `clipped` is 1 and the
+    /// backdrop shows only on the map.
+    background: vec3<f32>,
+    clipped: u32,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var light: texture_2d<f32>;
@@ -188,7 +192,13 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     if params.backed == 1u {
         let at = params.backdrop_from + v.uv * params.backdrop_span;
         let behind = srgb_to_linear(textureSampleLevel(backdrop, light_sampler, at, 0.0).rgb);
-        let seen = linear_to_srgb(1.0 - (1.0 - behind) * (1.0 - spill));
+        var seen = linear_to_srgb(1.0 - (1.0 - behind) * (1.0 - spill));
+        if params.clipped == 1u {
+            let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
+            if any(world < vec2(0.0)) || any(world >= params.map_size) {
+                seen = params.background;
+            }
+        }
         encoded = mix(seen, encoded, cover);
     }
     if params.encode_srgb == 1u {

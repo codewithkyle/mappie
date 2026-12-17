@@ -72,6 +72,56 @@ impl Viewport {
         self.fitted = false;
     }
 
+    /// Moves the view with a pointer that went `d` points.
+    fn pan(&mut self, d: egui::Vec2, ppp: f32) {
+        self.camera.center -= Vec2::new(d.x, d.y) * ppp / self.camera.zoom;
+        self.fitted = false;
+    }
+
+    /// Zooms about `cursor` (in pixels from the view's corner) as the wheel
+    /// or a pinch says to. Returns whether either did.
+    fn wheel(&mut self, ctx: &egui::Context, cursor: Vec2, viewport_px: Vec2) -> bool {
+        let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let factor = (scroll * 0.002).exp() * pinch;
+        if factor == 1.0 {
+            return false;
+        }
+        self.camera.zoom_at(factor, cursor, viewport_px);
+        self.fitted = false;
+        true
+    }
+
+    /// Pans and zooms the map behind a dialog, through the backdrop that
+    /// keeps everything else from being used. Any button drags it, as
+    /// there's nothing else to do with it there.
+    pub fn behind_dialog(&mut self, backdrop: &egui::Response) {
+        let Some(view) = self.last_view else { return };
+        let ctx = &backdrop.ctx;
+        let pressed = ctx.input(|i| i.pointer.press_origin());
+        let pan = pressed.is_some_and(|p| view.rect.contains(p))
+            && (backdrop.dragged_by(egui::PointerButton::Primary)
+                || backdrop.dragged_by(egui::PointerButton::Middle));
+        let mut moved = false;
+        if pan {
+            self.pan(backdrop.drag_delta(), view.ppp);
+            moved = backdrop.drag_delta() != egui::Vec2::ZERO;
+        }
+        let over = backdrop.hover_pos().filter(|p| view.rect.contains(*p));
+        if let Some(p) = over {
+            let cursor = Vec2::new(p.x - view.rect.min.x, p.y - view.rect.min.y) * view.ppp;
+            moved |= self.wheel(ctx, cursor, view.viewport_px());
+        }
+        if pan {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if over.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        // The map was drawn before the dialog was.
+        if moved {
+            ctx.request_repaint();
+        }
+    }
+
     /// Draws the map into the remaining space and handles pan/zoom input:
     /// middle-drag or Space+drag pans, the wheel zooms unless `wheel_zooms`
     /// is off (a tool is using it).
@@ -108,9 +158,7 @@ impl Viewport {
         let pan = response.dragged_by(egui::PointerButton::Middle)
             || (space && response.dragged_by(egui::PointerButton::Primary));
         if pan {
-            let d = response.drag_delta();
-            self.camera.center -= Vec2::new(d.x, d.y) * ppp / self.camera.zoom;
-            self.fitted = false;
+            self.pan(response.drag_delta(), ppp);
         }
         self.panning = pan || (space && response.hovered());
         if self.panning {
@@ -124,11 +172,8 @@ impl Viewport {
         self.cursor_world = None;
         if let Some(hover) = response.hover_pos() {
             let cursor = to_px(hover);
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let factor = (scroll * 0.002).exp() * pinch;
-            if wheel_zooms && factor != 1.0 {
-                self.camera.zoom_at(factor, cursor, viewport_px);
-                self.fitted = false;
+            if wheel_zooms {
+                self.wheel(ui.ctx(), cursor, viewport_px);
             }
             self.cursor_world = Some(self.camera.screen_to_world(cursor, viewport_px));
         }
