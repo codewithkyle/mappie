@@ -1,5 +1,6 @@
-//! Saving the map as a picture, or as a Universal VTT file for tabletop
-//! apps: a picture plus what blocks sight, the doors and the lights.
+//! Saving the map as a picture, or as a file for tabletop apps: Universal
+//! VTT (a picture plus what blocks sight, the doors and the lights), or
+//! Mappie VTT, which holds all the lighting needs to light the map live.
 
 use std::ffi::OsString;
 use std::io::BufWriter;
@@ -9,6 +10,7 @@ use eframe::egui;
 use glam::UVec2;
 use image::RgbaImage;
 use mappie_doc::Grid;
+use mappie_doc::mvtt;
 use mappie_doc::vtt::Uvtt;
 use mappie_render::backdrop::MAX_BLUR;
 use mappie_render::vtt::{self, MAX_WEBP_SIDE, PictureFormat};
@@ -28,16 +30,24 @@ pub enum Format {
     WebP,
     /// A Universal VTT file, with a picture inside.
     Vtt,
+    /// Mappie's own tabletop file, for apps that light the map themselves.
+    Mvtt,
 }
 
 impl Format {
-    const ALL: [Format; 3] = [Format::Png, Format::WebP, Format::Vtt];
+    const ALL: [Format; 4] = [Format::Png, Format::WebP, Format::Vtt, Format::Mvtt];
+
+    /// It's for tabletop apps rather than a picture.
+    pub fn is_tabletop(self) -> bool {
+        matches!(self, Format::Vtt | Format::Mvtt)
+    }
 
     fn name(self) -> &'static str {
         match self {
             Format::Png => "PNG",
             Format::WebP => "WebP",
             Format::Vtt => "Universal VTT",
+            Format::Mvtt => "Mappie VTT",
         }
     }
 
@@ -46,6 +56,7 @@ impl Format {
             Format::Png => "png",
             Format::WebP => "webp",
             Format::Vtt => "uvtt",
+            Format::Mvtt => "mvtt",
         }
     }
 
@@ -55,6 +66,7 @@ impl Format {
             Format::Png => &["png"],
             Format::WebP => &["webp"],
             Format::Vtt => &["uvtt", "dd2vtt"],
+            Format::Mvtt => &["mvtt"],
         }
     }
 
@@ -115,8 +127,10 @@ pub struct Settings {
     /// For pictures.
     pub pixels_per_cell: u32,
     pub format: Format,
-    /// The picture format last chosen, to go back to from Universal VTT.
+    /// The picture format last chosen, to go back to from a tabletop file.
     pub image_format: Format,
+    /// And the tabletop format last chosen, to go back to from a picture.
+    pub tabletop_format: Format,
     pub grid: bool,
     /// Light pictures.
     pub lighting: bool,
@@ -133,6 +147,7 @@ impl Default for Settings {
             pixels_per_cell: 128,
             format: Format::Png,
             image_format: Format::Png,
+            tabletop_format: Format::Vtt,
             grid: false,
             lighting: true,
             lower_levels: true,
@@ -146,23 +161,25 @@ impl Settings {
     /// Set for exporting a picture, or a tabletop file.
     pub fn for_tabletop(&mut self, tabletop: bool) {
         if tabletop {
-            self.format = Format::Vtt;
-        } else if self.format == Format::Vtt {
+            if !self.format.is_tabletop() {
+                self.format = self.tabletop_format;
+            }
+        } else if self.format.is_tabletop() {
             self.format = self.image_format;
         }
     }
 
     pub fn pixels_per_cell(&self) -> u32 {
-        match self.format {
-            Format::Vtt => self.tabletop.pixels_per_cell,
-            _ => self.pixels_per_cell,
+        match self.format.is_tabletop() {
+            true => self.tabletop.pixels_per_cell,
+            false => self.pixels_per_cell,
         }
     }
 
     fn pixels_per_cell_mut(&mut self) -> &mut u32 {
-        match self.format {
-            Format::Vtt => &mut self.tabletop.pixels_per_cell,
-            _ => &mut self.pixels_per_cell,
+        match self.format.is_tabletop() {
+            true => &mut self.tabletop.pixels_per_cell,
+            false => &mut self.pixels_per_cell,
         }
     }
 
@@ -181,10 +198,12 @@ impl Settings {
 
     pub fn view(&self) -> ViewOptions {
         ViewOptions {
-            show_grid: self.grid,
+            // Mappie VTT files have no grid drawn, and are never lit.
+            show_grid: self.grid && self.format != Format::Mvtt,
             show_lighting: match self.format {
                 Format::Vtt => self.tabletop.bake_lighting,
-                _ => self.lighting,
+                Format::Mvtt => false,
+                Format::Png | Format::WebP => self.lighting,
             },
             // Water and smoke hold still in pictures.
             time: 0.0,
@@ -212,6 +231,30 @@ impl Settings {
             paths_and_objects: t.blockers,
             vision_only: t.vision_only_as_walls,
             objects_as_walls: t.objects_as_walls,
+        }
+    }
+
+    /// What a Universal VTT file would hold of what blocks sight, to find
+    /// gaps in it with. A Mappie VTT file holds all of it.
+    pub fn check_options(&self) -> vtt::Options {
+        match self.format {
+            Format::Mvtt => vtt::Options {
+                pixels_per_grid: self.tabletop.pixels_per_cell,
+                walls: true,
+                portals: true,
+                paths_and_objects: true,
+                vision_only: true,
+                ..vtt::Options::default()
+            },
+            _ => self.vtt_options(),
+        }
+    }
+
+    /// What a Mappie VTT file holds.
+    pub fn mvtt_options(&self) -> mappie_render::mvtt::Options {
+        mappie_render::mvtt::Options {
+            pixels_per_cell: self.tabletop.pixels_per_cell,
+            below: self.below(),
         }
     }
 
@@ -243,7 +286,8 @@ impl Settings {
                          Use PNG, or lower the pixels per cell."
                     ));
                 }
-                Format::Png | Format::Vtt => {}
+                // Its pictures are PNG when they're too big for WebP.
+                Format::Png | Format::Vtt | Format::Mvtt => {}
             }
         }
         None
@@ -292,25 +336,44 @@ impl Settings {
             ui.horizontal(|ui| {
                 for format in Format::ALL {
                     let r = ui.selectable_value(&mut self.format, format, format.name());
-                    if format == Format::Vtt {
-                        r.on_hover_text(
-                            "For Foundry, Roll20 and other tabletop apps: the \
-                             picture with its walls, doors and lights",
-                        );
+                    match format {
+                        Format::Vtt => {
+                            r.on_hover_text(
+                                "For Foundry, Roll20 and other tabletop apps: the \
+                                 picture with its walls, doors and lights",
+                            );
+                        }
+                        Format::Mvtt => {
+                            r.on_hover_text(
+                                "For Tabletopper, which lights the map live as \
+                                 Mappie does",
+                            );
+                        }
+                        Format::Png | Format::WebP => {}
                     }
                 }
             });
             ui.end_row();
         });
-        if self.format != Format::Vtt {
-            self.image_format = self.format;
+        match self.format.is_tabletop() {
+            true => self.tabletop_format = self.format,
+            false => self.image_format = self.format,
         }
-        ui.checkbox(&mut self.grid, "Grid");
+        if self.format != Format::Mvtt {
+            ui.checkbox(&mut self.grid, "Grid");
+        }
         if let Some(below) = below {
             self.lower_levels_ui(ui, below);
         }
         if self.format == Format::Vtt {
             self.tabletop_ui(ui, lit);
+        } else if self.format == Format::Mvtt {
+            ui.add_space(4.0);
+            ui.weak(
+                "The art, what blocks light and sight, the doors and windows, the \
+                 lights, water, smoke, sun and look. Tabletopper lights it live, \
+                 so open doors let light through.",
+            );
         } else {
             let mut lighting = self.lighting && lit;
             let lighting_box = ui.add_enabled(lit, egui::Checkbox::new(&mut lighting, "Lighting"));
@@ -509,6 +572,26 @@ pub fn save_vtt(
     })
 }
 
+/// Writes `file` to `path`, leaving nothing half-written there if it fails.
+pub fn save_mvtt(file: &mvtt::File, path: &Path) -> Result<(), String> {
+    save_with(path, |to| {
+        let out = std::fs::File::create(to).map_err(|e| e.to_string())?;
+        file.write(BufWriter::new(out)).map_err(|e| e.to_string())
+    })
+}
+
+/// What's in a Mappie VTT file, for saying so.
+pub fn mvtt_summary(file: &mvtt::File) -> String {
+    let map = &file.map;
+    let doors = map.openings.len();
+    let parts = [
+        plural(map.lines.len(), "1 wall line", "wall lines"),
+        plural(doors, "1 door or window", "doors and windows"),
+        plural(map.lights.len(), "1 light", "lights"),
+    ];
+    parts.join(", ")
+}
+
 /// What's in a tabletop file, for saying so.
 pub fn summary(file: &Uvtt) -> String {
     let objects = file.objects_line_of_sight.len();
@@ -548,7 +631,7 @@ fn write(image: &RgbaImage, path: &Path, format: Format) -> Result<(), String> {
     let format = match format {
         Format::Png => PictureFormat::Png,
         Format::WebP => PictureFormat::WebP,
-        Format::Vtt => unreachable!("tabletop files are written by save_vtt"),
+        Format::Vtt | Format::Mvtt => unreachable!("tabletop files have their own saving"),
     };
     let picture = vtt::encode_picture(image, format)?;
     std::fs::write(path, picture).map_err(|e| e.to_string())
@@ -622,6 +705,7 @@ mod tests {
         assert_eq!(dest("a/map v1.2"), ("a/map v1.2.png".into(), Format::Png));
         assert_eq!(dest("a/map.uvtt"), ("a/map.uvtt".into(), Format::Vtt));
         assert_eq!(dest("a/map.dd2vtt"), ("a/map.dd2vtt".into(), Format::Vtt));
+        assert_eq!(dest("a/map.MVTT"), ("a/map.MVTT".into(), Format::Mvtt));
         // Tabletop files are .uvtt unless another name is typed.
         let mut s = Settings::default();
         s.for_tabletop(true);
@@ -643,6 +727,40 @@ mod tests {
         s.for_tabletop(false);
         assert_eq!(s.format, Format::WebP);
         assert_eq!(s.size(&grid(40, 20)), UVec2::new(5120, 2560));
+    }
+
+    #[test]
+    fn the_tabletop_format_last_chosen_comes_back() {
+        let mut s = Settings {
+            format: Format::Mvtt,
+            tabletop_format: Format::Mvtt,
+            grid: true,
+            ..Default::default()
+        };
+        // The same size as Universal VTT files.
+        assert_eq!(s.size(&grid(40, 20)), UVec2::new(5600, 2800));
+        let view = s.view();
+        assert!(!view.show_lighting && !view.show_grid, "{view:?}");
+        s.for_tabletop(false);
+        assert_eq!(s.format, Format::Png);
+        s.for_tabletop(true);
+        assert_eq!(s.format, Format::Mvtt);
+        // And opening it again leaves the format alone.
+        s.format = Format::Vtt;
+        s.for_tabletop(true);
+        assert_eq!(s.format, Format::Vtt);
+        assert_eq!(s.mvtt_options().pixels_per_cell, 140);
+    }
+
+    #[test]
+    fn mappie_vtt_files_are_too_big_only_as_pictures_are() {
+        let s = Settings {
+            format: Format::Mvtt,
+            ..Default::default()
+        };
+        // Past WebP's limit its pictures are PNG.
+        assert!(s.problem(&grid(200, 10)).is_none());
+        assert!(s.problem(&grid(2000, 2000)).is_some());
     }
 
     #[test]

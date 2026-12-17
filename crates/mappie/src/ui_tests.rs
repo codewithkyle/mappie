@@ -1455,6 +1455,66 @@ fn an_exports_colours_are_the_windows() {
 }
 
 #[test]
+fn exports_mappie_vtt_files_for_tabletopper() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
+    h.get_by_label("Mappie VTT").click();
+    h.run_steps(2);
+    assert_eq!(h.state().export.format, crate::export::Format::Mvtt);
+    assert!(h.query_by_label("Export for Tabletop").is_some());
+    assert!(
+        h.query_by_label_contains("Tabletopper lights it live")
+            .is_some()
+    );
+    // What only Universal VTT files need is gone.
+    assert!(h.query_by_label("Bake lighting into the picture").is_none());
+    // Its lines are looked over for gaps too.
+    let check = h.state().tabletop_check.as_ref().unwrap();
+    assert_eq!((check.sealed, check.gaps.len()), (0, 0));
+    assert!(check.options.vision_only && check.options.paths_and_objects);
+    shot(&mut h, "mvtt_dialog");
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // Pictures in between don't make it forget.
+    key(&mut h, Modifiers::COMMAND, Key::E);
+    assert!(h.query_by_label("Export Image").is_some());
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
+    assert_eq!(h.state().export.format, crate::export::Format::Mvtt);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+
+    let dir = std::env::temp_dir().join(format!("mappie-ui-mvtt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().export.tabletop.pixels_per_cell = 16;
+    let before = h.render().expect("render");
+    h.state_mut().export_to(dir.join("map"));
+    wait_for_export(&mut h);
+    h.step();
+    h.step();
+    let read = std::fs::File::open(dir.join("map.mvtt")).unwrap();
+    let file = mappie_doc::mvtt::File::read(std::io::BufReader::new(read)).unwrap();
+    let map = &file.map;
+    assert_eq!(map.pixels_per_cell, 16);
+    assert_eq!((map.openings.len(), map.lights.len()), (6, 10));
+    let ground = image::load_from_memory(&file.parts[&map.art.ground.picture]).unwrap();
+    assert_eq!((ground.width(), ground.height()), (640, 320));
+    let said = format!(
+        "Exported map.mvtt: {} wall lines, 6 doors and windows, 10 lights",
+        map.lines.len()
+    );
+    assert!(h.query_by_label(&said).is_some(), "{said}");
+    // Making it loads the level again; the map looks as it did.
+    let after = h.render().expect("render");
+    let rect = h.state().viewport.last_view.unwrap().rect;
+    let map = |shot: &image::RgbaImage| {
+        let (x, y) = (rect.left() as u32, rect.top() as u32);
+        let (w, h) = (rect.width() as u32, rect.height() as u32);
+        image::imageops::crop_imm(shot, x, y, w, h).to_image()
+    };
+    assert!(map(&after) == map(&before), "the map changed");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn exports_for_tabletops_with_walls_doors_and_lights() {
     let Some(mut h) = harness() else { return };
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);

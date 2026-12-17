@@ -760,10 +760,10 @@ impl App {
     /// Returns whether it was made again.
     fn check_tabletop(&mut self) -> bool {
         let Some(open) = &self.doc else { return false };
-        if self.export.format != export::Format::Vtt {
+        if !self.export.format.is_tabletop() {
             return self.tabletop_check.take().is_some();
         }
-        let options = self.export.vtt_options();
+        let options = self.export.check_options();
         if self
             .tabletop_check
             .as_ref()
@@ -846,9 +846,9 @@ impl App {
             .anchor(egui::Align2::RIGHT_TOP, [-8.0, map.top() + 8.0]);
         let shown = modal.show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.heading(match self.export.format {
-                export::Format::Vtt => "Export for Tabletop",
-                _ => "Export Image",
+            ui.heading(match self.export.format.is_tabletop() {
+                true => "Export for Tabletop",
+                false => "Export Image",
             });
             if doc.levels.len() > 1 {
                 ui.label(format!("Level: {}", doc.levels[self.level].name));
@@ -895,7 +895,8 @@ impl App {
         let extension = format.extension();
         let kind = match format {
             export::Format::Vtt => "Universal VTT",
-            _ => "Image",
+            export::Format::Mvtt => "Mappie VTT",
+            export::Format::Png | export::Format::WebP => "Image",
         };
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(kind, format.extensions())
@@ -920,6 +921,10 @@ impl App {
         let grid = &open.doc.grid;
         if let Some(problem) = settings.problem(grid) {
             self.error = Some(problem);
+            return;
+        }
+        if format == export::Format::Mvtt {
+            self.export_mvtt(path, &settings);
             return;
         }
         let rs = &self.render_state;
@@ -965,6 +970,39 @@ impl App {
                         export::save_vtt(file, &image, picture, &path).map(|()| (path, summary))
                     }
                     None => export::save(&image, &path, format).map(|()| (path, String::new())),
+                }));
+                self.settings.export = self.export;
+                self.save_settings();
+            }
+            Err(e) => self.error = Some(format!("Exporting: {e}")),
+        }
+    }
+
+    /// Makes the current level's Mappie VTT file, then writes it to `path`
+    /// in the background.
+    fn export_mvtt(&mut self, path: PathBuf, settings: &export::Settings) {
+        let Some(open) = &self.doc else { return };
+        let rs = &self.render_state;
+        let mut renderer = rs.renderer.write();
+        let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        let made = r.save_mvtt(
+            &rs.device,
+            &rs.queue,
+            &open.doc,
+            self.level,
+            &self.assets,
+            &settings.mvtt_options(),
+        );
+        drop(renderer);
+        // It loads the level again, which lets go of the one below.
+        self.load_below();
+        match made {
+            Ok(file) => {
+                self.error = None;
+                self.exported = None;
+                self.export_job = Some(std::thread::spawn(move || {
+                    let summary = export::mvtt_summary(&file);
+                    export::save_mvtt(&file, &path).map(|()| (path, summary))
                 }));
                 self.settings.export = self.export;
                 self.save_settings();
@@ -1381,7 +1419,7 @@ impl eframe::App for App {
                 };
                 // What blocks only vision: everything while exporting for a
                 // tabletop, otherwise what's selected or under the pointer.
-                let everything = self.export_open && self.export.format == export::Format::Vtt;
+                let everything = self.export_open && self.export.format.is_tabletop();
                 let hovered = (self.tool == Tool::Select)
                     .then_some(self.select.hovered)
                     .flatten();
