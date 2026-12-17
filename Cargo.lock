@@ -2309,6 +2309,7 @@ dependencies = [
  "clap",
  "dd-format",
  "eframe",
+ "egui",
  "egui-pop-phosphor",
  "egui_kittest",
  "fastrand",

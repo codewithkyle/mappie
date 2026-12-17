@@ -1,7 +1,7 @@
 //! The set of asset packs available to the editor: Dungeondraft's built-in
 //! assets plus any `.dungeondraft_pack` files, indexed by `res://` path.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -87,7 +87,23 @@ pub struct AssetLibrary {
     /// [`AssetLibrary::tags`], once asked for: the tag files run to tens
     /// of megabytes, and every browser wants them.
     tags: OnceLock<Vec<(String, Vec<String>)>>,
+    /// The assets tagged as taking a colour, once asked for.
+    colorable: OnceLock<HashSet<String>>,
+    /// What packs say of their walls' and floors' colours, once asked for.
+    surfaces: OnceLock<HashMap<String, Surface>>,
 }
+
+/// What a pack's `data` folder says of one of its walls or floors.
+#[derive(Debug, Clone, Copy)]
+struct Surface {
+    /// The colour it has until another is chosen.
+    color: [u8; 3],
+    /// Its art is red where the colour goes.
+    recolors: bool,
+}
+
+/// The tag packs give to objects that take a colour.
+const COLORABLE: &str = "Colorable";
 
 impl AssetLibrary {
     pub fn new() -> Self {
@@ -114,6 +130,8 @@ impl AssetLibrary {
         }
         self.packs.push(Pack { pck, meta });
         self.tags = OnceLock::new();
+        self.colorable = OnceLock::new();
+        self.surfaces = OnceLock::new();
         Ok(&self.packs[idx])
     }
 
@@ -149,13 +167,90 @@ impl AssetLibrary {
             .map(|(path, &idx)| (path.as_str(), idx))
     }
 
-    /// The custom-color rule for the pack providing `path`.
+    /// Which of `path`'s pixels take a custom color. Packs' own rules are
+    /// for their objects: FA's, pure red alone, would leave out all of its
+    /// acid pattern, whose red isn't quite pure.
     pub fn recolor_rule(&self, path: &str) -> RecolorRule {
+        if self.recolors(path) {
+            return RecolorRule::default();
+        }
         self.textures
             .get(path)
             .and_then(|&idx| self.packs[idx].meta.as_ref()?.custom_color_overrides)
             .filter(|o| o.enabled)
             .map_or_else(RecolorRule::default, |o| o.rule)
+    }
+
+    /// Whether the object `path` is made to take a custom colour: its pack
+    /// tags it so, or its name says so, as packs miss some. Reads the tags
+    /// ([`Self::tags`]) the first time, if the name doesn't say.
+    pub fn is_colorable(&self, path: &str) -> bool {
+        let named = |word: &str| path.to_ascii_lowercase().contains(word);
+        named("colorable") || named("colourable") || {
+            let tagged = self.colorable.get_or_init(|| {
+                let tags = self.tags().iter();
+                tags.filter(|(tag, _)| tag.eq_ignore_ascii_case(COLORABLE))
+                    .flat_map(|(_, paths)| paths.iter().cloned())
+                    .collect()
+            });
+            tagged.contains(path)
+        }
+    }
+
+    /// Whether the colour of the floor or pattern `path` goes where its art
+    /// is red, as objects' does, rather than tinting all of it.
+    pub fn recolors(&self, path: &str) -> bool {
+        path.contains("/patterns/colorable/")
+            || self.surfaces().get(path).is_some_and(|s| s.recolors)
+    }
+
+    /// The colour a wall, floor or pattern has until another is chosen: its
+    /// pack's choice, or else one that shows its art as it is.
+    pub fn surface_color(&self, path: &str) -> [u8; 3] {
+        match self.surfaces().get(path) {
+            Some(s) => s.color,
+            None if self.recolors(path) => RED,
+            None => [255; 3],
+        }
+    }
+
+    fn surfaces(&self) -> &HashMap<String, Surface> {
+        self.surfaces.get_or_init(|| self.read_surfaces())
+    }
+
+    fn read_surfaces(&self) -> HashMap<String, Surface> {
+        let mut surfaces = HashMap::new();
+        for (idx, pack) in self.packs.iter().enumerate() {
+            for entry in pack.pck.entries() {
+                if !(entry.path.ends_with(".dungeondraft_wall")
+                    || entry.path.ends_with(".dungeondraft_tileset"))
+                {
+                    continue;
+                }
+                let Some((root, _)) = entry.path.split_once("data/") else {
+                    continue;
+                };
+                let Some(file) = pack
+                    .pck
+                    .read_entry(entry)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<SurfaceFile>(&bytes).ok())
+                else {
+                    continue;
+                };
+                let path = match file.path.starts_with("res://") {
+                    true => file.path,
+                    false => format!("{root}{}", file.path),
+                };
+                if self.textures.get(&path) == Some(&idx)
+                    && let Some(color) = parse_rgb(&file.color)
+                {
+                    let recolors = file.kind == "custom_color";
+                    surfaces.insert(path, Surface { color, recolors });
+                }
+            }
+        }
+        surfaces
     }
 
     /// Loads and decodes a texture. Safe to call from many threads at once.
@@ -349,6 +444,61 @@ pub fn shrink(mut img: RgbaImage, max: u32) -> RgbaImage {
     small
 }
 
+/// The custom colour that leaves art as it is: what it's drawn with where
+/// the colour goes.
+pub const RED: [u8; 3] = [255, 0, 0];
+
+/// Splits `img` for showing in any colour: what stays as it is, and how
+/// much of the custom colour goes over that, in gray. A pixel is gray plus
+/// so much red, and the colour takes the red's place, so the colour times
+/// the second, added to the first, is what's seen.
+///
+/// It's split at its full size, as shrinking mixes red pixels with the ones
+/// beside them, which the rule would then leave red.
+pub fn split_red(mut img: RgbaImage, rule: RecolorRule) -> (RgbaImage, RgbaImage) {
+    let mut red = img.clone();
+    for (rest, red) in img.pixels_mut().zip(red.pixels_mut()) {
+        let [r, g, b, _] = rest.0;
+        let lo = g.min(b);
+        let part = if rule.applies([r, g, b]) { r - lo } else { 0 };
+        red.0[..3].fill(part);
+        if part > 0 {
+            rest.0[..3].fill(lo);
+        }
+    }
+    (img, red)
+}
+
+impl RecolorRule {
+    /// Whether the custom colour replaces the red of a pixel.
+    fn applies(&self, rgb: [u8; 3]) -> bool {
+        let [r, g, b] = rgb.map(|v| f32::from(v) / 255.0);
+        let (hi, lo) = (g.max(b), g.min(b));
+        let redness = r - hi;
+        redness > 0.0
+            && redness >= self.min_redness
+            && (r - lo) / r >= self.min_saturation - 1e-3
+            && (g - b).abs() / (r - lo) / 6.0 <= self.red_tolerance + 1e-4
+    }
+}
+
+/// A wall's or tileset's file in a pack's `data` folder.
+#[derive(Deserialize)]
+struct SurfaceFile {
+    path: String,
+    color: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+/// `rrggbb`, with or without alpha before it.
+fn parse_rgb(hex: &str) -> Option<[u8; 3]> {
+    let hex = hex.trim_start_matches('#');
+    let rgb = hex.get(hex.len().checked_sub(6)?..)?;
+    let [_, r, g, b] = u32::from_str_radix(rgb, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
 #[derive(Deserialize)]
 struct TagFile {
     #[serde(default)]
@@ -515,6 +665,78 @@ mod tests {
     }
 
     #[test]
+    fn colours_of_walls_and_floors_are_read() {
+        assert_eq!(parse_rgb("726e65"), Some([0x72, 0x6e, 0x65]));
+        assert_eq!(parse_rgb("#ff726e65"), Some([0x72, 0x6e, 0x65]));
+        assert_eq!(parse_rgb("red"), None);
+        assert_eq!(parse_rgb("nothex"), None);
+        // Nobody says, so it's as the art is.
+        let lib = AssetLibrary::new();
+        let red = "res://packs/x/textures/patterns/colorable/acid.webp";
+        assert_eq!(lib.surface_color(red), RED);
+        assert!(lib.recolors(red));
+        let plain = "res://packs/x/textures/patterns/normal/stone.webp";
+        assert_eq!(lib.surface_color(plain), [255; 3]);
+        assert!(!lib.recolors(plain));
+        assert!(lib.is_colorable("res://packs/x/textures/objects/Mug_Colorable_A.png"));
+    }
+
+    #[test]
+    fn dungeondraft_says_what_colour_its_walls_and_floors_are() {
+        let pck = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dd/Dungeondraft.pck");
+        if !pck.exists() {
+            return;
+        }
+        let mut lib = AssetLibrary::new();
+        lib.add_pack(pck).unwrap();
+        let wall = "res://textures/walls/battlements.png";
+        assert_eq!(lib.surface_color(wall), [0x72, 0x6e, 0x65]);
+        assert!(!lib.recolors(wall));
+        let diamond = "res://textures/tilesets/simple/tileset_diamond.png";
+        assert_eq!(lib.surface_color(diamond), [0x5b, 0x79, 0x7a]);
+        assert!(lib.recolors(diamond));
+        // Tagged, though its name doesn't say.
+        let cloth = "res://textures/objects/activities/administration/cloth_01.png";
+        assert!(lib.is_colorable(cloth));
+    }
+
+    #[test]
+    fn red_art_splits_into_what_stays_and_where_the_colour_goes() {
+        let px = [
+            [200, 0, 0, 255],
+            [255, 60, 60, 128],
+            [90, 90, 90, 255],
+            [0, 0, 0, 0],
+            [20, 90, 30, 255],
+        ];
+        let img = RgbaImage::from_fn(px.len() as u32, 1, |x, _| image::Rgba(px[x as usize]));
+        let (rest, red) = split_red(img.clone(), RecolorRule::default());
+        let of = |img: &RgbaImage| img.pixels().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(
+            of(&rest),
+            [[0, 0, 0, 255], [60, 60, 60, 128], px[2], px[3], px[4]]
+        );
+        assert_eq!(
+            of(&red),
+            [
+                [200, 200, 200, 255],
+                [195, 195, 195, 128],
+                [0, 0, 0, 255],
+                [0; 4],
+                [0, 0, 0, 255]
+            ]
+        );
+        // Packs can ask for pure red alone.
+        let pure = RecolorRule {
+            min_redness: 0.001,
+            min_saturation: 1.0,
+            red_tolerance: 0.0,
+        };
+        let (rest, _) = split_red(img, pure);
+        assert_eq!(of(&rest)[1], px[1]);
+    }
+
+    #[test]
     fn loads_sample_packs() {
         let Some(dir) = samples() else { return };
         let mut lib = AssetLibrary::new();
@@ -554,6 +776,9 @@ mod tests {
             let tags = lib.tags();
             let colorable = tags.iter().find(|(t, _)| t == "Colorable").unwrap();
             assert!(colorable.1.iter().any(|p| p == coffin));
+            assert!(lib.is_colorable(coffin));
+            let barrel = "res://packs/FA35OB01/textures/objects/Decor/Storage/Barrels/Barrel.png";
+            assert!(!lib.is_colorable(barrel));
         }
     }
 }

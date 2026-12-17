@@ -10,6 +10,8 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6.7", features = ["derive"] }
 dd-format = { version = "0.7.0", path = "../dd-format" }
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "wayland", "x11"] }
+# Only for its emoji font, which its colour picker needs.
+egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui-pop-phosphor = "0.15.0"
 fastrand = "2"
 glam = "0.34.2"

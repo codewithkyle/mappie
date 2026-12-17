@@ -5,6 +5,10 @@
 @group(2) @binding(0) var depths: texture_2d<f32>;
 @group(2) @binding(1) var depths_samp: sampler;
 
+/// Or where a custom colour goes over it (`TextureKind::Red`).
+@group(2) @binding(0) var reds: texture_2d<f32>;
+@group(2) @binding(1) var reds_samp: sampler;
+
 struct VsIn {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
@@ -31,26 +35,12 @@ fn vs_main(v: VsIn) -> VsOut {
     return VsOut(clip, v.uv, v.color, v.recolor, v.rule, v.glow, v.glow_match);
 }
 
-/// Replaces the red part of reddish pixels with the custom color, keeping
-/// their shading: a pixel is gray `lo` plus red `r - lo`, and the red part
-/// becomes `(r - lo) * custom`. Colors are sRGB-encoded, as the pack rules
-/// expect.
-fn recolor(s: vec4<f32>, custom: vec4<f32>, rule: vec4<f32>) -> vec4<f32> {
-    if custom.a <= 0.0 || s.a <= 0.0 {
-        return s;
-    }
-    let c = s.rgb / s.a;
-    let hi = max(c.g, c.b);
-    let lo = min(c.g, c.b);
-    let redness = c.r - hi;
-    let saturation = select(0.0, (c.r - lo) / c.r, c.r > 0.0);
-    // Distance from pure red in turns of hue.
-    let hue = abs(c.g - c.b) / max(c.r - lo, 1e-5) / 6.0;
-    if redness < rule.x || redness <= 0.0 || saturation < rule.y - 1e-3 || hue > rule.z + 1e-4 {
-        return s;
-    }
-    let tinted = vec3(lo) + (c.r - lo) * custom.rgb;
-    return vec4(mix(c, tinted, custom.a) * s.a, s.a);
+/// Art in a custom colour: `rest` of it, with the colour as much as `red`
+/// says over it where it was red. The colour's alpha is how far it goes from
+/// the art's own red. Colors are sRGB-encoded.
+fn recolored(rest: vec4<f32>, red: vec4<f32>, custom: vec4<f32>) -> vec4<f32> {
+    let color = mix(vec3(1.0, 0.0, 0.0), custom.rgb, custom.a);
+    return vec4(rest.rgb + red.r * color, rest.a);
 }
 
 /// Samples along a drop shadow smeared away from the sun.
@@ -83,13 +73,44 @@ fn fs_main(v: VsOut) -> MapOut {
     let dx = dpdx(v.uv);
     let dy = dpdy(v.uv);
     // A drop shadow cast by the sun (`SceneMesh::smeared_shadow`) has its
-    // smear in `rule` and no recolor. Shadows don't hide glows.
+    // smear in `rule`. Shadows don't hide glows.
     if v.rule.w > 0.5 {
         return MapOut(smeared(v.uv, v.rule.xy) * v.color, vec4(0.0));
     }
     // Texture and tint are both premultiplied.
-    let c = recolor(sample, v.recolor, v.rule) * v.color;
+    let c = sample * v.color;
     return MapOut(c, sprite_glow(v, c, dx, dy));
+}
+
+/// Art in a custom colour.
+@fragment
+fn fs_recolored(v: VsOut) -> MapOut {
+    let rest = textureSample(tex, samp, v.uv);
+    let red = textureSample(reds, reds_samp, v.uv);
+    let dx = dpdx(v.uv);
+    let dy = dpdy(v.uv);
+    let c = recolored(rest, red, v.recolor) * v.color;
+    if v.glow.a <= 0.0 || globals.bake < 0.5 {
+        return MapOut(c, sprite_glow(v, c, dx, dy));
+    }
+    // As in `sprite_glow`.
+    var sum = vec3(0.0);
+    let n = f32(GLOW_TAPS);
+    for (var i = 0; i < GLOW_TAPS; i++) {
+        for (var j = 0; j < GLOW_TAPS; j++) {
+            let uv = v.uv + glow_tap(i, j, dx, dy);
+            let rest = textureSampleGrad(tex, samp, uv, dx / n, dy / n);
+            let red = textureSampleGrad(reds, reds_samp, uv, dx / n, dy / n);
+            sum += glow_of(recolored(rest, red, v.recolor) * v.color, v.glow, v.glow_match);
+        }
+    }
+    return MapOut(c, vec4(sum / (n * n), c.a));
+}
+
+/// Where glow sample `i`, `j` of a texel is from its middle.
+fn glow_tap(i: i32, j: i32, dx: vec2<f32>, dy: vec2<f32>) -> vec2<f32> {
+    let f = (vec2(f32(i), f32(j)) + 0.5) / f32(GLOW_TAPS) - 0.5;
+    return dx * f.x + dy * f.y;
 }
 
 /// How dark the shade on a path's own art is (`path_shadows::on_art`):
@@ -130,9 +151,8 @@ fn sprite_glow(v: VsOut, c: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32
     let n = f32(GLOW_TAPS);
     for (var i = 0; i < GLOW_TAPS; i++) {
         for (var j = 0; j < GLOW_TAPS; j++) {
-            let f = (vec2(f32(i), f32(j)) + 0.5) / n - 0.5;
-            let s = textureSampleGrad(tex, samp, v.uv + dx * f.x + dy * f.y, dx / n, dy / n);
-            sum += glow_of(recolor(s, v.recolor, v.rule) * v.color, v.glow, v.glow_match);
+            let s = textureSampleGrad(tex, samp, v.uv + glow_tap(i, j, dx, dy), dx / n, dy / n);
+            sum += glow_of(s * v.color, v.glow, v.glow_match);
         }
     }
     return vec4(sum / (n * n), c.a);

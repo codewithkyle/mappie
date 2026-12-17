@@ -30,13 +30,26 @@ pub fn art(e: &Element) -> Option<&str> {
 }
 
 /// `e` drawn with `texture` instead. A path as wide as its old art is tall
-/// stays that way with the new art; one set to another width keeps it.
-pub fn with_art(e: &Element, texture: &str, height: impl Fn(&str) -> Option<f32>) -> Element {
+/// stays that way with the new art; one set to another width keeps it. In the
+/// same way, what has the colour its old art comes in takes the new art's:
+/// `own` gives that for a wall, floor or pattern.
+pub fn with_art(
+    e: &Element,
+    texture: &str,
+    height: impl Fn(&str) -> Option<f32>,
+    own: impl Fn(&str) -> Color,
+) -> Element {
     let mut out = e.clone();
+    let swap = |art: &mut String, color: &mut Color| {
+        if *color == own(art) {
+            *color = own(texture);
+        }
+        *art = texture.to_owned();
+    };
     match &mut out {
-        Element::Tiles(t) => t.tileset = texture.to_owned(),
-        Element::Pattern(p) => p.texture = texture.to_owned(),
-        Element::Wall(w) => w.texture = texture.to_owned(),
+        Element::Tiles(t) => swap(&mut t.tileset, &mut t.color),
+        Element::Pattern(p) => swap(&mut p.texture, &mut p.color),
+        Element::Wall(w) => swap(&mut w.texture, &mut w.color),
         Element::Path(p) => {
             if let (Some(old), Some(new)) = (height(&p.texture), height(texture))
                 && (p.width - old).abs() < 0.5
@@ -145,15 +158,9 @@ pub fn ui(
                     ui.end_row();
                 }
             }
-            Element::Tiles(t) => {
-                ui.label("Tint");
-                if theme::color_button(ui, &mut t.color).changed() {
-                    n.edit = Some(("Edit tint", true));
-                }
-                ui.end_row();
-            }
-            // What a wall blocks is with the rest that folds away.
-            Element::Wall(_) | Element::Roof(_) => {}
+            // Their colour comes after (`tint::rows`), and what a wall blocks
+            // is with the rest that folds away.
+            Element::Tiles(_) | Element::Wall(_) | Element::Roof(_) => {}
             Element::Portal(p) => {
                 // Ones in walls go where their wall says; drag to slide them.
                 if p.wall.is_none() {
@@ -1040,12 +1047,17 @@ pub fn art_color(assets: &AssetLibrary, texture: &str) -> Option<Color> {
 
 /// The colour a glow on `e` starts with: its art's brightest strong
 /// colour, tinted as it's drawn. An object recoloured shows its custom
-/// colour where its art is red, so a red glow starts with that instead.
+/// colour where its art is red, so a red glow starts with that instead, and
+/// so does one on a pattern whose art `recolors` the same way.
 ///
 /// `art` gives a texture's own colour ([`art_color`]). It's asked once for
 /// each element of a group, so it should remember its answers: the
 /// selection is often many copies of one thing.
-pub fn glow_start(art: &dyn Fn(&str) -> Option<Color>, e: &Element) -> Color {
+pub fn glow_start(
+    art: &dyn Fn(&str) -> Option<Color>,
+    recolors: &dyn Fn(&str) -> bool,
+    e: &Element,
+) -> Color {
     let (texture, tint) = match e {
         Element::Object(o) => (&o.texture, Color::WHITE),
         Element::Path(p) => (&p.texture, Color::WHITE),
@@ -1056,10 +1068,13 @@ pub fn glow_start(art: &dyn Fn(&str) -> Option<Color>, e: &Element) -> Color {
         // Built-in art is plain white.
         return Color::rgba(tint.r, tint.g, tint.b, 255);
     };
-    if let Element::Object(o) = e
-        && let Some(c) = o.custom_color
-        && art.r > art.g.max(art.b)
-    {
+    let custom = match e {
+        Element::Object(o) => o.custom_color,
+        Element::Pattern(p) => recolors(&p.texture).then_some(p.color),
+        _ => None,
+    };
+    if let Some(c) = custom {
+        let c = if art.r > art.g.max(art.b) { c } else { art };
         return Color::rgba(c.r, c.g, c.b, 255);
     }
     let times = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
@@ -1274,7 +1289,7 @@ mod tests {
     }
 
     fn swapped(width: f32, height: impl Fn(&str) -> Option<f32>) -> (String, f32) {
-        match with_art(&path(width), "new", height) {
+        match with_art(&path(width), "new", height, |_| Color::WHITE) {
             Element::Path(p) => (p.texture, p.width),
             _ => unreachable!(),
         }

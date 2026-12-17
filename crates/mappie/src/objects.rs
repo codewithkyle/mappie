@@ -4,19 +4,21 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect};
+use eframe::egui::{self, CursorIcon, Key, Modifiers, PointerButton, Pos2};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Edit, EditBuilder, Element, ElementRef};
-use mappie_doc::{AssetPath, Layer, Level, Object, Transform};
+use mappie_doc::{AssetPath, Color, Layer, Level, Object, Transform};
 use mappie_render::mesh::WALL_LAYER;
 
 use crate::browser::{self, GAP};
 use crate::inspector::{IN_WATER, IN_WATER_HINT};
+use crate::place;
 use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tint;
 use crate::tools::ToolState;
 use crate::viewport::View;
 
@@ -355,6 +357,8 @@ pub struct ObjectTool {
     /// Radians, clockwise.
     pub rotation: f32,
     pub mirror: bool,
+    /// The colour of objects that take one, if it's not to be their art's.
+    pub color: Option<Color>,
     pub layer: i32,
     pub shadow: bool,
     /// Whether it stands in the water, on levels that have some.
@@ -388,6 +392,7 @@ impl Default for ObjectTool {
             scale: 1.0,
             rotation: 0.0,
             mirror: false,
+            color: None,
             layer: DEFAULT_LAYER,
             shadow: true,
             in_water: false,
@@ -432,6 +437,7 @@ impl ObjectTool {
         self.scale = o.transform.scale.x.abs();
         self.rotation = o.transform.rotation.rem_euclid(std::f32::consts::TAU);
         self.mirror = o.mirror;
+        self.color = o.custom_color;
         self.layer = o.layer;
         self.shadow = o.shadow;
         self.in_water = o.in_water;
@@ -448,6 +454,7 @@ impl ObjectTool {
         &mut self,
         ui: &mut egui::Ui,
         catalog: &Catalog,
+        assets: &AssetLibrary,
         thumbs: &mut Thumbnails,
         level: &Level,
     ) {
@@ -477,6 +484,9 @@ impl ObjectTool {
             }
             ui.end_row();
             layer_row(ui, &mut self.layer, level);
+            if self.chosen.as_ref().is_some_and(|p| assets.is_colorable(p)) {
+                tint::object_row(ui, &mut self.color);
+            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.shadow, "Shadow");
@@ -580,6 +590,7 @@ impl ObjectTool {
         view: &View,
         panning: bool,
         t: &mut Target,
+        assets: &AssetLibrary,
         thumbs: &mut Thumbnails,
     ) -> Changed {
         let mut changed = Changed::default();
@@ -604,6 +615,11 @@ impl ObjectTool {
             }
         }
 
+        // The one set doesn't count for objects that don't take one.
+        let color = self.color.filter(|_| {
+            let chosen = self.chosen.as_ref();
+            chosen.is_some_and(|p| assets.is_colorable(p))
+        });
         let cell = t.doc.grid.cell_size;
         let step = cell * 0.5;
         let snapping = self.wheel.snaps(self.snap);
@@ -631,7 +647,7 @@ impl ObjectTool {
             });
         }
         if let Some(p) = world.filter(|_| self.is_busy()) {
-            changed.merge(self.spray(t, p, &snap));
+            changed.merge(self.spray(t, p, color, &snap));
         }
         if self.is_busy() && !response.dragged_by(PointerButton::Primary) {
             changed.merge(self.finish(t));
@@ -642,7 +658,7 @@ impl ObjectTool {
             && let Some(p) = response.interact_pointer_pos()
             && let Some(texture) = self.chosen.clone()
         {
-            changed.merge(self.place(t, texture, snap(view.to_world(p))));
+            changed.merge(self.place(t, texture, color, snap(view.to_world(p))));
         }
 
         let hovered = response.hovered() && !panning;
@@ -651,22 +667,19 @@ impl ObjectTool {
         }
         let look = self.look();
         let previewing = hovered && !self.is_busy();
-        if let (Some(at), Some(path), true) = (at, &self.chosen, previewing)
-            && let Some((texture, size)) = thumbs.preview(path)
-        {
+        if let (Some(at), Some(path), true) = (at, &self.chosen, previewing) {
             // The object as it will land, see-through.
-            let half = size * look.scale * 0.5 / view.world_per_point();
-            let center = view.to_screen(at);
-            let rect = Rect::from_center_size(center, egui::vec2(half.x, half.y) * 2.0);
-            let uv = if look.mirror {
-                Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0))
-            } else {
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
-            };
-            let mut mesh = egui::Mesh::with_texture(texture.id());
-            mesh.add_rect_with_uv(rect, uv, Color32::from_white_alpha(170));
-            mesh.rotate(egui::emath::Rot2::from_angle(look.rotation), center);
-            ui.painter_at(view.rect).add(mesh);
+            place::sprite(
+                &ui.painter_at(view.rect),
+                view,
+                thumbs,
+                path,
+                at,
+                look.rotation,
+                Vec2::splat(look.scale),
+                look.mirror,
+                color,
+            );
         }
         if let (Some(at), true) = (at, hovered) {
             let painter = ui.painter_at(view.rect);
@@ -691,7 +704,13 @@ impl ObjectTool {
     }
 
     /// The next object, at `position` on `level`.
-    fn object(&self, level: &Level, texture: AssetPath, position: Vec2) -> Object {
+    fn object(
+        &self,
+        level: &Level,
+        texture: AssetPath,
+        color: Option<Color>,
+        position: Vec2,
+    ) -> Object {
         let look = self.look();
         Object {
             // Without water the choice isn't shown, so it doesn't count.
@@ -708,13 +727,19 @@ impl ObjectTool {
             layer: self.layer,
             shadow: self.shadow,
             blocks: mappie_doc::Blocks::None,
-            custom_color: None,
+            custom_color: color,
             height: Default::default(),
         }
     }
 
     /// Carries the scattering drag on to `to`.
-    fn spray(&mut self, t: &mut Target, to: Vec2, snap: &impl Fn(Vec2) -> Vec2) -> Changed {
+    fn spray(
+        &mut self,
+        t: &mut Target,
+        to: Vec2,
+        color: Option<Color>,
+        snap: &impl Fn(Vec2) -> Vec2,
+    ) -> Changed {
         let (Some(mut stroke), Some(texture)) = (self.stroke.take(), self.chosen.clone()) else {
             return Changed::default();
         };
@@ -728,7 +753,7 @@ impl ObjectTool {
             let on_map = p.cmpge(Vec2::ZERO).all() && p.cmple(map).all();
             let crowded = stroke.placed.iter().any(|(_, q)| q.distance(p) < gap);
             if on_map && !crowded {
-                let object = self.object(b.level(), texture.clone(), p);
+                let object = self.object(b.level(), texture.clone(), color, p);
                 let r = b.add(Element::Object(object));
                 stroke.placed.push((r, p));
                 self.roll = Roll::new();
@@ -780,9 +805,15 @@ impl ObjectTool {
         self.rotation = (self.rotation + by).rem_euclid(std::f32::consts::TAU);
     }
 
-    fn place(&mut self, t: &mut Target, texture: AssetPath, position: Vec2) -> Changed {
+    fn place(
+        &mut self,
+        t: &mut Target,
+        texture: AssetPath,
+        color: Option<Color>,
+        position: Vec2,
+    ) -> Changed {
         let mut b = EditBuilder::new(t.doc, t.level, "Place object");
-        let object = self.object(b.level(), texture, position);
+        let object = self.object(b.level(), texture, color, position);
         let placed = b.add(Element::Object(object));
         let edit = b.finish();
         self.roll = Roll::new();

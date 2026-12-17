@@ -104,7 +104,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
 7. **`3363869`: Hideout rendering fixes.**
    - WebP alpha: many FA WebPs (e.g. shadow paths) are extended WebPs whose header omits the alpha flag; `image-webp` then drops alpha (solid black bands). `dd_format::texture::with_webp_alpha_flag` sets the flag when a `VP8L`/`ALPH` chunk exists.
    - Tiles only show inside room outlines (`level.shapes` → `Level::rooms`), clipped exactly to the polygon.
-   - Object `custom_color` recolors reddish pixels per the pack's `custom_color_overrides` (`AssetLibrary::recolor_rule`; shader `recolor` in `sprite.wgsl`).
+   - Object `custom_color` recolors reddish pixels per the pack's `custom_color_overrides` (`AssetLibrary::recolor_rule`; since item 75, split off as the art loads).
    - Wall `joint: 1` draws beveled corners.
 8. **`4121acb`: path corners.** The Hideout building's `BW_Half_Shadow` loop has short 45° chamfer points between long sides; uniform Catmull-Rom overshot them into loops outside the building (stacked dark blobs). DD rounds such corners tightly, inside the turn (user-confirmed).
    - `smooth_curve`: cubic Béziers with handles along (next − prev), each handle `segment length × smoothness / 3` (equals uniform Catmull-Rom for even spacing). Centripetal Catmull-Rom was tried and still bowed out ~16 units.
@@ -690,7 +690,7 @@ Unlit PSNR against the DD exports: Outpost about 26.4, Hideout about 27.5 (after
   - Shadow softness is one global setting, not per light.
   - One bounce only.
 - **Paths around tight bends:** where a bend's radius is smaller than the half-width (e.g. Hideout cliff-top paths, width 768), ours looks a little smeared compared with DD. Tried centerline `u` and unmitered cross-sections; both looked worse (fan stretching), so the per-segment projected `u` stays. DD's exact method is unknown.
-- **Known broken test, leave it for later** (the user's call, 2026-12-16): UI test `paths_throw_shadows` always fails with "No glyph for 🔥". The 🔥 is egui's warning that two widgets share an ID (`Context::check_for_id_clash`), shown with a path selected; which two isn't known yet. It isn't a sign of a new problem, so don't investigate it again unless asked. `terrain_tool_paints_and_undoes` can also miss its 3-second limit when the machine is busy; it passes alone.
+- **Known ID clash, leave it for later** (the user's call, 2026-12-16): with a path selected, debug builds show egui's 🔥 warning that two widgets share an ID (`Context::check_for_id_clash`); which two isn't known yet. UI test `paths_throw_shadows` used to fail on it with "No glyph for 🔥". It passes since item 75 brought in a font with that glyph, but the clash is still there, and **tests no longer catch clashes**. Don't investigate it again unless asked. `terrain_tool_paints_and_undoes` can also miss its 3-second limit when the machine is busy; it passes alone.
 - **Minor:** `ddtool ls | head` panics on the broken pipe. Colorable strokes come out ~10% dimmer than DD at thin lines (filtering).
 - **Terrain limits:** at most 64 layers. Different-sized textures are resampled to one layer size, so ones smaller than the biggest are slightly softened. The brush is limited by the 4-samples-per-cell weights, as in DD.
 - **Copy/paste and prefabs:** no flip while placing; prefabs aren't linked (editing one doesn't change placed copies); the library isn't watched for outside changes; terrain, caves, water and map settings aren't copied.
@@ -766,12 +766,22 @@ Ask the user which tools matter most before going deep. The original plan was "e
 73. **Alt+click makes more of something** (2026-12-16, ticket #29). In the Select tool, `SelectTool::more_of` says what was Alt+clicked and `App::make_more` (`tools.rs`) sets up the tool that makes it (each has a `match_to`), switches to it and clears the selection, so Properties is only about what's made next.
     - **With nothing selectable there** it's what's painted: smoke, water, cave, then the terrain layer under the pointer. Smoke over the whole map doesn't count, only painted smoke. Kinds turned off under "Clicks can select" are passed over.
     - A room's wall brings out the Wall tool, its floor the Room tool.
-    - **Only what the tools have settings for is copied.** The Room tool got a floor Tint for this. Not copied: the tint of walls and patterns, glow, what things block, their height, a path's fades, an object's own colour, a portal's chosen kind.
+    - **Only what the tools have settings for is copied.** The Room tool got a floor Tint for this. Not copied: glow, what things block, their height, a path's fades, a portal's chosen kind.
     - The scale, range and intensity sliders no longer pull a value that's past their ends back in, as things on the map can be.
 74. **Number boxes drag past the screen's edge** (2026-12-16, ticket #28). `endless.rs`: when a number box is being dragged and the pointer reaches the window's edge, it comes back in on the other side, as in Blender. Before, the pointer was stuck at the edge, and as egui counts right *minus down*, the hand's slight drift downwards ran the value to its minimum.
     - **`App::raw_input_hook`** tells egui the pointer kept going; `EndlessDrag::update` moves it. Wayland only moves a pointer that's locked, and only once it's let go, so that takes two frames. Other systems move it at once.
     - **It covers every `DragValue`**, as egui keeps an `f64` under the id of the one being dragged (`dragging_number`). That's egui's own business and could change in an update; the tests in `endless.rs` would fail. Slider handles are left alone, as they stay with the pointer.
     - **Tried for real** in Hyprland, nested in a headless sway with two screens and a virtual mouse and keyboard (Hyprland only locks the pointer for a window with the keyboard). Not tried on X11, Windows or macOS.
+75. **Colours for things that take one** (2026-12-16, ticket #30). `mappie/src/tint.rs` has the rows for it, in the Object, Pattern, Wall and Room tools and for what's selected.
+    - **Objects** show "Colour" if `AssetLibrary::is_colorable`: in the packs' "Colorable" tag, or so named (FA forgot to tag 155). None chosen shows the art as it is, which is the same as choosing pure red.
+    - **Floors, patterns and walls** always show one. Mostly it tints all of the art ("Tint"), but in `patterns/colorable/` and Dungeondraft's four `custom_color` tilesets it goes where the art is red ("Colour"; `AssetLibrary::recolors`). Until one is chosen they have the colour their pack gives them in `data/walls` and `data/tilesets` (`surface_color`): Dungeondraft's own are white line art, meant to be tinted.
+    - **A colour of white** on those red floors and patterns now draws white. Ones placed in Mappie before this have white saved, and used to show red.
+    - **How it's drawn:** `mappie_assets::split_red` splits the art in two as it loads (`TextureKind::Rest` and `Red`), and `fs_recolored` adds them up. Deciding in the shader which pixels are red failed on art drawn small: FA's rule takes pure red alone, and shrinking mixes it with what's beside it. The preview under the mouse does the same with two pictures.
+    - **FA's rule is only used for objects.** Its acid pattern is a lossy WebP whose red isn't quite pure, so floors and patterns get Dungeondraft's default rule.
+    - **A glow** of the old colour follows to the new one, as it would go out otherwise.
+    - **Esc** with a menu or colour picker open now only closes that; it used to put the tool away or deselect too.
+    - **`egui` is a dependency of its own** only for its emoji font: the picker's copy button was an empty box.
+    - **Unverified:** how Dungeondraft itself colours its four `custom_color` tilesets and colourable patterns. Neither sample map has any.
 
 ## Roadmap after that
 

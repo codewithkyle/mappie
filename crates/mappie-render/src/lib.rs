@@ -574,6 +574,8 @@ pub struct Renderer {
     sprite_pipeline: wgpu::RenderPipeline,
     /// Sprites, for paths with shade on their own art.
     shaded_path_pipeline: wgpu::RenderPipeline,
+    /// Art in a custom colour.
+    recolor_pipeline: wgpu::RenderPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     covered_pipeline: wgpu::RenderPipeline,
     overhead_pipeline: wgpu::RenderPipeline,
@@ -721,6 +723,16 @@ impl Renderer {
             &sprite_shader,
             &vertex_layout,
             ("vs_main", "fs_path"),
+            &MAP_TARGETS,
+            premultiplied,
+        );
+        let recolor_pipeline = pipeline(
+            device,
+            "recolored",
+            &[&globals_layout, &textures.layout, &textures.layout],
+            &sprite_shader,
+            &vertex_layout,
+            ("vs_main", "fs_recolored"),
             &MAP_TARGETS,
             premultiplied,
         );
@@ -1061,6 +1073,7 @@ impl Renderer {
             bake_globals_bind_group,
             sprite_pipeline,
             shaded_path_pipeline,
+            recolor_pipeline,
             mask_pipeline,
             covered_pipeline,
             overhead_pipeline,
@@ -1450,6 +1463,8 @@ impl Renderer {
         for (kind, paths) in [
             (TextureKind::Outline, path_shadows::textures(level)),
             (TextureKind::Depths, path_shadows::shaded_textures(level)),
+            (TextureKind::Rest, recolored_textures(level, assets)),
+            (TextureKind::Red, recolored_textures(level, assets)),
         ] {
             let paths: Vec<_> = paths
                 .into_iter()
@@ -1460,7 +1475,6 @@ impl Renderer {
         }
 
         let size = |p: &str| self.textures.size(TextureKind::Color, p);
-        let rule = |p: &str| assets.recolor_rule(p);
         let cell = doc.grid.cell_size;
         let cave = level.cave.as_ref().filter(|c| c.area.fits(&doc.grid));
         if art.cave.as_ref().map(|a| &a.cave) != cave {
@@ -1476,7 +1490,8 @@ impl Renderer {
             .map(|c| c.floor.clone())
             .unwrap_or_default();
         let eaves = |p: &str| self.textures.eaves(p);
-        let (floors, over) = mesh::build_level_parts(level, cell, shadow, size, eaves, rule);
+        let recolors = |p: &str| assets.recolors(p);
+        let (floors, over) = mesh::build_level_parts(level, cell, shadow, size, eaves, recolors);
         under.append(floors);
         art.under = GpuMesh::new(device, under);
         art.mesh = GpuMesh::new(device, over);
@@ -1993,26 +2008,35 @@ impl Renderer {
                 }
                 continue;
             }
-            let shaded = batch.kind == TextureKind::ShadedPath;
-            let kind = if shaded {
-                TextureKind::Color
-            } else {
-                batch.kind
+            // Some are drawn with a second texture beside their art, by a
+            // pipeline of their own.
+            let (art, second) = match batch.kind {
+                TextureKind::ShadedPath => (
+                    self.textures.get(TextureKind::Color, &batch.texture),
+                    Some((
+                        &self.shaded_path_pipeline,
+                        self.textures.depths(&batch.texture),
+                    )),
+                ),
+                TextureKind::Recolored => match self.textures.recolored(&batch.texture) {
+                    Some([rest, red]) => (Some(rest), Some((&self.recolor_pipeline, red))),
+                    None => (None, None),
+                },
+                kind => (self.textures.get(kind, &batch.texture), None),
             };
-            let Some(tex) = self.textures.get(kind, &batch.texture).or_else(|| {
+            let Some(art) = art.or_else(|| {
                 // A missing asset shows as the checker; its shadow is just skipped.
-                (kind == TextureKind::Color).then_some(&self.textures.missing)
+                (!matches!(batch.kind, TextureKind::Shadow(_))).then_some(&self.textures.missing)
             }) else {
                 continue;
             };
-            pass.set_bind_group(1, tex.bind_group(batch.wrap), &[]);
-            if shaded {
-                let depths = self.textures.depths(&batch.texture);
-                pass.set_pipeline(&self.shaded_path_pipeline);
-                pass.set_bind_group(2, depths.bind_group(batch.wrap), &[]);
+            pass.set_bind_group(1, art.bind_group(batch.wrap), &[]);
+            if let Some((pipeline, texture)) = second {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(2, texture.bind_group(batch.wrap), &[]);
             }
             pass.draw_indexed(batch.indices.clone(), 0, 0..1);
-            if shaded {
+            if second.is_some() {
                 pass.set_pipeline(&self.sprite_pipeline);
             }
         }
@@ -2363,6 +2387,17 @@ fn sprite_textures(level: &Level) -> BTreeSet<&str> {
             .filter(|p| !Tiles::is_smart(p)),
     );
     out
+}
+
+/// The textures `level` draws in custom colours.
+fn recolored_textures<'a>(level: &'a Level, assets: &AssetLibrary) -> BTreeSet<&'a str> {
+    let objects = level.objects.iter().filter(|o| o.custom_color.is_some());
+    let patterns = level.patterns.iter().map(|p| p.texture.as_str());
+    let floors = level.tiles.iter().map(|t| t.tileset.as_str());
+    let surfaces = patterns.chain(floors).filter(|p| assets.recolors(p));
+    (objects.map(|o| o.texture.as_str()))
+        .chain(surfaces)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

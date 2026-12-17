@@ -164,6 +164,8 @@ pub fn load(wanted: &Wanted) -> Library {
 }
 
 pub fn catalogs(assets: &AssetLibrary) -> Catalogs {
+    // Read while there's a thread to do it on.
+    assets.surface_color("");
     (
         Catalog::new(assets, "objects"),
         Catalog::new(assets, "portals"),

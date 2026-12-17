@@ -36,6 +36,12 @@ pub enum Form {
     /// big cells.
     Sharp,
     Preview,
+    /// [`Form::Preview`] without its red part, for showing it in a custom
+    /// colour ([`mappie_assets::split_red`]).
+    PreviewRest,
+    /// The red part, in gray, to be drawn over the rest in that colour. It's
+    /// see-through all over, so it only adds its light.
+    PreviewRed,
     /// A big picture cut to what's visible, for a closer look.
     Peek,
     /// A big picture of a terrain texture, without its height map.
@@ -63,7 +69,12 @@ impl Form {
     fn comes_first(self) -> bool {
         matches!(
             self,
-            Form::Preview | Form::Peek | Form::PeekSwatch | Form::PeekStrip
+            Form::Preview
+                | Form::PreviewRest
+                | Form::PreviewRed
+                | Form::Peek
+                | Form::PeekSwatch
+                | Form::PeekStrip
         )
     }
 }
@@ -170,6 +181,17 @@ impl Thumbnails {
             Some((t, Some(size))) => Some((t, size)),
             _ => None,
         }
+    }
+
+    /// [`Self::preview`] in the two parts it takes to show it in a custom
+    /// colour: the second goes over the first, tinted with it.
+    pub fn recolorable_preview(&mut self, path: &str) -> Option<([egui::TextureId; 2], Vec2)> {
+        let rest = self
+            .get(path, Form::PreviewRest)
+            .and_then(|(t, size)| Some((t.id(), size?)));
+        let red = self.get(path, Form::PreviewRed).map(|(t, _)| t.id());
+        let (rest, size) = rest?;
+        Some(([rest, red?], size))
     }
 
     /// A big picture of `path`, whose small one is a `form`, and the size, in
@@ -356,6 +378,18 @@ fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
             let size = Vec2::new(full.width() as f32, full.height() as f32);
             (mappie_assets::shrink(full, PREVIEW), Some(size))
         }
+        Form::PreviewRest | Form::PreviewRed => {
+            let full = full()?;
+            let size = Vec2::new(full.width() as f32, full.height() as f32);
+            let (rest, red) = mappie_assets::split_red(full, assets.recolor_rule(&key.path));
+            if key.form == Form::PreviewRed {
+                return Ok(Picture {
+                    image: light(&mappie_assets::shrink(red, PREVIEW)),
+                    size: Some(size),
+                });
+            }
+            (mappie_assets::shrink(rest, PREVIEW), Some(size))
+        }
         // Packs' own thumbnails of long textures are too thin to see.
         Form::Strip => (mappie_assets::strip(full()?, STRIP_ASPECT, THUMB), None),
         Form::Peek => {
@@ -386,6 +420,19 @@ fn load(assets: &AssetLibrary, key: &Key) -> Result<Picture, String> {
         image.as_raw(),
     );
     Ok(Picture { image, size })
+}
+
+/// `img` as light to add to what's beneath it.
+fn light(img: &image::RgbaImage) -> ColorImage {
+    let pixels = img.pixels().map(|px| {
+        let [r, g, b, a] = px.0;
+        let [r, g, b] = [r, g, b].map(|v| ((u16::from(v) * u16::from(a) + 127) / 255) as u8);
+        egui::Color32::from_rgba_premultiplied(r, g, b, 0)
+    });
+    ColorImage::new(
+        [img.width() as usize, img.height() as usize],
+        pixels.collect(),
+    )
 }
 
 /// `img` with its alpha, which terrain uses for height, made solid.

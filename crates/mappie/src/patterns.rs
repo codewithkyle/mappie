@@ -19,12 +19,15 @@ use crate::room::{Asset, picker};
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme;
 use crate::thumbs::{Form, Thumbnails};
+use crate::tint;
 use crate::tools::ToolState;
 use crate::viewport::View;
 
 pub struct PatternTool {
     /// The pattern or floor tiles to fill with.
     pub tileset: AssetPath,
+    /// Its colour, if it's not to be the one it comes in.
+    pub tint: Option<Color>,
     pub layer: i32,
     pub snap: bool,
     /// Picker search text.
@@ -36,6 +39,7 @@ impl Default for PatternTool {
     fn default() -> Self {
         Self {
             tileset: AssetPath::new(),
+            tint: None,
             layer: DEFAULT_LAYER,
             snap: true,
             query: String::new(),
@@ -90,8 +94,9 @@ impl PatternTool {
     }
 
     /// Sets the next pattern to be as `p` is.
-    pub fn match_to(&mut self, p: &Pattern) {
+    pub fn match_to(&mut self, p: &Pattern, assets: &AssetLibrary) {
         self.tileset = p.texture.clone();
+        self.tint = tint::chosen(assets, &p.texture, p.color);
         self.layer = p.layer;
     }
 
@@ -110,9 +115,10 @@ impl PatternTool {
     }
 
     /// How the next pattern will be drawn.
-    pub fn options_ui(&mut self, ui: &mut egui::Ui, level: &Level) {
+    pub fn options_ui(&mut self, ui: &mut egui::Ui, level: &Level, assets: &AssetLibrary) {
         theme::section(ui, "Drawing");
         theme::form(ui, "pattern options", |ui| {
+            tint::surface_row(ui, assets, &self.tileset, None, &mut self.tint);
             layer_row(ui, &mut self.layer, level);
         });
         ui.checkbox(&mut self.snap, "Snap to grid")
@@ -127,6 +133,7 @@ impl PatternTool {
         view: &View,
         panning: bool,
         t: &mut Target,
+        assets: &AssetLibrary,
     ) -> Changed {
         if self.tileset.is_empty() {
             if response.hovered() {
@@ -137,14 +144,16 @@ impl PatternTool {
         let step = line::step(ui, self.snap, t.doc.grid.cell_size);
         let finished = self.shape.update(ui, response, view, panning, step);
         self.shape.paint(ui, response, view, panning, step, ACCENT);
-        finished.map_or_else(Changed::default, |shape| self.build(t, shape))
+        finished.map_or_else(Changed::default, |shape| self.build(t, shape, assets))
     }
 
     /// Adds a pattern filling `shape` and selects it.
-    fn build(&self, t: &mut Target, shape: Vec<Vec2>) -> Changed {
-        let Some(pattern) = pattern(&self.tileset, self.layer, shape) else {
+    fn build(&self, t: &mut Target, shape: Vec<Vec2>, assets: &AssetLibrary) -> Changed {
+        let Some(mut pattern) = pattern(&self.tileset, self.layer, shape) else {
             return Changed::default();
         };
+        let own = || tint::own(assets, &self.tileset);
+        pattern.color = self.tint.unwrap_or_else(own);
         let mut b = EditBuilder::new(t.doc, t.level, "Add pattern");
         let placed = b.add(Element::Pattern(pattern));
         let edit = b.finish();

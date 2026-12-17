@@ -3,15 +3,18 @@
 
 use eframe::egui::{self, Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Rect, Stroke};
 use glam::Vec2;
-use mappie_doc::ElementId;
 use mappie_doc::clip::Clip;
 use mappie_doc::edit::{Element, Kind, Similarity};
+use mappie_doc::{Color, ElementId};
 use mappie_render::mesh::path_centerline;
 
 use crate::objects::Wheel;
 use crate::select::{ACCENT, Changed, Target};
 use crate::thumbs::Thumbnails;
 use crate::viewport::View;
+
+/// How see-through what's about to be placed is.
+const SEE_THROUGH: Color32 = Color32::from_rgba_premultiplied(170, 170, 170, 170);
 
 /// A paste following the mouse until it's clicked down.
 pub struct Pasting {
@@ -216,6 +219,7 @@ pub fn paint(
                 o.transform.rotation,
                 o.transform.scale,
                 o.mirror,
+                o.custom_color,
             ),
             Element::Portal(p) => {
                 let rotation = p.direction.map_or(p.transform.rotation, |d| d.y.atan2(d.x));
@@ -228,6 +232,7 @@ pub fn paint(
                     rotation,
                     p.transform.scale,
                     false,
+                    None,
                 );
             }
             Element::Light(l) => {
@@ -240,9 +245,10 @@ pub fn paint(
     }
 }
 
-/// A see-through picture of `path` at its real size.
+/// A see-through picture of `path` at its real size, in its custom colour
+/// `color`.
 #[allow(clippy::too_many_arguments)]
-fn sprite(
+pub fn sprite(
     painter: &egui::Painter,
     view: &View,
     thumbs: &mut Thumbnails,
@@ -251,9 +257,21 @@ fn sprite(
     rotation: f32,
     scale: Vec2,
     mirror: bool,
+    color: Option<Color>,
 ) {
     let center = view.to_screen(position);
-    let Some((texture, size)) = thumbs.preview(path) else {
+    let found = match color {
+        None => thumbs
+            .preview(path)
+            .map(|(texture, size)| (vec![(texture.id(), SEE_THROUGH)], size)),
+        // The red part is drawn over the rest, adding its light.
+        Some(c) => thumbs.recolorable_preview(path).map(|([rest, red], size)| {
+            let [r, g, b, _] = (Color32::from_rgb(c.r, c.g, c.b) * SEE_THROUGH).to_array();
+            let light = Color32::from_rgba_premultiplied(r, g, b, 0);
+            (vec![(rest, SEE_THROUGH), (red, light)], size)
+        }),
+    };
+    let Some((pictures, size)) = found else {
         painter.circle_stroke(center, 4.0, Stroke::new(1.5, ACCENT));
         return;
     };
@@ -264,8 +282,10 @@ fn sprite(
     } else {
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
     };
-    let mut mesh = egui::Mesh::with_texture(texture.id());
-    mesh.add_rect_with_uv(rect, uv, Color32::from_white_alpha(170));
-    mesh.rotate(egui::emath::Rot2::from_angle(rotation), center);
-    painter.add(mesh);
+    for (texture, tint) in pictures {
+        let mut mesh = egui::Mesh::with_texture(texture);
+        mesh.add_rect_with_uv(rect, uv, tint);
+        mesh.rotate(egui::emath::Rot2::from_angle(rotation), center);
+        painter.add(mesh);
+    }
 }

@@ -130,6 +130,8 @@ pub struct App {
     pub(crate) art_was_open: bool,
     /// Something was being typed into a box when the last frame ended.
     was_typing: bool,
+    /// A menu or a colour picker was open then.
+    had_popup: bool,
     pub(crate) art_menu_open: bool,
     /// The menu's search box is yet to be given the keyboard.
     pub(crate) art_menu_focus: bool,
@@ -349,6 +351,7 @@ impl App {
             art_query: String::new(),
             art_was_open: false,
             was_typing: false,
+            had_popup: false,
             art_menu_open: false,
             art_menu_focus: false,
             catalog: None,
@@ -1223,7 +1226,10 @@ impl eframe::App for App {
         // has the keyboard: Enter then finishes a shape that's half drawn,
         // and Esc drops it, deselects, or puts the tool away. (Dialogs read
         // their own keys, and keep the map from reading any.)
-        if !modal && self.was_typing && !ctx.egui_wants_keyboard_input() {
+        let stopped_typing = self.was_typing && !ctx.egui_wants_keyboard_input();
+        // The same goes for Esc closing a menu or a colour picker.
+        let closed_popup = self.had_popup && !egui::Popup::is_any_open(&ctx);
+        if !modal && (stopped_typing || closed_popup) {
             ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
@@ -1327,9 +1333,18 @@ impl eframe::App for App {
                         self.select
                             .ui(ui, &response, &view, panning, &mut target, &sprites)
                     }
-                    Tool::Room => self.room.ui(ui, &response, &view, panning, &mut target),
-                    Tool::Pattern => self.patterns.ui(ui, &response, &view, panning, &mut target),
-                    Tool::Wall => self.walls.ui(ui, &response, &view, panning, &mut target),
+                    Tool::Room => {
+                        self.room
+                            .ui(ui, &response, &view, panning, &mut target, &self.assets)
+                    }
+                    Tool::Pattern => {
+                        self.patterns
+                            .ui(ui, &response, &view, panning, &mut target, &self.assets)
+                    }
+                    Tool::Wall => {
+                        self.walls
+                            .ui(ui, &response, &view, panning, &mut target, &self.assets)
+                    }
                     Tool::Path => {
                         self.paths
                             .ui(ui, &response, &view, panning, &mut target, &mut self.thumbs)
@@ -1340,6 +1355,7 @@ impl eframe::App for App {
                         &view,
                         panning,
                         &mut target,
+                        &self.assets,
                         &mut self.thumbs,
                     ),
                     Tool::Door => self.doors.ui(
@@ -1437,6 +1453,7 @@ impl eframe::App for App {
         self.keep_cell_size(&ctx);
         self.keep_groups(&ctx);
         self.was_typing = ctx.egui_wants_keyboard_input();
+        self.had_popup = egui::Popup::is_any_open(&ctx);
     }
 
     /// An export still being written gets to finish.

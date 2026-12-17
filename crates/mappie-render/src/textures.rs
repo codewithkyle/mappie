@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glam::UVec2;
 use image::RgbaImage;
-use mappie_assets::AssetLibrary;
+use mappie_assets::{AssetLibrary, split_red};
 use wgpu::util::DeviceExt;
 
 use crate::path_shadows::{bake_depths, bake_outline};
@@ -47,6 +47,16 @@ pub enum TextureKind {
     /// [`TextureKind::Depths`] together, to draw a path's art with shade on
     /// it.
     ShadedPath,
+    /// The asset but for what a custom colour replaces of it
+    /// ([`mappie_assets::split_red`]), premultiplied.
+    Rest,
+    /// How much of a custom colour goes over [`TextureKind::Rest`], in gray,
+    /// premultiplied.
+    Red,
+    /// Not a texture of its own: those two together, to draw art in a custom
+    /// colour. Kept apart, they're each averaged rightly as the art is drawn
+    /// smaller.
+    Recolored,
     /// Not an asset's: how dark paths' shade is, drawn over the view
     /// beforehand, by which of those textures it is.
     PathShade(usize),
@@ -327,6 +337,15 @@ impl TextureCache {
         depths.unwrap_or(&self.solid_depths)
     }
 
+    /// The two textures `path` is drawn with in a custom colour, if they're
+    /// loaded.
+    pub(crate) fn recolored(&self, path: &str) -> Option<[&GpuTexture; 2]> {
+        Some([
+            self.get(TextureKind::Rest, path)?,
+            self.get(TextureKind::Red, path)?,
+        ])
+    }
+
     /// Drops shadow textures baked with a different blur than `keep`.
     pub fn retain_shadows(&mut self, keep: TextureKind) {
         self.textures
@@ -356,6 +375,11 @@ impl TextureCache {
         let results = in_parallel(&todo, |&path| {
             assets
                 .load_image(path)
+                .map(|img| match kind {
+                    TextureKind::Rest => split_red(img, assets.recolor_rule(path)).0,
+                    TextureKind::Red => split_red(img, assets.recolor_rule(path)).1,
+                    _ => img,
+                })
                 .map(|img| prepare(img, max_dim, kind))
                 .map_err(|e| e.to_string())
         });
@@ -489,6 +513,9 @@ pub fn prepare(mut img: RgbaImage, max_dim: u32, kind: TextureKind) -> PreparedT
         TextureKind::Depths => img = bake_depths(&img),
         TextureKind::Color
         | TextureKind::Data
+        | TextureKind::Rest
+        | TextureKind::Red
+        | TextureKind::Recolored
         | TextureKind::ShadedPath
         | TextureKind::PathShade(_) => {}
     }

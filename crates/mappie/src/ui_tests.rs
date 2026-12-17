@@ -6298,7 +6298,9 @@ fn alt_click_makes_more_of_whats_clicked() {
     pick(&mut h, at(-4.2, -2.7), Tool::Room);
     let room = &h.state().room;
     assert_eq!((&room.tileset, &room.wall), (&floor_art, &wall_art));
-    assert_eq!((room.tint, room.walls), (red, true));
+    assert_eq!((room.tint, room.walls), (Some(red), true));
+    // White isn't what Dungeondraft's walls come in.
+    assert_eq!(room.wall_tint, Some(Color::WHITE));
     shot(&mut h, "more-1-room");
 
     pick(&mut h, at(-5.0, -2.6), Tool::Wall);
@@ -6312,6 +6314,7 @@ fn alt_click_makes_more_of_whats_clicked() {
     pick(&mut h, at(0.0, -3.0), Tool::Pattern);
     let patterns = &h.state().patterns;
     assert_eq!((&patterns.tileset, patterns.layer), (&floor_art, 300));
+    assert_eq!(patterns.tint, Some(red));
 
     pick(&mut h, at(3.0, -3.0), Tool::Path);
     let paths = &h.state().paths;
@@ -6429,4 +6432,194 @@ fn ctrl_click_selects_the_next_thing_down() {
         h.run_steps(20);
         assert_eq!(selection(&h), [under[i % under.len()]]);
     }
+}
+
+/// Sets the colour called `label` with its picker.
+fn pick_color(h: &mut Harness<App>, label: &str, [r, g, b]: [u8; 3]) {
+    h.get_by_role_and_label(Role::ColorWell, label).click();
+    h.run_steps(3);
+    let parts: Vec<_> = h.get_all_by_role(Role::SpinButton).collect();
+    let at = parts.len() - 3;
+    for (part, v) in parts[at..].iter().zip([r, g, b]) {
+        part.set_value_accesskit(v.into());
+    }
+    h.run_steps(2);
+    shot(h, "colour-picker");
+    // That's all Esc does: the tool and the selection stay.
+    let before = (h.state().tool, selection(h));
+    key(h, Modifiers::NONE, Key::Escape);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!((h.state().tool, selection(h)), before);
+}
+
+#[test]
+fn colourable_things_take_a_chosen_colour() {
+    use crate::app::Tool;
+    use crate::tint;
+    use mappie_doc::{Color, Glow};
+
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    h.state_mut().create(crate::new_map::NewMap::default());
+    wait_until(&mut h, |app| app.catalog.is_some());
+    h.state_mut().viewport.zoom_by(3.0);
+    h.run_steps(3);
+    let fa = "res://packs/FA35OB01/textures/objects/";
+    let sack = format!("{fa}Decor/Storage/Sacks/Sack_Colorable_Leaking_Soil_A1_1x1.png");
+    let circle = format!(
+        "{fa}Overlays_and_Effects/Magic/Magic_Circles/MagicCircle_Arcane_Colorable_A_2x2.png"
+    );
+    let plain = {
+        let app = h.state();
+        let all = &app.catalog.as_ref().unwrap().assets;
+        assert!([&sack, &circle].iter().all(|p| app.assets.contains(p)));
+        let a = all.iter().find(|a| a.name.starts_with("Barrel Wood"));
+        a.unwrap().path.clone()
+    };
+    let colour = |h: &Harness<App>| {
+        h.query_by_role_and_label(Role::ColorWell, tint::COLOUR)
+            .is_some()
+    };
+    let rgb = |[r, g, b]: [u8; 3]| Some(Color::rgba(r, g, b, 255));
+
+    // Only art made for it has a colour to choose, and the last one chosen
+    // waits for the next that does.
+    key(&mut h, Modifiers::NONE, Key::O);
+    h.state_mut().objects.chosen = Some(plain.clone());
+    h.run_steps(2);
+    assert!(!colour(&h));
+    h.state_mut().objects.chosen = Some(sack.clone());
+    h.run_steps(2);
+    assert!(colour(&h) && h.query_by_label(tint::RESET).is_none());
+    let (_, red_spot) = around_middle(&h, Vec2::new(-3.0, -1.0));
+    click(&mut h, red_spot, Modifiers::NONE);
+    assert_eq!(current_level(&h).objects[0].custom_color, None);
+    let blue = [40, 90, 220];
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    h.run_steps(2);
+    pick_color(&mut h, tint::COLOUR, blue);
+    assert_eq!(h.state().objects.color, rgb(blue));
+    let (_, spot) = around_middle(&h, Vec2::new(-2.0, -1.0));
+    h.hover_at(spot);
+    wait_until(&mut h, |app| {
+        app.thumbs.recolorable_preview(&sack).is_some()
+    });
+    h.run_steps(2);
+    shot(&mut h, "colour-1-about-to-place");
+    click(&mut h, spot, Modifiers::NONE);
+    assert_eq!(current_level(&h).objects[1].custom_color, rgb(blue));
+    h.state_mut().objects.chosen = Some(plain);
+    let (_, spot) = around_middle(&h, Vec2::new(-1.0, -1.0));
+    click(&mut h, spot, Modifiers::NONE);
+    assert_eq!(current_level(&h).objects[2].custom_color, None);
+    h.state_mut().objects.chosen = Some(circle);
+    let (_, spot) = around_middle(&h, Vec2::new(1.0, -1.0));
+    click(&mut h, spot, Modifiers::NONE);
+
+    // Several at once: the barrel among them has none to set, and the
+    // circle's glow follows its colour.
+    h.state_mut().set_tool(Tool::Select);
+    let app = h.state_mut();
+    app.edit(|t| {
+        let mut b = mappie_doc::edit::EditBuilder::new(t.doc, t.level, "Glow");
+        let mut o = b.level().objects[3].clone();
+        o.glow = Some(Glow::of(rgb(blue).unwrap()));
+        b.modify(Element::Object(o));
+        let edit = b.finish();
+        t.commit(edit)
+    });
+    let open = app.doc.as_mut().unwrap();
+    open.selection = open.doc.levels[0]
+        .objects
+        .iter()
+        .map(|o| ElementRef {
+            kind: Kind::Object,
+            id: o.id,
+        })
+        .collect();
+    h.run_steps(3);
+    shot(&mut h, "colour-2-several");
+    let green = [30, 160, 60];
+    pick_color(&mut h, tint::COLOUR, green);
+    let colors = |h: &Harness<App>| {
+        let objects = current_level(h).objects;
+        objects.iter().map(|o| o.custom_color).collect::<Vec<_>>()
+    };
+    let to_green = rgb(green);
+    assert_eq!(colors(&h), [to_green, to_green, None, to_green]);
+    assert_eq!(
+        current_level(&h).objects[3].glow.unwrap().color,
+        to_green.unwrap()
+    );
+    shot(&mut h, "colour-3-green");
+    h.get_by_label(tint::RESET).click();
+    h.run_steps(3);
+    assert_eq!(colors(&h), [None; 4]);
+    // However many colours the picker passed through, it's one step.
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(colors(&h), [None, rgb(blue), None, rgb(blue)]);
+
+    // Floors, walls and patterns: in the colour they come in until told
+    // otherwise.
+    let diamond = "res://textures/tilesets/simple/tileset_diamond.png";
+    let stone = "res://textures/walls/stone.png";
+    h.state_mut().set_tool(Tool::Room);
+    (h.state_mut().room.tileset, h.state_mut().room.wall) = (diamond.into(), stone.into());
+    h.run_steps(2);
+    let corners = |h: &Harness<App>, x: f32, y: f32| {
+        let at = |x, y| around_middle(h, Vec2::new(x, y)).1;
+        (at(x, y), at(x + 2.0, y + 2.0))
+    };
+    let (a, b) = corners(&h, -4.0, 0.0);
+    drag(&mut h, a, b);
+    let level = current_level(&h);
+    assert_eq!(Some(level.tiles[0].color), rgb([0x5b, 0x79, 0x7a]));
+    assert_eq!(Some(level.walls[0].color), rgb([0x60, 0x5f, 0x58]));
+
+    h.state_mut().set_tool(Tool::Pattern);
+    let acid = "res://packs/FA35TX01/textures/patterns/colorable/Acid_A_Colorable.webp";
+    h.state_mut().patterns.tileset = acid.into();
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    h.run_steps(2);
+    let (a, b) = corners(&h, -1.0, 0.0);
+    drag(&mut h, a, b);
+    assert_eq!(Some(current_level(&h).patterns[0].color), rgb([255, 0, 0]));
+    // The selected one's colour, not the next one's.
+    h.state_mut().set_tool(Tool::Select);
+    h.run_steps(2);
+    pick_color(&mut h, tint::COLOUR, green);
+    assert_eq!(Some(current_level(&h).patterns[0].color), to_green);
+    h.run_steps(3);
+    shot(&mut h, "colour-4-surfaces");
+    // Small as it all is on screen, what took a colour has none of its art's
+    // red left.
+    let (a, b) = (corners(&h, -2.0, -2.0).0, corners(&h, -2.0, -2.0).1);
+    let (sack, acid) = (egui::Rect::from_two_pos(a, b), corners(&h, -1.0, 0.0));
+    let acid = egui::Rect::from_two_pos(acid.0, acid.1).shrink(6.0);
+    let image = h.render().expect("render");
+    let reds = |r: egui::Rect| {
+        let inside = |x: f32, y: f32| image.get_pixel(x as u32, y as u32).0;
+        let (w, h) = (r.width() as usize, r.height() as usize);
+        (0..w * h)
+            .map(|i| inside(r.left() + (i % w) as f32, r.top() + (i / w) as f32))
+            .filter(|[r, g, b, _]| *r > 60 && r / 2 > *g.max(b))
+            .count()
+    };
+    assert_eq!((reds(sack), reds(acid)), (0, 0));
+
+    h.state_mut().set_tool(Tool::Wall);
+    h.state_mut().walls.texture = stone.into();
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    h.run_steps(2);
+    pick_color(&mut h, tint::TINT, blue);
+    assert_eq!(h.state().walls.tint, rgb(blue));
+    shot(&mut h, "colour-5-wall-tool");
+    let (middle, _) = around_middle(&h, Vec2::new(-1.0, 0.0));
+    h.state_mut().doc.as_mut().unwrap().doc.lighting.enabled = false;
+    h.state_mut().viewport.zoom_by(5.0);
+    h.state_mut().viewport.camera.center = middle;
+    h.run_steps(3);
+    shot(&mut h, "colour-6-close");
 }

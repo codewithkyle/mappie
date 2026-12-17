@@ -18,8 +18,12 @@ use crate::polygon::Polygon;
 use crate::select::{ACCENT, Changed, Target};
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tint;
 use crate::tools::ToolState;
 use crate::viewport::View;
+
+const FLOOR_TINT: &str = "Floor tint";
+const WALL_TINT: &str = "Wall tint";
 
 const CUT: Color32 = Color32::from_rgb(255, 96, 80);
 
@@ -86,8 +90,10 @@ pub fn line_assets(lib: &AssetLibrary) -> LineAssets {
 pub struct RoomTool {
     pub tileset: AssetPath,
     pub wall: AssetPath,
-    /// The floor's tint.
-    pub tint: Color,
+    /// The floor's colour, if it's not to be the one it comes in.
+    pub tint: Option<Color>,
+    /// The same for the walls.
+    pub wall_tint: Option<Color>,
     /// Build walls too; without them the tool lays floor only.
     pub walls: bool,
     pub snap: bool,
@@ -102,7 +108,8 @@ impl Default for RoomTool {
         Self {
             tileset: AssetPath::new(),
             wall: AssetPath::new(),
-            tint: Color::WHITE,
+            tint: None,
+            wall_tint: None,
             walls: true,
             snap: true,
             tileset_query: String::new(),
@@ -168,23 +175,28 @@ impl RoomTool {
 
     /// Sets the next room to be as the one with the floor `t` on `level`
     /// is: without walls, if it has none.
-    pub fn match_to(&mut self, level: &Level, t: &Tiles) {
+    pub fn match_to(&mut self, level: &Level, t: &Tiles, assets: &AssetLibrary) {
         self.tileset = t.tileset.clone();
-        self.tint = t.color;
+        self.tint = tint::chosen(assets, &t.tileset, t.color);
         let wall = level.walls.iter().find(|w| Some(w.id) == t.wall);
         self.walls = wall.is_some();
         if let Some(wall) = wall {
             self.wall = wall.texture.clone();
+            self.wall_tint = tint::chosen(assets, &wall.texture, wall.color);
         }
     }
 
-    fn style(&self) -> RoomStyle {
+    fn style(&self, assets: &AssetLibrary) -> RoomStyle {
+        let or_own = |color: Option<Color>, path: &str| match color {
+            Some(c) => c,
+            None => tint::own(assets, path),
+        };
         RoomStyle {
             tileset: self.tileset.clone(),
-            color: self.tint,
+            color: or_own(self.tint, &self.tileset),
             wall: self.walls.then(|| WallStyle {
                 texture: self.wall.clone(),
-                color: Color::WHITE,
+                color: or_own(self.wall_tint, &self.wall),
             }),
         }
     }
@@ -227,12 +239,14 @@ impl RoomTool {
     }
 
     /// How rooms will be drawn.
-    pub fn options_ui(&mut self, ui: &mut egui::Ui) {
+    pub fn options_ui(&mut self, ui: &mut egui::Ui, assets: &AssetLibrary) {
         theme::section(ui, "Drawing");
         theme::form(ui, "room options", |ui| {
-            let label = ui.label("Tint").on_hover_text("Colours the floor");
-            theme::color_button(ui, &mut self.tint).labelled_by(label.id);
-            ui.end_row();
+            let (floor, wall) = (Some(FLOOR_TINT), Some(WALL_TINT));
+            tint::surface_row(ui, assets, &self.tileset, floor, &mut self.tint);
+            if self.walls {
+                tint::surface_row(ui, assets, &self.wall, wall, &mut self.wall_tint);
+            }
         });
         ui.checkbox(&mut self.walls, "Build walls").on_hover_text(
             "Build a wall around the room. Off lays floor only and leaves walls alone.",
@@ -249,18 +263,19 @@ impl RoomTool {
         view: &View,
         panning: bool,
         t: &mut Target,
+        assets: &AssetLibrary,
     ) -> Changed {
         let cut = ui.input(|i| i.modifiers.alt);
         let step = line::step(ui, self.snap, t.doc.grid.cell_size);
         let finished = self.shape.update(ui, response, view, panning, step);
         let color = if cut { CUT } else { ACCENT };
         self.shape.paint(ui, response, view, panning, step, color);
-        finished.map_or_else(Changed::default, |shape| self.build(t, &shape, cut))
+        finished.map_or_else(Changed::default, |shape| self.build(t, &shape, cut, assets))
     }
 
     /// Builds the room `shape`, or cuts it out if `cut`, and selects the
     /// floor that's left.
-    fn build(&self, t: &mut Target, shape: &[Vec2], cut: bool) -> Changed {
+    fn build(&self, t: &mut Target, shape: &[Vec2], cut: bool, assets: &AssetLibrary) -> Changed {
         let label = match (cut, self.walls) {
             (false, true) => "Add room",
             (false, false) => "Add floor",
@@ -271,7 +286,7 @@ impl RoomTool {
         let floors = if cut {
             rooms::cut(&mut b, shape, self.walls)
         } else {
-            rooms::add(&mut b, shape, &self.style())
+            rooms::add(&mut b, shape, &self.style(assets))
         };
         let edit = b.finish();
         *t.selection = floors.into_iter().collect();

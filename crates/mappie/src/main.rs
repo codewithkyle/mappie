@@ -38,6 +38,7 @@ mod smoke;
 mod terrain;
 mod theme;
 mod thumbs;
+mod tint;
 mod tools;
 #[cfg(test)]
 mod ui_tests;

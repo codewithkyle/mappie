@@ -266,15 +266,15 @@ impl App {
         let Some(e) = level.element(r) else { return };
         let tool = match &e {
             Element::Tiles(t) => {
-                self.room.match_to(level, t);
+                self.room.match_to(level, t, &self.assets);
                 Tool::Room
             }
             Element::Pattern(p) => {
-                self.patterns.match_to(p);
+                self.patterns.match_to(p, &self.assets);
                 Tool::Pattern
             }
             Element::Wall(w) => {
-                self.walls.match_to(w);
+                self.walls.match_to(w, &self.assets);
                 Tool::Wall
             }
             Element::Portal(p) => {

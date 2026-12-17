@@ -12,8 +12,6 @@ use mappie_doc::{
     Portal, Tiles, Transform, Wall,
 };
 
-use mappie_assets::RecolorRule;
-
 use crate::path_shadows;
 use crate::textures::{EDGE_SHADE, Eaves, TextureKind, WHITE, Wrap};
 
@@ -24,12 +22,12 @@ pub struct Vertex {
     pub uv: [f32; 2],
     /// Premultiplied tint.
     pub color: [f32; 4],
-    /// An object's custom color (sRGB, straight alpha); alpha 0 leaves the
-    /// texture's own colors.
+    /// For [`TextureKind::Recolored`], the custom color (sRGB, straight
+    /// alpha).
     pub recolor: [f32; 4],
-    /// Which pixels `recolor` replaces: `RecolorRule`'s min redness, min
-    /// saturation and red tolerance. For [`TextureKind::ShadedPath`], the
-    /// shade on it ([`path_shadows::on_art`]).
+    /// For [`TextureKind::ShadedPath`], the shade on it
+    /// ([`path_shadows::on_art`]); for a drop shadow, its smear
+    /// (`SceneMesh::smeared_shadow`).
     pub rule: [f32; 4],
     /// How it glows ([`mappie_doc::Glow`]): its colour (sRGB) and
     /// strength; a strength of 0 doesn't glow.
@@ -125,44 +123,31 @@ pub fn shadow_casters<'a>(
 
 /// Builds the level's geometry. `cell` is the map's cell size;
 /// `texture_size` gives the pixel size of a loaded texture, or `None` if
-/// it's missing. Custom colors use the default rule; see
-/// [`build_level_with`].
+/// it's missing.
 pub fn build_level(
     level: &Level,
     cell: f32,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
 ) -> SceneMesh {
-    build_level_with(level, cell, shadow, texture_size, |_| {
-        RecolorRule::default()
-    })
-}
-
-/// [`build_level`], with `recolor_rule` giving the custom-color rule of the
-/// pack each texture comes from.
-pub fn build_level_with(
-    level: &Level,
-    cell: f32,
-    shadow: &DropShadow,
-    texture_size: impl Fn(&str) -> Option<UVec2>,
-    recolor_rule: impl Fn(&str) -> RecolorRule,
-) -> SceneMesh {
     let (mut under, over) =
-        build_level_parts(level, cell, shadow, texture_size, |_| None, recolor_rule);
+        build_level_parts(level, cell, shadow, texture_size, |_| None, |_| false);
     under.append(over);
     under
 }
 
-/// [`build_level_with`] in two parts, to draw water between them: the
-/// floors and layers up to "Below Water", then the rest. `eaves` gives where
-/// a texture ends, if it's a roof's slope.
+/// [`build_level`] in two parts, to draw water between them: the floors and
+/// layers up to "Below Water", then the rest. `eaves` gives where a texture
+/// ends, if it's a roof's slope, and `recolors` whether a floor's or
+/// pattern's color goes where its art is red instead of tinting it
+/// ([`mappie_assets::AssetLibrary::recolors`]).
 pub fn build_level_parts(
     level: &Level,
     cell: f32,
     shadow: &DropShadow,
     texture_size: impl Fn(&str) -> Option<UVec2>,
     eaves: impl Fn(&str) -> Option<Eaves>,
-    recolor_rule: impl Fn(&str) -> RecolorRule,
+    recolors: impl Fn(&str) -> bool,
 ) -> (SceneMesh, SceneMesh) {
     let mut items: Vec<Item> = Vec::new();
     items.extend(level.patterns.iter().map(Item::Pattern));
@@ -178,7 +163,8 @@ pub fn build_level_parts(
     let mut under = SceneMesh::default();
     // Tiles are painted straight onto the ground, under every layer.
     for t in &level.tiles {
-        tiles(&mut under, t, size(&t.tileset), eaves(&t.tileset));
+        let look = Surface::of(t.color, recolors(&t.tileset));
+        tiles(&mut under, t, size(&t.tileset), eaves(&t.tileset), look);
     }
     let mut over = SceneMesh::default();
     let mut shades = path_shadows::stacks(level, cell).into_iter().peekable();
@@ -195,7 +181,10 @@ pub fn build_level_parts(
         }
         let first = mesh.vertices.len();
         match item {
-            Item::Pattern(p) => pattern(mesh, p, size(&p.texture), eaves(&p.texture)),
+            Item::Pattern(p) => {
+                let look = Surface::of(p.color, recolors(&p.texture));
+                pattern(mesh, p, size(&p.texture), eaves(&p.texture), look);
+            }
             Item::Path(p) => {
                 let shade = path_shadows::on_art(p, cell);
                 let kind = shade.map_or(TextureKind::Color, |_| TextureKind::ShadedPath);
@@ -231,14 +220,14 @@ pub fn build_level_parts(
             }
             Item::Object(o) => {
                 let half = size(&o.texture) * 0.5;
-                let kind = TextureKind::Color;
+                let kind = match o.custom_color {
+                    Some(_) => TextureKind::Recolored,
+                    None => TextureKind::Color,
+                };
                 mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
                 if let Some(c) = o.custom_color {
-                    let r = recolor_rule(&o.texture);
-                    let at = mesh.vertices.len() - 4;
-                    for v in &mut mesh.vertices[at..] {
+                    for v in &mut mesh.vertices[first..] {
                         v.recolor = c.to_f32();
-                        v.rule = [r.min_redness, r.min_saturation, r.red_tolerance, 0.0];
                     }
                 }
             }
@@ -513,7 +502,8 @@ impl Overhead {
         self.add(bottom, top, |mesh| {
             for (outer, holes) in nest(loops) {
                 let (one, zero) = (Vec2::ONE, Vec2::ZERO);
-                filled(mesh, WHITE, outer, &holes, one, zero, 0.0, COVERED);
+                let look = Surface::of(COVERED, false);
+                filled(mesh, WHITE, outer, &holes, one, zero, 0.0, look);
             }
         });
     }
@@ -675,7 +665,7 @@ pub fn build_cave(
             size(floor),
             Vec2::ZERO,
             0.0,
-            cave.ground_color,
+            Surface::of(cave.ground_color, false),
         );
     }
     let edges = cave_edges(cave, &loops, cell_size);
@@ -860,6 +850,34 @@ pub fn triangles(outer: &[Vec2], holes: &[&[Vec2]]) -> (Vec<Vec2>, Vec<u32>) {
     (points, tris)
 }
 
+/// How a floor or pattern shows its colour.
+#[derive(Clone, Copy)]
+struct Surface {
+    kind: TextureKind,
+    /// [`Vertex::color`] and [`Vertex::recolor`].
+    color: [f32; 4],
+    recolor: [f32; 4],
+}
+
+impl Surface {
+    /// `color` all over the art, or if it `recolors`, where it's red. Either
+    /// way its alpha fades all of it.
+    fn of(color: Color, recolors: bool) -> Self {
+        if !recolors {
+            return Self {
+                kind: TextureKind::Color,
+                color: premultiplied(color),
+                recolor: [0.0; 4],
+            };
+        }
+        Self {
+            kind: TextureKind::Recolored,
+            color: premultiplied(Color::rgba(255, 255, 255, color.a)),
+            recolor: Color::rgba(color.r, color.g, color.b, 255).to_f32(),
+        }
+    }
+}
+
 /// A polygon with holes filled with `texture`, one texel per world unit,
 /// laid from `origin` and turned by `rotation`: areas that share both line
 /// up, and moving them moves what's drawn in an area with it.
@@ -872,7 +890,7 @@ fn filled(
     tex_size: Vec2,
     origin: Vec2,
     rotation: f32,
-    tint: Color,
+    look: Surface,
 ) {
     if outer.len() < 3 {
         return;
@@ -881,13 +899,13 @@ fn filled(
     if tris.is_empty() {
         return;
     }
-    mesh.begin(TextureKind::Color, texture, Wrap::Repeat);
+    mesh.begin(look.kind, texture, Wrap::Repeat);
     let base = mesh.vertices.len() as u32;
-    let color = premultiplied(tint);
     mesh.vertices.extend(points.iter().map(|&pos| Vertex {
         pos: pos.into(),
         uv: (rotate(pos - origin, -rotation) / tex_size).into(),
-        color,
+        color: look.color,
+        recolor: look.recolor,
         ..Default::default()
     }));
     mesh.indices.extend(tris.iter().map(|&i| base + i));
@@ -906,14 +924,14 @@ fn laid(
     eaves: Option<Eaves>,
     origin: Vec2,
     rotation: f32,
-    tint: Color,
+    look: Surface,
 ) {
     match eaves {
         Some(eaves) => slope(
-            mesh, texture, outer, holes, tex_size, eaves, origin, rotation, tint,
+            mesh, texture, outer, holes, tex_size, eaves, origin, rotation, look,
         ),
         None => filled(
-            mesh, texture, outer, holes, tex_size, origin, rotation, tint,
+            mesh, texture, outer, holes, tex_size, origin, rotation, look,
         ),
     }
 }
@@ -937,7 +955,7 @@ fn slope(
     eaves: Eaves,
     origin: Vec2,
     rotation: f32,
-    tint: Color,
+    look: Surface,
 ) {
     if outer.len() < 3 {
         return;
@@ -953,8 +971,7 @@ fn slope(
     let (ridge, low) =
         (points.iter()).fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
     let step = (eaves.solid - SLOPE_OVERLAP).max(1.0);
-    let color = premultiplied(tint);
-    mesh.begin(TextureKind::Color, texture, Wrap::RepeatU);
+    mesh.begin(look.kind, texture, Wrap::RepeatU);
     let lowest = low - eaves.end;
     // As many as it takes to pass the top; far more than any map needs is
     // a shape with something wrong with it.
@@ -971,7 +988,8 @@ fn slope(
             mesh.vertices.extend(part.iter().map(|&p| Vertex {
                 pos: (origin + rotate(p, rotation)).into(),
                 uv: (Vec2::new(p.x, p.y - top) / tex_size).into(),
-                color,
+                color: look.color,
+                recolor: look.recolor,
                 ..Default::default()
             }));
             for i in 1..part.len() as u32 - 1 {
@@ -1426,19 +1444,19 @@ fn segment_intersection(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> 
 
 /// A tiled area. Simple tilesets repeat at one texel per unit from the
 /// area's origin, so areas that share an origin line up.
-fn tiles(mesh: &mut SceneMesh, t: &Tiles, tex_size: Vec2, eaves: Option<Eaves>) {
+fn tiles(mesh: &mut SceneMesh, t: &Tiles, tex_size: Vec2, eaves: Option<Eaves>, look: Surface) {
     if Tiles::is_smart(&t.tileset) {
         return;
     }
     let holes: Vec<&[Vec2]> = t.holes.iter().map(Vec::as_slice).collect();
     laid(
-        mesh, &t.tileset, &t.outline, &holes, tex_size, eaves, t.origin, t.rotation, t.color,
+        mesh, &t.tileset, &t.outline, &holes, tex_size, eaves, t.origin, t.rotation, look,
     );
 }
 
 /// A pattern's tiles are laid from its position and turned with it, so
 /// they move with the pattern.
-fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2, eaves: Option<Eaves>) {
+fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2, eaves: Option<Eaves>, look: Surface) {
     let t = &p.transform;
     laid(
         mesh,
@@ -1449,7 +1467,7 @@ fn pattern(mesh: &mut SceneMesh, p: &Pattern, tex_size: Vec2, eaves: Option<Eave
         eaves,
         t.position,
         t.rotation,
-        p.color,
+        look,
     );
 }
 
@@ -2278,6 +2296,42 @@ mod tests {
         assert_eq!(mesh.vertices[1].uv, [1.0, 0.0]);
     }
 
+    #[test]
+    fn a_patterns_colour_goes_where_red_art_is_red() {
+        let pattern = |texture: &str| Pattern {
+            glow: Default::default(),
+            id: 1,
+            transform: Transform::default(),
+            shape_rotation: 0.0,
+            points: vec![Vec2::ZERO, Vec2::new(99.0, 0.0), Vec2::new(0.0, 99.0)],
+            layer: 100,
+            color: Color::rgba(0, 0, 255, 51),
+            outline: false,
+            texture: texture.into(),
+        };
+        let level = Level {
+            patterns: vec![pattern("plain"), pattern("red")],
+            ..Default::default()
+        };
+        let (_, mesh) = build_level_parts(
+            &level,
+            256.0,
+            &NO_SHADOW,
+            |_| Some(UVec2::new(100, 100)),
+            |_| None,
+            |p| p == "red",
+        );
+        let [plain, red] = [0, 3].map(|i| mesh.vertices[i]);
+        assert_eq!(
+            (plain.color, plain.recolor),
+            ([0.0, 0.0, 0.2, 0.2], [0.0; 4])
+        );
+        // Not tinted too, but see-through all the same.
+        assert_eq!((red.color, red.recolor), ([0.2; 4], [0.0, 0.0, 1.0, 1.0]));
+        let kinds: Vec<_> = mesh.batches.iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, [TextureKind::Color, TextureKind::Recolored]);
+    }
+
     /// A roof 10 wide whose art is 100 high: solid to 80, its eaves ending
     /// at 90.
     fn roof(points: Vec<Vec2>, turn: f32) -> SceneMesh {
@@ -2310,7 +2364,7 @@ mod tests {
                     end: 90.0,
                 })
             },
-            |_| RecolorRule::default(),
+            |_| false,
         );
         mesh
     }

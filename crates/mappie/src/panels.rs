@@ -19,6 +19,7 @@ use crate::room::{Asset, file_name, picker, search_id};
 use crate::select::Changed;
 use crate::theme::{self, icon};
 use crate::thumbs::{Form, Thumbnails};
+use crate::tint;
 
 /// The tool rail's width and each tile in it, in points.
 pub const RAIL_WIDTH: f32 = 62.0;
@@ -519,12 +520,13 @@ impl App {
         }
         match self.tool {
             Tool::Select => self.select.options_ui(ui),
-            Tool::Room => self.room.options_ui(ui),
+            Tool::Room => self.room.options_ui(ui, &self.assets),
             Tool::Pattern => {
                 let Some(open) = &self.doc else { return };
-                self.patterns.options_ui(ui, &open.doc.levels[self.level]);
+                let level = &open.doc.levels[self.level];
+                self.patterns.options_ui(ui, level, &self.assets);
             }
-            Tool::Wall => self.walls.options_ui(ui),
+            Tool::Wall => self.walls.options_ui(ui, &self.assets),
             Tool::Path => {
                 let Some(open) = &self.doc else { return };
                 let level = &open.doc.levels[self.level];
@@ -535,7 +537,7 @@ impl App {
                 (Some(catalog), Some(open)) => {
                     let level = &open.doc.levels[self.level];
                     self.objects
-                        .options_ui(ui, catalog, &mut self.thumbs, level);
+                        .options_ui(ui, catalog, &self.assets, &mut self.thumbs, level);
                 }
                 _ => gathering(ui),
             },
@@ -680,6 +682,8 @@ impl App {
                     .or_else(|| inspector::roof_rows(ui, many, wall_height))
             }
         };
+        let tags_ready = self.catalog.is_some();
+        let colored = tint::rows(ui, &selected, &self.assets, tags_ready);
         // What's over what, among the same kind of thing on the same layer.
         let mut arranged = None;
         if selected.iter().any(|e| arrange::has_order(e.kind())) {
@@ -725,9 +729,10 @@ impl App {
                 .entry(texture.to_owned())
                 .or_insert_with(|| inspector::art_color(assets, texture))
         };
-        let glow_start = |e: &Element| inspector::glow_start(&art_color, e);
+        let recolors = |texture: &str| assets.recolors(texture);
+        let glow_start = |e: &Element| inspector::glow_start(&art_color, &recolors, e);
         let more = inspector::more_ui(ui, &selected, &open.doc.lighting, &glow_start);
-        let edited = turned.or(more).or(edited);
+        let edited = turned.or(more).or(colored).or(edited);
         let edited = match new_art {
             Some(art) => {
                 let mut heights = BTreeMap::new();
@@ -742,7 +747,7 @@ impl App {
                 let height = |texture: &str| heights.get(texture).copied().flatten();
                 let swapped = selected
                     .iter()
-                    .map(|e| inspector::with_art(e, &art, height))
+                    .map(|e| inspector::with_art(e, &art, height, |p| tint::own(assets, p)))
                     .collect();
                 Some((swapped, "Change artwork", false))
             }
