@@ -84,6 +84,16 @@ impl PathTool {
         self.line.is_drawing()
     }
 
+    /// Sets the next path to be as `p` is. Its points run the way it was
+    /// drawn already, so there's nothing to say whether it was flipped.
+    pub fn match_to(&mut self, p: &PathElement) {
+        self.texture = p.texture.clone();
+        self.width = Some(p.width);
+        self.layer = p.layer;
+        self.smooth = p.smoothness > 0.0;
+        self.shadow = p.shadow;
+    }
+
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, paths: &[Asset], thumbs: &mut Thumbnails) {
         let before = self.texture.clone();
         let height = ui.available_height();

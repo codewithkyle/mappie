@@ -6144,3 +6144,289 @@ fn a_real_model_furnishes_a_room() {
     h.run_steps(5);
     shot(&mut h, "real-more");
 }
+
+/// Every kind of thing, Alt+clicked with the Select tool, brings out the
+/// tool that makes it, set as it was made.
+#[test]
+fn alt_click_makes_more_of_whats_clicked() {
+    use crate::app::Tool;
+    use mappie_doc::edit::EditBuilder;
+    use mappie_doc::{Color, Height, RoofKind, Transform};
+
+    let Some(mut h) = levels_app() else { return };
+    wait_until(&mut h, |app| {
+        app.catalog.is_some() && app.door_catalog.is_some() && app.light_catalog.is_some()
+    });
+    let red = Color::rgba(200, 40, 30, 255);
+    let (middle, _) = around_middle(&h, Vec2::ZERO);
+    let at = |x: f32, y: f32| middle + Vec2::new(x, y) * 256.0;
+    let app = h.state_mut();
+    // Not the first of anything, which the tools would start with.
+    let last = |c: &Option<crate::objects::Catalog>| {
+        c.as_ref().unwrap().assets.last().unwrap().path.clone()
+    };
+    let object_art = last(&app.catalog);
+    let door_art = last(&app.door_catalog);
+    let light_art = last(&app.light_catalog);
+    let floor_art = app.tilesets.last().unwrap().path.clone();
+    let wall_art = app.wall_textures.last().unwrap().path.clone();
+    let path_art = app.path_textures.last().unwrap().path.clone();
+    let shadow = mappie_doc::PathShadow {
+        strength: 0.3,
+        ..Default::default()
+    };
+    app.edit(|t| {
+        let mut b = EditBuilder::new(t.doc, t.level, "Set out");
+        let style = mappie_doc::rooms::RoomStyle {
+            tileset: floor_art.clone(),
+            color: red,
+            wall: Some(mappie_doc::rooms::WallStyle {
+                texture: wall_art.clone(),
+                color: Color::WHITE,
+            }),
+        };
+        let square = |x: f32, y: f32| {
+            vec![
+                at(x, y),
+                at(x + 2.0, y),
+                at(x + 2.0, y + 2.0),
+                at(x, y + 2.0),
+            ]
+        };
+        mappie_doc::rooms::add(&mut b, &square(-5.0, -4.0), &style);
+        let wall = b.level().walls[0].clone();
+        // Against the way its wall runs.
+        let spot = mappie_doc::portals::find_spot(
+            b.level(),
+            at(-4.0, -4.0),
+            mappie_doc::portals::Search {
+                reach: 256.0,
+                radius: 64.0,
+                snap: None,
+                ignore: None,
+            },
+        )
+        .unwrap();
+        let mut door = mappie_doc::Portal {
+            id: 0,
+            transform: Transform::default(),
+            direction: None,
+            texture: door_art.clone(),
+            radius: 64.0,
+            closed: false,
+            wall: None,
+            kind: None,
+        };
+        spot.seat(&mut door, true);
+        assert_eq!(door.wall.unwrap().wall, wall.id);
+        b.add(Element::Portal(door));
+        let mut pattern = crate::patterns::pattern(&floor_art, 300, square(-1.0, -4.0)).unwrap();
+        pattern.color = red;
+        b.add(Element::Pattern(pattern));
+        b.add(Element::Path(mappie_doc::PathElement {
+            id: 0,
+            transform: Transform {
+                position: at(2.0, -3.0),
+                ..Default::default()
+            },
+            points: vec![Vec2::ZERO, Vec2::new(512.0, 0.0)],
+            closed: false,
+            smoothness: 0.0,
+            texture: path_art.clone(),
+            width: 77.0,
+            layer: 200,
+            fade_in: false,
+            fade_out: false,
+            grow: false,
+            shrink: false,
+            blocks: Blocks::None,
+            blocked_side: Default::default(),
+            height: Default::default(),
+            glow: None,
+            shadow: Some(shadow),
+        }));
+        b.add(Element::Light(mappie_doc::Light {
+            id: 0,
+            position: at(-4.0, 2.0),
+            rotation: 1.0,
+            // Further than the tool's slider goes.
+            range: 60.0,
+            intensity: 0.5,
+            color: red,
+            texture: light_art.clone(),
+            shadows: false,
+            height: None,
+        }));
+        b.add(Element::Roof(mappie_doc::Roof {
+            id: 0,
+            outline: square(2.0, 1.0),
+            holes: Vec::new(),
+            kind: RoofKind::Roof,
+            height: Height::Cells(1.5),
+        }));
+        let edit = b.finish();
+        t.commit(edit)
+    });
+    // Placed by the tool, so that its art is loaded before it's clicked.
+    key(&mut h, Modifiers::NONE, Key::O);
+    let tool = &mut h.state_mut().objects;
+    tool.chosen = Some(object_art.clone());
+    (tool.scale, tool.rotation, tool.mirror) = (1.5, 2.0, true);
+    (tool.layer, tool.shadow) = (200, false);
+    h.run_steps(2);
+    let (_, spot) = around_middle(&h, Vec2::new(0.0, 2.0));
+    click(&mut h, spot, Modifiers::NONE);
+    let object = current_level(&h).objects[0].clone();
+    let before = current_level(&h);
+    h.state_mut().objects = Default::default();
+
+    // What's clicked may not cover its middle.
+    let on_object = (0..400)
+        .map(|i| at(0.0, 2.0) + Vec2::new((i % 20) as f32 - 10.0, (i / 20) as f32 - 10.0) * 12.0)
+        .find(|&p| hits(&h, p).first().is_some_and(|r| r.kind == Kind::Object))
+        .expect("the object somewhere");
+    let pick = |h: &mut Harness<App>, p: Vec2, tool: Tool| {
+        h.state_mut().set_tool(Tool::Select);
+        h.run_steps(3);
+        let spot = h.state().viewport.last_view.unwrap().to_screen(p);
+        click(h, spot, Modifiers::ALT);
+        assert_eq!(h.state().tool, tool);
+        assert!(selection(h).is_empty(), "{tool:?}");
+        h.run_steps(2);
+    };
+
+    pick(&mut h, at(-4.2, -2.7), Tool::Room);
+    let room = &h.state().room;
+    assert_eq!((&room.tileset, &room.wall), (&floor_art, &wall_art));
+    assert_eq!((room.tint, room.walls), (red, true));
+    shot(&mut h, "more-1-room");
+
+    pick(&mut h, at(-5.0, -2.6), Tool::Wall);
+    assert_eq!(h.state().walls.texture, wall_art);
+
+    pick(&mut h, at(-4.0, -4.0), Tool::Door);
+    let doors = &h.state().doors;
+    assert_eq!(doors.chosen.as_ref(), Some(&door_art));
+    assert!(doors.flipped && !doors.closed);
+
+    pick(&mut h, at(0.0, -3.0), Tool::Pattern);
+    let patterns = &h.state().patterns;
+    assert_eq!((&patterns.tileset, patterns.layer), (&floor_art, 300));
+
+    pick(&mut h, at(3.0, -3.0), Tool::Path);
+    let paths = &h.state().paths;
+    assert_eq!((&paths.texture, paths.width), (&path_art, Some(77.0)));
+    assert_eq!((paths.layer, paths.smooth), (200, false));
+    assert_eq!(paths.shadow, Some(shadow));
+
+    pick(&mut h, at(-4.0, 2.0), Tool::Light);
+    let lights = &h.state().lights;
+    assert_eq!(lights.chosen.as_ref(), Some(&light_art));
+    assert_eq!((lights.range, lights.intensity), (60.0, 0.5));
+    assert_eq!((lights.color, lights.rotation), (red, 1.0));
+    assert!(!lights.shadows);
+
+    pick(&mut h, at(2.0, 2.1), Tool::Roof);
+    let roofs = &h.state().roofs;
+    assert_eq!(
+        (roofs.kind, roofs.height),
+        (RoofKind::Roof, Height::Cells(1.5))
+    );
+
+    pick(&mut h, on_object, Tool::Object);
+    shot(&mut h, "more-2-object");
+    // Nothing on the map changed, and the next one placed is just like it.
+    assert_eq!(current_level(&h).objects, before.objects);
+    assert_eq!(current_level(&h).walls, before.walls);
+    let (_, spot) = around_middle(&h, Vec2::new(0.0, 4.0));
+    click(&mut h, spot, Modifiers::NONE);
+    let mut more = current_level(&h).objects[1].clone();
+    (more.id, more.transform.position) = (object.id, object.transform.position);
+    assert_eq!(more, object);
+}
+
+/// With nothing that can be selected there, it's what is painted.
+#[test]
+fn alt_click_paints_more_of_whats_painted() {
+    use crate::app::Tool;
+    use mappie_doc::{Cave, Smoke, Water};
+
+    let Some(mut h) = levels_app() else { return };
+    let (middle, _) = around_middle(&h, Vec2::ZERO);
+    let at = |x: f32| middle + Vec2::new(x, 0.0) * 256.0;
+    let square = |x: f32| {
+        let half = 256.0;
+        [(-half, -half), (half, -half), (half, half), (-half, half)]
+            .map(|(dx, dy)| at(x) + Vec2::new(dx, dy))
+            .to_vec()
+    };
+    let app = h.state_mut();
+    let textures: Vec<_> = app.terrain_catalog.iter().flat_map(|c| &c.assets).collect();
+    let second = textures.get(1).map(|a| a.path.clone());
+    let grid = app.doc.as_ref().unwrap().doc.grid.clone();
+    app.edit(|t| {
+        let mut cave = Cave::new(&grid);
+        cave.area.fill(&[square(-4.0)], true, 256.0);
+        let mut water = Water::new(&grid);
+        // Over the edge of the cave, and under that of the smoke.
+        water.area.fill(&[square(-2.5), square(0.0)], true, 256.0);
+        let mut smoke = Smoke::new(&grid);
+        smoke.area.fill(&[square(1.5)], true, 256.0);
+        let mut ground = t.level().terrain.clone().unwrap();
+        ground.add_slot(second);
+        let slots = ground.slots.len();
+        let width = ground.size(&grid).x as usize;
+        for (i, sample) in ground.weights.chunks_mut(slots).enumerate() {
+            let x = (i % width) as f32 / ground.samples_per_cell as f32 * 256.0;
+            if x > at(3.0).x {
+                sample.fill(0);
+                sample[slots - 1] = 255;
+            }
+        }
+        let mut changed = t.set_painted(Some(cave), "Cave", false);
+        changed.merge(t.set_painted(Some(water), "Water", false));
+        changed.merge(t.set_painted(Some(smoke), "Smoke", false));
+        changed.merge(t.set_terrain(ground, "Ground", false));
+        changed
+    });
+    h.state_mut().water.mode = crate::water::Mode::Erase;
+    let state = h.state().doc.as_ref().unwrap().history.state();
+    let last = current_level(&h).terrain.unwrap().slots.len() - 1;
+    for (x, tool) in [
+        (-4.5, Tool::Cave),
+        (-3.1, Tool::Water),
+        (0.0, Tool::Water),
+        (0.8, Tool::Smoke),
+        (4.0, Tool::Terrain),
+    ] {
+        h.state_mut().set_tool(Tool::Select);
+        h.run_steps(3);
+        let spot = h.state().viewport.last_view.unwrap().to_screen(at(x));
+        click(&mut h, spot, Modifiers::ALT);
+        assert_eq!(h.state().tool, tool, "at {x}");
+    }
+    assert_eq!(h.state().terrain.slot, last);
+    assert_eq!(h.state().water.mode, crate::water::Mode::Paint);
+    let history = &h.state().doc.as_ref().unwrap().history;
+    assert_eq!(history.state(), state, "nothing was painted");
+}
+
+#[test]
+fn ctrl_click_selects_the_next_thing_down() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    let view = h.state().viewport.last_view.unwrap();
+    let level = current_level(&h);
+    let stacked = level.objects.iter().find_map(|o| {
+        let under = hits(&h, o.transform.position);
+        (under.len() >= 2).then_some((o.transform.position, under))
+    });
+    let (p, under) = stacked.expect("things on top of each other");
+    for i in 0..=under.len() {
+        click(&mut h, view.to_screen(p), Modifiers::COMMAND);
+        // Apart, so that they aren't double-clicks.
+        h.run_steps(20);
+        assert_eq!(selection(&h), [under[i % under.len()]]);
+    }
+}

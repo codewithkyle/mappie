@@ -10,6 +10,8 @@
 //!
 //! Doors and windows set in walls can be picked on their own; dragging one
 //! slides it along its wall, or onto another.
+//!
+//! Alt+clicking something asks the app for the tool that makes more of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -462,6 +464,14 @@ enum Shown {
     By(Similarity),
 }
 
+/// What was Alt+clicked, to make more of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MoreOf {
+    Element(ElementRef),
+    /// Nothing that can be selected, but maybe something painted here.
+    Ground(Vec2),
+}
+
 pub struct SelectTool {
     pub filter: Filter,
     /// Snap moved elements to the grid. Ctrl inverts it while dragging.
@@ -472,6 +482,10 @@ pub struct SelectTool {
     point: Option<Vertex>,
     /// What the pointer was last over, outlined to show what a click picks.
     pub(crate) hovered: Option<ElementRef>,
+    /// Set by an Alt+click, for the app to switch tools ([`App::make_more`]).
+    ///
+    /// [`App::make_more`]: crate::app::App::make_more
+    pub(crate) more_of: Option<MoreOf>,
 }
 
 impl Default for SelectTool {
@@ -483,6 +497,7 @@ impl Default for SelectTool {
             points: None,
             point: None,
             hovered: None,
+            more_of: None,
         }
     }
 }
@@ -503,6 +518,7 @@ impl ToolState for SelectTool {
         self.points = None;
         self.point = None;
         self.hovered = None;
+        self.more_of = None;
     }
 
     /// It places nothing of its own.
@@ -735,7 +751,10 @@ impl SelectTool {
         {
             let hits = hits_at(t, world(p));
             let edge = editing.and_then(|r| edge_at(t.level(), r, world(p), HANDLE_GRAB * wpp));
-            if let Some(r) = editing.filter(|r| edge.is_some() || hits.contains(r)) {
+            if wants_more(modifiers) {
+                let top = hits.first().copied();
+                self.more_of = Some(top.map_or(MoreOf::Ground(world(p)), MoreOf::Element));
+            } else if let Some(r) = editing.filter(|r| edge.is_some() || hits.contains(r)) {
                 // Clicks on the element being edited pick points, or add one.
                 self.point = vertex_at(t, p);
                 if self.point.is_none()
@@ -794,6 +813,8 @@ impl SelectTool {
                 Handle::Corner(_) => CursorIcon::ResizeNeSw,
                 Handle::Rotate => CursorIcon::Grab,
             });
+        } else if response.hovered() && !panning && wants_more(modifiers) {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
         // Overlay.
@@ -1476,8 +1497,14 @@ fn curve_of(e: &Element, edges: usize) -> Option<Vec<Vec2>> {
     (curve.len() == edges * PATH_SUBDIVISIONS + 1).then_some(curve)
 }
 
+/// Whether a click with these keys is for making more of what's clicked:
+/// Alt alone.
+fn wants_more(modifiers: Modifiers) -> bool {
+    modifiers.alt && !modifiers.shift && !modifiers.command
+}
+
 /// A click without dragging: select the top element under the pointer.
-/// Shift toggles it in the selection; Alt picks the next one down each
+/// Shift toggles it in the selection; Ctrl picks the next one down each
 /// click, to reach things buried under others.
 fn click(t: &mut Target, hits: &[ElementRef], modifiers: Modifiers) {
     let Some(&top) = hits.first() else {
@@ -1492,7 +1519,7 @@ fn click(t: &mut Target, hits: &[ElementRef], modifiers: Modifiers) {
         }
         return;
     }
-    let pick = if modifiers.alt {
+    let pick = if modifiers.command {
         let current = match t.selection.iter().collect::<Vec<_>>().as_slice() {
             [only] => hits.iter().position(|r| r == *only),
             _ => None,

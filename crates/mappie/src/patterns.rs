@@ -89,6 +89,12 @@ impl PatternTool {
         }
     }
 
+    /// Sets the next pattern to be as `p` is.
+    pub fn match_to(&mut self, p: &Pattern) {
+        self.tileset = p.texture.clone();
+        self.layer = p.layer;
+    }
+
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, offered: &[Asset], thumbs: &mut Thumbnails) {
         let height = ui.available_height();
         picker(

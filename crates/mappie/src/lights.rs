@@ -110,12 +110,18 @@ impl LightTool {
             ui.label("Range");
             ui.add(
                 egui::Slider::new(&mut self.range, MIN_RANGE..=MAX_RANGE)
+                    // One picked up from the map can be past the ends.
+                    .clamping(egui::SliderClamping::Edits)
                     .logarithmic(true)
                     .max_decimals(1),
             );
             ui.end_row();
             ui.label("Intensity");
-            ui.add(egui::Slider::new(&mut self.intensity, 0.0..=3.0).max_decimals(2));
+            ui.add(
+                egui::Slider::new(&mut self.intensity, 0.0..=3.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .max_decimals(2),
+            );
             ui.end_row();
             ui.label("Color");
             let c = self.color;
@@ -335,9 +341,13 @@ impl LightTool {
         let Some(id) = light_at(t, p, reach) else {
             return;
         };
-        let Some(l) = t.level().lights.iter().find(|l| l.id == id) else {
-            return;
-        };
+        if let Some(l) = t.level().lights.iter().find(|l| l.id == id) {
+            self.match_to(l);
+        }
+    }
+
+    /// Sets the next light to be as `l` is.
+    pub fn match_to(&mut self, l: &Light) {
         self.chosen = Some(l.texture.clone());
         self.range = l.range;
         self.intensity = l.intensity;

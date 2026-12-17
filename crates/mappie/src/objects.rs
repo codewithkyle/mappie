@@ -426,6 +426,18 @@ impl ObjectTool {
         self.stroke.is_some()
     }
 
+    /// Sets the next object to be as `o` is, before any random variation.
+    pub fn match_to(&mut self, o: &Object) {
+        self.chosen = Some(o.texture.clone());
+        self.scale = o.transform.scale.x.abs();
+        self.rotation = o.transform.rotation.rem_euclid(std::f32::consts::TAU);
+        self.mirror = o.mirror;
+        self.layer = o.layer;
+        self.shadow = o.shadow;
+        self.in_water = o.in_water;
+        self.browser.reveal();
+    }
+
     /// The objects to choose from.
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, catalog: &Catalog, thumbs: &mut Thumbnails) {
         self.browser.ui(ui, catalog, thumbs, &mut self.chosen);
@@ -444,6 +456,8 @@ impl ObjectTool {
             ui.label("Scale");
             ui.add(
                 egui::Slider::new(&mut self.scale, 0.1..=8.0)
+                    // One picked up from the map can be past the ends.
+                    .clamping(egui::SliderClamping::Edits)
                     .logarithmic(true)
                     .max_decimals(2),
             );

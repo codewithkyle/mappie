@@ -207,6 +207,12 @@ impl RoofTool {
         self.shape.is_busy()
     }
 
+    /// Sets the next roof or opening to be as `r` is.
+    pub fn match_to(&mut self, r: &Roof) {
+        self.kind = r.kind;
+        self.height = r.height;
+    }
+
     pub fn options_ui(&mut self, ui: &mut egui::Ui, wall_height: f32, level: &Level) {
         theme::section(ui, "Drawing");
         theme::form(ui, "roof options", |ui| {

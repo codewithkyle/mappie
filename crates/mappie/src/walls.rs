@@ -76,6 +76,11 @@ impl WallTool {
         }
     }
 
+    /// Sets the next wall to be as `w` is.
+    pub fn match_to(&mut self, w: &Wall) {
+        self.texture = w.texture.clone();
+    }
+
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, walls: &[Asset], thumbs: &mut Thumbnails) {
         let height = ui.available_height();
         picker(

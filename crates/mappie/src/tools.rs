@@ -12,9 +12,12 @@
 //! column, in its options, and its hint (`match self.tool` in `app.rs` and
 //! `panels.rs`).
 
+use glam::Vec2;
 use mappie_assets::AssetLibrary;
+use mappie_doc::edit::{Element, ElementRef};
 
 use crate::app::App;
+use crate::select::MoreOf;
 use crate::theme::icon;
 
 /// Declares [`Tool`] and [`Tool::ALL`] together, so there's no listing one
@@ -246,6 +249,97 @@ impl App {
             state.cancel_drawing();
             state.forget_level();
         }
+    }
+
+    /// Switches to the tool that makes more of what was Alt+clicked with the
+    /// Select tool, set as that was made.
+    pub(crate) fn make_more(&mut self, of: MoreOf) {
+        match of {
+            MoreOf::Element(r) => self.make_more_like(r),
+            MoreOf::Ground(p) => self.paint_more(p),
+        }
+    }
+
+    fn make_more_like(&mut self, r: ElementRef) {
+        let Some(open) = &mut self.doc else { return };
+        let level = &open.doc.levels[self.level];
+        let Some(e) = level.element(r) else { return };
+        let tool = match &e {
+            Element::Tiles(t) => {
+                self.room.match_to(level, t);
+                Tool::Room
+            }
+            Element::Pattern(p) => {
+                self.patterns.match_to(p);
+                Tool::Pattern
+            }
+            Element::Wall(w) => {
+                self.walls.match_to(w);
+                Tool::Wall
+            }
+            Element::Portal(p) => {
+                self.doors.match_to(level, p);
+                Tool::Door
+            }
+            Element::Path(p) => {
+                self.paths.match_to(p);
+                Tool::Path
+            }
+            Element::Object(o) => {
+                self.objects.match_to(o);
+                Tool::Object
+            }
+            Element::Light(l) => {
+                self.lights.match_to(l);
+                Tool::Light
+            }
+            Element::Roof(r) => {
+                self.roofs.match_to(r);
+                Tool::Roof
+            }
+        };
+        // Properties is then only about what's made next.
+        open.selection.clear();
+        self.set_tool(tool);
+    }
+
+    /// The same for what's painted at `p`, topmost first. All but terrain
+    /// have one look for the whole level, which their tools show already.
+    fn paint_more(&mut self, p: Vec2) {
+        let Some(open) = &mut self.doc else { return };
+        let level = &open.doc.levels[self.level];
+        let cell = open.doc.grid.cell_size;
+        let tool = if level
+            .smoke
+            .as_ref()
+            .is_some_and(|s| s.area.contains(p, cell))
+        {
+            self.smoke.mode = crate::smoke::Mode::Paint;
+            Tool::Smoke
+        } else if level
+            .water
+            .as_ref()
+            .is_some_and(|w| w.area.contains(p, cell))
+        {
+            self.water.mode = crate::water::Mode::Paint;
+            Tool::Water
+        } else if level
+            .cave
+            .as_ref()
+            .is_some_and(|c| c.area.contains(p, cell))
+        {
+            self.caves.mode = crate::caves::Mode::Paint;
+            Tool::Cave
+        } else {
+            let terrain = level.terrain.as_ref().filter(|t| t.enabled);
+            let Some(slot) = terrain.and_then(|t| t.strongest_slot(&open.doc.grid, p)) else {
+                return;
+            };
+            self.terrain.match_to(slot);
+            Tool::Terrain
+        };
+        open.selection.clear();
+        self.set_tool(tool);
     }
 
     /// Tells every tool the asset packs changed.

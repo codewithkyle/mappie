@@ -1407,6 +1407,9 @@ impl eframe::App for App {
             self.set_tool(Tool::Select);
         }
         self.refresh(changed);
+        if let Some(of) = self.select.more_of.take() {
+            self.make_more(of);
+        }
         self.confirm_dialog(&ctx);
         self.new_map_dialog(&ctx);
         self.resize_dialog(&ctx);

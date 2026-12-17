@@ -10,7 +10,7 @@ use mappie_assets::AssetLibrary;
 use mappie_doc::AssetPath;
 use mappie_doc::edit::EditBuilder;
 use mappie_doc::rooms::{self, RoomStyle, WallStyle};
-use mappie_doc::{Color, Level};
+use mappie_doc::{Color, Level, Tiles};
 
 use crate::browser::{self, ROW};
 use crate::line;
@@ -86,6 +86,8 @@ pub fn line_assets(lib: &AssetLibrary) -> LineAssets {
 pub struct RoomTool {
     pub tileset: AssetPath,
     pub wall: AssetPath,
+    /// The floor's tint.
+    pub tint: Color,
     /// Build walls too; without them the tool lays floor only.
     pub walls: bool,
     pub snap: bool,
@@ -100,6 +102,7 @@ impl Default for RoomTool {
         Self {
             tileset: AssetPath::new(),
             wall: AssetPath::new(),
+            tint: Color::WHITE,
             walls: true,
             snap: true,
             tileset_query: String::new(),
@@ -163,10 +166,22 @@ impl RoomTool {
         }
     }
 
+    /// Sets the next room to be as the one with the floor `t` on `level`
+    /// is: without walls, if it has none.
+    pub fn match_to(&mut self, level: &Level, t: &Tiles) {
+        self.tileset = t.tileset.clone();
+        self.tint = t.color;
+        let wall = level.walls.iter().find(|w| Some(w.id) == t.wall);
+        self.walls = wall.is_some();
+        if let Some(wall) = wall {
+            self.wall = wall.texture.clone();
+        }
+    }
+
     fn style(&self) -> RoomStyle {
         RoomStyle {
             tileset: self.tileset.clone(),
-            color: Color::WHITE,
+            color: self.tint,
             wall: self.walls.then(|| WallStyle {
                 texture: self.wall.clone(),
                 color: Color::WHITE,
@@ -214,6 +229,11 @@ impl RoomTool {
     /// How rooms will be drawn.
     pub fn options_ui(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "Drawing");
+        theme::form(ui, "room options", |ui| {
+            let label = ui.label("Tint").on_hover_text("Colours the floor");
+            theme::color_button(ui, &mut self.tint).labelled_by(label.id);
+            ui.end_row();
+        });
         ui.checkbox(&mut self.walls, "Build walls").on_hover_text(
             "Build a wall around the room. Off lays floor only and leaves walls alone.",
         );

@@ -1593,8 +1593,8 @@ impl App {
                  Esc deselect"
             }
             Tool::Select => {
-                "Click to select  ·  Drag empty map to box-select  ·  Double-click a room to edit \
-                 its points  ·  F1 for all shortcuts"
+                "Click to select  ·  Drag empty map to box-select  ·  Alt+click to make more of \
+                 something  ·  Double-click a room to edit its points  ·  F1 for all shortcuts"
             }
             Tool::Room if self.room.is_busy() => {
                 "Click the next corner  ·  Finish on the first corner, double-click or Enter  ·  \

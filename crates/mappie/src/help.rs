@@ -78,7 +78,8 @@ const COLUMNS: [&[Group]; 3] = [
             &[
                 ("Click", "Select"),
                 ("Shift+click", "Add or remove from selection"),
-                ("Alt+click", "Select the next thing down"),
+                ("Ctrl+click", "Select the next thing down"),
+                ("Alt+click", "Make more of it: its tool, set the same"),
                 ("Drag empty map", "Box-select (Shift adds)"),
                 ("Drag", "Move (Ctrl toggles snapping)"),
                 ("Alt+drag", "Move a copy"),

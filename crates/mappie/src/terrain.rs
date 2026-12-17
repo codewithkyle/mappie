@@ -516,15 +516,16 @@ impl TerrainTool {
 
     /// Paints with the texture that's strongest at `p` from now on.
     fn pick_up(&mut self, t: &Target, p: Vec2) {
-        let found = t
-            .level()
-            .terrain
-            .as_ref()
-            .and_then(|x| x.strongest_slot(&t.doc.grid, p));
-        if let Some(slot) = found {
-            self.choose(slot);
-            self.browser.reveal();
+        let terrain = t.level().terrain.as_ref();
+        if let Some(slot) = terrain.and_then(|x| x.strongest_slot(&t.doc.grid, p)) {
+            self.match_to(slot);
         }
+    }
+
+    /// Paints with the texture in `slot` from now on.
+    pub fn match_to(&mut self, slot: usize) {
+        self.choose(slot);
+        self.browser.reveal();
     }
 }
 

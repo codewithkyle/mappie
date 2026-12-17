@@ -5,7 +5,7 @@ use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{EditBuilder, Element, Kind};
 use mappie_doc::portals::{self, Search, Spot};
-use mappie_doc::{AssetPath, Portal, Transform};
+use mappie_doc::{AssetPath, Level, Portal, Transform};
 
 use crate::objects::{AssetBrowser, Catalog};
 use crate::pick::{self, Filter, Sprites};
@@ -221,12 +221,16 @@ impl DoorTool {
         }
         let level = t.level();
         let hit = pick::hits(level, doors, t.doc.grid.cell_size, sprites, p, slop * 4.0);
-        let Some(Element::Portal(door)) = hit.first().and_then(|&r| level.element(r)) else {
-            return;
-        };
-        self.flipped = portals::is_flipped(level, &door);
+        if let Some(Element::Portal(door)) = hit.first().and_then(|&r| level.element(r)) {
+            self.match_to(level, &door);
+        }
+    }
+
+    /// Sets the next one to be as `door` on `level` is.
+    pub fn match_to(&mut self, level: &Level, door: &Portal) {
+        self.flipped = portals::is_flipped(level, door);
         self.closed = door.closed;
-        self.chosen = Some(door.texture);
+        self.chosen = Some(door.texture.clone());
         self.browser.reveal();
     }
 }
