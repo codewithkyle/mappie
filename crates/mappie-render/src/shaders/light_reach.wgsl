@@ -36,6 +36,13 @@ struct Light {
 /// above: walls and pillars are lit on top, so rays start where they leave
 /// the occluder they're in.
 const MAX_SKIP: f32 = 64.0;
+/// How far, in texels, a ray from the top of a wall has to be from any wall
+/// before it counts what's in its way. The edge of a wall's art is rough,
+/// and bumps on it would streak the top with their shadows.
+const CLEAR: f32 = 2.5;
+/// How far across walls light gets before it starts to fade, to nothing at
+/// `MAX_SKIP`: stopping all at once would show as a jagged edge.
+const FADE: f32 = 16.0;
 const MAX_STEPS: i32 = 256;
 
 /// The light's texture, which spans its whole range.
@@ -105,11 +112,22 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, height: f32, max_skip: f32) -> f32
         return 0.0;
     }
     var t = 0.0;
-    while blocked(p + dir * t) {
+    // Up to the light, as it may be in the same wall.
+    while t < dist && blocked(p + dir * t) {
         t += 1.0;
         if t > max_skip {
             return 0.0;
         }
+    }
+    var across = 1.0;
+    if t > 0.0 && max_skip >= MAX_SKIP {
+        while t < min(max_skip, dist) && sdf_at(p + dir * t) < CLEAR {
+            t += 1.0;
+        }
+        if t < dist && blocked(p + dir * t) {
+            return 0.0;
+        }
+        across = 1.0 - smoothstep(FADE, MAX_SKIP, min(t, dist));
     }
     // A light inside an occluder (a torch on a wall) shines out of it, from
     // a little clear of its face: right at the face, where in a texel the
@@ -160,7 +178,7 @@ fn visibility(p: vec2<f32>, light: vec2<f32>, height: f32, max_skip: f32) -> f32
         }
         t += clamp(d, 0.75, 32.0);
     }
-    return min(vis, past_one_way);
+    return min(vis, past_one_way) * across;
 }
 
 fn covered_at(p: vec2<f32>) -> bool {
