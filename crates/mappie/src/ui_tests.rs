@@ -858,6 +858,87 @@ fn room_tool_joins_and_cuts_rooms() {
 }
 
 #[test]
+fn several_tags_can_be_ticked_at_once() {
+    let Some(mut h) = harness() else {
+        return;
+    };
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    let shown = |h: &mut Harness<App>| {
+        let app = h.state_mut();
+        let catalog = app.catalog.as_ref().unwrap();
+        app.objects.browser.matches(catalog).to_vec()
+    };
+    let everything = shown(&mut h);
+    let (tags, label) = {
+        let catalog = h.state().catalog.as_ref().unwrap();
+        assert!(catalog.tags.len() > 2, "{}", catalog.tags.len());
+        let label = |t: usize| format!("{} ({})", catalog.tags[t].0, catalog.tags[t].1.len());
+        (catalog.tags.clone(), [label(0), label(1)])
+    };
+
+    // Ticking two tags shows what's in either, and the list stays open.
+    h.get_by_value("Any tag").click();
+    h.run_steps(2);
+    h.get_by_label(&label[0]).click();
+    h.run_steps(2);
+    h.get_by_label(&label[1]).click();
+    h.run_steps(2);
+    assert_eq!(
+        h.state()
+            .objects
+            .browser
+            .ticked_tags()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let mut either: Vec<u32> = tags[0].1.iter().chain(&tags[1].1).copied().collect();
+    either.sort_unstable();
+    either.dedup();
+    assert_eq!(shown(&mut h), either);
+    assert!(either.len() < everything.len());
+    shot(&mut h, "tags-ticked");
+
+    // Finding tags by name, then ticking all of them.
+    h.get_by_label("Uncheck all").click();
+    h.run_steps(2);
+    assert!(h.state().objects.browser.ticked_tags().is_empty());
+    assert_eq!(shown(&mut h), everything);
+    let word = tags[0].0.split_whitespace().next().unwrap().to_lowercase();
+    // The tag finder is the box after the search.
+    h.get_all_by_role(Role::TextInput).nth(1).unwrap().click();
+    h.run_steps(1);
+    h.get_all_by_role(Role::TextInput)
+        .nth(1)
+        .unwrap()
+        .type_text(&word);
+    h.run_steps(2);
+    h.get_by_label("Check all shown").click();
+    h.run_steps(2);
+    let named: Vec<usize> = (0..tags.len())
+        .filter(|&t| tags[t].0.to_lowercase().contains(&word))
+        .collect();
+    assert_eq!(
+        h.state()
+            .objects
+            .browser
+            .ticked_tags()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        named
+    );
+
+    // Uncheck all clears the filter.
+    h.get_by_label("Uncheck all").click();
+    h.run_steps(2);
+    assert!(h.state().objects.browser.ticked_tags().is_empty());
+    assert_eq!(shown(&mut h), everything);
+}
+
+#[test]
 fn object_tool_finds_and_places() {
     let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
         return;

@@ -2,7 +2,7 @@
 //! place it or drag to scatter it. Search matches names, folders, packs and
 //! tags.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use eframe::egui::{self, CursorIcon, Key, Modifiers, PointerButton, Pos2};
 use glam::Vec2;
@@ -49,7 +49,7 @@ pub struct Catalog {
     pub assets: Vec<ObjectAsset>,
     pack_names: Vec<String>,
     /// Tag names and the assets (indices) they hold.
-    tags: Vec<(String, Vec<u32>)>,
+    pub tags: Vec<(String, Vec<u32>)>,
 }
 
 impl Catalog {
@@ -154,17 +154,23 @@ impl Catalog {
         }
     }
 
-    /// Assets with every word of `query`, in tag `tag` if given.
-    fn search(&self, query: &str, tag: Option<usize>) -> Vec<u32> {
+    /// Assets with every word of `query`, in any of `tags` if some are
+    /// ticked.
+    fn search(&self, query: &str, tags: &BTreeSet<usize>) -> Vec<u32> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let matches = |&i: &u32| {
-            let hay = &self.assets[i as usize].hay;
-            words.iter().all(|w| hay.contains(w.as_str()))
-        };
-        match tag.and_then(|t| self.tags.get(t)) {
-            Some((_, held)) => held.iter().copied().filter(matches).collect(),
-            None => (0..self.assets.len() as u32).filter(matches).collect(),
+        let mut wanted = vec![tags.is_empty(); self.assets.len()];
+        for (_, held) in tags.iter().filter_map(|&t| self.tags.get(t)) {
+            for &i in held {
+                wanted[i as usize] = true;
+            }
         }
+        (0..self.assets.len() as u32)
+            .filter(|&i| wanted[i as usize])
+            .filter(|&i| {
+                let hay = &self.assets[i as usize].hay;
+                words.iter().all(|w| hay.contains(w.as_str()))
+            })
+            .collect()
     }
 }
 
@@ -177,10 +183,13 @@ pub struct AssetBrowser {
     /// Up close, say how many map cells an asset covers.
     measure: bool,
     query: String,
-    tag: Option<usize>,
+    /// Ticked tags; assets in any of them are shown.
+    tags: BTreeSet<usize>,
+    /// Narrows the list of tags to tick.
+    tag_query: String,
     /// Search results and what they were for.
     matches: Vec<u32>,
-    searched: Option<(String, Option<usize>)>,
+    searched: Option<(String, BTreeSet<usize>)>,
     /// The results just changed, so show them from the top.
     fresh: bool,
     /// Scroll to the chosen asset next frame.
@@ -195,7 +204,8 @@ impl AssetBrowser {
             form: Form::Thumb,
             measure: false,
             query: String::new(),
-            tag: None,
+            tags: BTreeSet::new(),
+            tag_query: String::new(),
             matches: Vec::new(),
             searched: None,
             fresh: false,
@@ -220,11 +230,16 @@ impl AssetBrowser {
         self.query = query.to_owned();
     }
 
+    #[cfg(test)]
+    pub fn ticked_tags(&self) -> &BTreeSet<usize> {
+        &self.tags
+    }
+
     /// The catalog was replaced, so results and tags don't mean what they did.
     pub fn forget_results(&mut self) {
         self.matches.clear();
         self.searched = None;
-        self.tag = None;
+        self.tags.clear();
     }
 
     /// Shows the chosen asset next frame, even if the search hides it.
@@ -234,9 +249,13 @@ impl AssetBrowser {
 
     /// Search results, as indices into the catalog.
     pub fn matches(&mut self, catalog: &Catalog) -> &[u32] {
-        let key = (self.query.clone(), self.tag);
-        if self.searched.as_ref() != Some(&key) {
-            self.matches = catalog.search(&self.query, self.tag);
+        if self
+            .searched
+            .as_ref()
+            .is_none_or(|(q, t)| *q != self.query || *t != self.tags)
+        {
+            let key = (self.query.clone(), self.tags.clone());
+            self.matches = catalog.search(&self.query, &self.tags);
             self.searched = Some(key);
             self.fresh = true;
         }
@@ -258,22 +277,7 @@ impl AssetBrowser {
                 ))
                 .desired_width(f32::INFINITY),
         );
-        let tag_name = |t: Option<usize>| {
-            t.and_then(|t| catalog.tags.get(t))
-                .map_or("Any tag".to_owned(), |(name, held)| {
-                    format!("{name} ({})", held.len())
-                })
-        };
-        egui::ComboBox::from_id_salt((self.id, "tag"))
-            .width(ui.available_width())
-            .selected_text(tag_name(self.tag))
-            .height(400.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.tag, None, "Any tag");
-                for t in 0..catalog.tags.len() {
-                    ui.selectable_value(&mut self.tag, Some(t), tag_name(Some(t)));
-                }
-            });
+        self.tag_picker(ui, catalog);
         // Show what was picked up off the map, even if the search hides it.
         if self.reveal
             && let Some(path) = chosen.clone()
@@ -283,7 +287,7 @@ impl AssetBrowser {
                 .any(|&i| catalog.assets[i as usize].path == path)
         {
             self.query.clear();
-            self.tag = None;
+            self.tags.clear();
         }
         let count = self.matches(catalog).len();
         ui.weak(match count {
@@ -291,6 +295,89 @@ impl AssetBrowser {
             n => format!("{n} {}s", self.noun),
         });
         self.grid(ui, catalog, thumbs, chosen);
+    }
+
+    /// A drop-down of tags to tick; assets in any ticked tag are shown.
+    fn tag_picker(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
+        let name = |t: usize| catalog.tags.get(t).map_or("", |(name, _)| name.as_str());
+        let mut ticked = self.tags.iter().map(|&t| name(t));
+        let shown = match (ticked.next(), self.tags.len()) {
+            (None, _) => "Any tag".to_owned(),
+            (Some(first), 1) => first.to_owned(),
+            (Some(first), n) => format!("{first} + {} more", n - 1),
+        };
+        let response = egui::ComboBox::from_id_salt((self.id, "tag"))
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(shown)
+            .height(440.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.tag_query)
+                        .hint_text(format!("{} Find tags", icon::MAGNIFYING_GLASS))
+                        .desired_width(f32::INFINITY),
+                );
+                let words: Vec<String> = self
+                    .tag_query
+                    .split_whitespace()
+                    .map(str::to_lowercase)
+                    .collect();
+                let listed: Vec<usize> = (0..catalog.tags.len())
+                    .filter(|&t| {
+                        let name = name(t).to_lowercase();
+                        words.iter().all(|w| name.contains(w.as_str()))
+                    })
+                    .collect();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.tags.is_empty(), egui::Button::new("Uncheck all"))
+                        .clicked()
+                    {
+                        self.tags.clear();
+                    }
+                    if !words.is_empty()
+                        && ui
+                            .add_enabled(!listed.is_empty(), egui::Button::new("Check all shown"))
+                            .clicked()
+                    {
+                        self.tags.extend(&listed);
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt((self.id, "tags"))
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        if listed.is_empty() {
+                            ui.weak("No tags match.");
+                        }
+                        for t in listed {
+                            let held = catalog.tags[t].1.len();
+                            let mut on = self.tags.contains(&t);
+                            if ui
+                                .checkbox(&mut on, format!("{} ({held})", name(t)))
+                                .changed()
+                            {
+                                if on {
+                                    self.tags.insert(t);
+                                } else {
+                                    self.tags.remove(&t);
+                                }
+                            }
+                        }
+                    });
+            })
+            .response;
+        if self.tags.len() > 1 {
+            response.on_hover_text(
+                self.tags
+                    .iter()
+                    .map(|&t| name(t))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
     }
 
     /// The search results as a grid of thumbnails; clicking one chooses it.
@@ -1116,10 +1203,34 @@ mod tests {
             pack_names: vec!["Built-in".into()],
             tags: vec![("Barrel".into(), vec![0, 1])],
         };
-        assert_eq!(catalog.search("wood", None), [0, 2]);
-        assert_eq!(catalog.search("WOOD barrel", None), [0]);
-        assert_eq!(catalog.search("", Some(0)), [0, 1]);
-        assert_eq!(catalog.search("furniture", Some(0)), [] as [u32; 0]);
-        assert_eq!(catalog.search("built-in barrel", None), [0, 1]);
+        let any = BTreeSet::new();
+        let barrel = BTreeSet::from([0]);
+        assert_eq!(catalog.search("wood", &any), [0, 2]);
+        assert_eq!(catalog.search("WOOD barrel", &any), [0]);
+        assert_eq!(catalog.search("", &barrel), [0, 1]);
+        assert_eq!(catalog.search("furniture", &barrel), [] as [u32; 0]);
+        assert_eq!(catalog.search("built-in barrel", &any), [0, 1]);
+    }
+
+    #[test]
+    fn ticking_several_tags_shows_whats_in_any_of_them() {
+        let catalog = Catalog {
+            assets: vec![
+                asset("Pot", "Kitchen", "Kitchen Cookware"),
+                asset("Knife", "Kitchen", "Kitchen Utensils"),
+                asset("Bed", "Bedroom", "Bedroom"),
+                asset("Spoon", "Kitchen", "Kitchen Utensils Kitchen Cookware"),
+            ],
+            pack_names: vec!["Built-in".into()],
+            tags: vec![
+                ("Bedroom".into(), vec![2]),
+                ("Kitchen Cookware".into(), vec![0, 3]),
+                ("Kitchen Utensils".into(), vec![1, 3]),
+            ],
+        };
+        let kitchen = BTreeSet::from([1, 2]);
+        assert_eq!(catalog.search("", &kitchen), [0, 1, 3]);
+        assert_eq!(catalog.search("o", &kitchen), [0, 3]);
+        assert_eq!(catalog.search("", &BTreeSet::from([0, 2])), [1, 2, 3]);
     }
 }
