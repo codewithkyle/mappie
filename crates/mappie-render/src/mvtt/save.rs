@@ -7,7 +7,7 @@ use image::RgbaImage;
 use mappie_assets::AssetLibrary;
 use mappie_doc::mvtt::{
     self, Art, Blockers, File, Glow, Grid, LevelInfo, Light, Lighting, Line, Look, Lut, Map,
-    Opening, OpeningArt, Patch, Picture, Side, Sky, Smoke, Stops, Sun, TexelFormat, Texels, Water,
+    Opening, OpeningArt, Patch, Picture, Side, Sky, Smoke, Stops, Sun, Texels, Water,
 };
 use mappie_doc::{
     BlockedSide, Blocks, Document, ElementId, Level, Portal, PortalKind, Transform, roofs,
@@ -21,11 +21,14 @@ use crate::lighting::{COOKIE_SIZE, LightGrid, MASK_FORMAT};
 use crate::mesh::{self, HeightClasses, SceneMesh, WALL_LAYER};
 use crate::standing::NOWHERE;
 use crate::vtt::{self, MAX_WEBP_SIDE, PictureFormat, encode_picture};
-use crate::water::{DISTANCE_FORMAT, f16_bits, from_f16};
+use crate::water::{DISTANCE_FORMAT, from_f16};
 use crate::{
     BACKGROUND, Camera, GpuMesh, LevelArt, Offscreen, Renderer, Shown, ViewOptions, clear,
     has_drawn_roofs, map_target,
 };
+
+// A light's shape goes in the file as the lighting has it.
+const _: () = assert!(COOKIE_SIZE == mvtt::LIGHT_SHAPE);
 
 /// How finely distances to what stands in the water are kept, in texels a
 /// cell, and the longest side they can have.
@@ -297,9 +300,8 @@ impl Renderer {
         let (blockers, overhead) =
             self.blockers_and_overhead(device, queue, &open, index, assets, &light_grid, map)?;
         let per_cell = f64::from(cell) / f64::from(light_grid.texel);
-        let texels = |name: &str, format, size: UVec2, texels_per_cell| Texels {
+        let texels = |name: &str, size: UVec2, texels_per_cell| Texels {
             data: name.to_owned(),
-            format,
             size: size.into(),
             texels_per_cell,
         };
@@ -321,7 +323,7 @@ impl Renderer {
         let painted = |name, area: &mappie_doc::area::Mask| {
             let size = UVec2::new(area.width, area.height);
             let per_cell = f64::from(area.samples_per_cell);
-            texels(name, TexelFormat::R16Float, size, per_cell)
+            texels(name, size, per_cell)
         };
         let standing = match stands {
             false => None,
@@ -330,22 +332,17 @@ impl Renderer {
                 let (size, data) = self.standing_texels(device, queue, per_cell, map, cell)?;
                 parts.insert(names::STANDING.to_owned(), data);
                 let per_cell = f64::from(per_cell);
-                Some(texels(
-                    names::STANDING,
-                    TexelFormat::R16Float,
-                    size,
-                    per_cell,
-                ))
+                Some(texels(names::STANDING, size, per_cell))
             }
         };
         let water = level.water.as_ref().filter(|_| has_water).map(|w| {
-            let shore = bytes(&crate::water::shore(w));
+            let shore = floats(&crate::water::shore(w));
             parts.insert(names::SHORE.to_owned(), shore);
             let shore = painted(names::SHORE, &w.area);
             Water::of(w, &doc.water_effects, shore, standing)
         });
         let smoke = level.smoke.as_ref().filter(|_| has_smoke).map(|s| {
-            let amounts = bytes(&crate::smoke::painted(s));
+            let amounts = floats(&crate::smoke::painted(s));
             parts.insert(names::SMOKE.to_owned(), amounts);
             Smoke::of(s, painted(names::SMOKE, &s.area))
         });
@@ -375,23 +372,13 @@ impl Renderer {
         let blockers = Blockers {
             texels: {
                 parts.insert(names::BLOCKERS.to_owned(), blockers);
-                texels(
-                    names::BLOCKERS,
-                    TexelFormat::Rgba8Unorm,
-                    light_size,
-                    per_cell,
-                )
+                texels(names::BLOCKERS, light_size, per_cell)
             },
             heights: heights.map(|&h| f64::from(h)).collect(),
         };
         let overhead = overhead.map(|data| {
             parts.insert(names::OVERHEAD.to_owned(), data);
-            texels(
-                names::OVERHEAD,
-                TexelFormat::Rg16Float,
-                light_size,
-                per_cell,
-            )
+            texels(names::OVERHEAD, light_size, per_cell)
         });
         let byte = |v: f64| (v * 255.0).round() as u8;
         let map = Map {
@@ -595,14 +582,14 @@ impl Renderer {
         let per_texel = grid.texel / doc.grid.cell_size;
         let overhead = read.next().map(|data| {
             let texels = data.len() / 8;
-            let mut out = Vec::with_capacity(texels * 4);
+            let mut out = Vec::with_capacity(texels * 8);
             for i in 0..texels {
                 let [underside, top, ..] = four(&data, i);
                 let heights = match top > 0.0 {
                     true => [-underside * per_texel, top * per_texel],
                     false => [0.0; 2],
                 };
-                out.extend(heights.map(f16_bits).into_iter().flat_map(u16::to_le_bytes));
+                out.extend(heights.into_iter().flat_map(f32::to_le_bytes));
             }
             out
         });
@@ -651,7 +638,11 @@ impl Renderer {
         }
         let reading = Reading::start(device, &mut encoder, view.texture(), size);
         let read = finish(device, queue, encoder, &[reading])?;
-        Ok((size, read.into_iter().next().unwrap_or_default()))
+        let halves = read.into_iter().next().unwrap_or_default();
+        let halves: Vec<u16> = (halves.chunks_exact(2))
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        Ok((size, floats(&halves)))
     }
 
     /// `level`'s doors and windows, as they are on the map. `blockers` are
@@ -979,8 +970,11 @@ fn fill(
     });
 }
 
-fn bytes(halves: &[u16]) -> Vec<u8> {
-    halves.iter().flat_map(|h| h.to_le_bytes()).collect()
+/// Half floats as the file has them: 32-bit floats.
+fn floats(halves: &[u16]) -> Vec<u8> {
+    (halves.iter())
+        .flat_map(|&h| from_f16(h).to_le_bytes())
+        .collect()
 }
 
 /// Adds `image` as `name`, with the ending for what it's saved as: WebP, or
@@ -1001,6 +995,7 @@ fn add_picture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::water::f16_bits;
 
     #[test]
     fn a_colour_loses_its_alpha() {
@@ -1044,7 +1039,11 @@ mod tests {
 
     #[test]
     fn what_lies_over_a_door_shows_only_on_it() {
-        let halves = |c: [f32; 4]| bytes(&c.map(f16_bits));
+        let halves = |c: [f32; 4]| -> Vec<u8> {
+            c.into_iter()
+                .flat_map(|v| f16_bits(v).to_le_bytes())
+                .collect()
+        };
         let door = [halves([0.0, 0.0, 1.0, 1.0]), halves([0.0; 4])].concat();
         let over = halves([0.5, 0.0, 0.0, 0.5]).repeat(2);
         let picture = door_picture(UVec2::new(2, 1), &door, Some(&over));

@@ -3,7 +3,7 @@
 use glam::{UVec2, Vec2};
 use image::RgbaImage;
 use mappie_doc::lut::Cube;
-use mappie_doc::mvtt::{Error, File, OpeningArt, Side, Stops, TexelFormat, Texels};
+use mappie_doc::mvtt::{self, Error, File, OpeningArt, Side, Stops, TexelFormat, Texels, layout};
 use mappie_doc::{Color, Transform};
 
 use crate::lighting::{COOKIE_SIZE, LightGrid, OverheadMap, Sources};
@@ -11,7 +11,7 @@ use crate::mesh::{HeightClasses, SceneMesh};
 use crate::smoke::SmokeGpu;
 use crate::standing::Standing;
 use crate::textures::{TextureKind, Wrap};
-use crate::water::{WaterGpu, distance_texture, f16_bits, from_f16};
+use crate::water::{WaterGpu, distance_texture, f16_bits};
 use crate::{
     Camera, GLOW_FORMAT, GpuMesh, LevelArt, LightSees, Masks, Renderer, Scene, ViewOptions, clear,
     lighting, map_target,
@@ -94,14 +94,14 @@ impl Renderer {
         if let Some(w) = &map.water {
             let (water, effects) = w.settings();
             self.water_effects = effects;
-            let shore = halves(device, queue, file, &w.shore)?;
+            let shore = floats(device, queue, file, &w.shore, layout::SHORE)?;
             let per_cell = w.shore.texels_per_cell.round().max(1.0) as u32;
             let layout = &self.water_layout;
             art.water = Some(WaterGpu::with_shore(
                 device, layout, sampler, &water, shore, per_cell,
             ));
             if let Some(s) = &w.standing {
-                let distances = halves(device, queue, file, s)?;
+                let distances = floats(device, queue, file, s, layout::STANDING)?;
                 let covers = Vec2::new(s.size[0] as f32, s.size[1] as f32);
                 let covers = covers * CELL / s.texels_per_cell as f32;
                 let standing = Standing::from_map(device, &self.textures, &distances, covers, CELL);
@@ -109,7 +109,7 @@ impl Renderer {
             }
         }
         if let Some(s) = &map.smoke {
-            let painted = halves(device, queue, file, &s.painted)?;
+            let painted = floats(device, queue, file, &s.painted, layout::SMOKE)?;
             let layout = &self.water_layout;
             let smoke = SmokeGpu::with_painted(device, layout, sampler, &s.settings(), painted);
             art.smoke = Some(smoke);
@@ -183,12 +183,12 @@ impl Renderer {
         let texel = CELL / texels.texels_per_cell as f32;
         let grid = LightGrid::with_texel(texel, world, CELL, &settings);
         let size = UVec2::from(texels.size);
-        if texels.format != TexelFormat::Rgba8Unorm || size.cmpgt(grid.size).any() {
+        if size.cmpgt(grid.size).any() {
             return Err(Error::Length(texels.data.clone()));
         }
 
         // What blocks light with the doors as they are.
-        let mut blockers = file.texels(texels)?.to_vec();
+        let mut blockers = file.texels(texels, layout::BLOCKERS)?.to_vec();
         for o in map.openings.iter().filter(|o| o.closed) {
             let Some(shape) = &o.shape else { continue };
             let [x, y] = shape.at;
@@ -216,7 +216,7 @@ impl Renderer {
         let overhead = match &map.overhead {
             None => None,
             Some(o) => {
-                if o.format != TexelFormat::Rg16Float || o.size != texels.size {
+                if o.size != texels.size {
                     return Err(Error::Length(o.data.clone()));
                 }
                 let per_cell = o.texels_per_cell as f32;
@@ -225,9 +225,13 @@ impl Renderer {
                 let whole = grid.size.x as usize * grid.size.y as usize;
                 let empty = [f16_bits(nothing), 0, 0, 0];
                 let mut data = empty.repeat(whole);
-                for (i, texel) in file.texels(o)?.chunks_exact(4).enumerate() {
-                    let half = |i: usize| from_f16(u16::from_le_bytes([texel[i], texel[i + 1]]));
-                    let (underside, over) = (half(0) * per_cell, half(2) * per_cell);
+                for (i, texel) in file
+                    .texels(o, layout::OVERHEAD)?
+                    .chunks_exact(8)
+                    .enumerate()
+                {
+                    let float = |i: usize| f32::from_le_bytes(texel[i..i + 4].try_into().unwrap());
+                    let (underside, over) = (float(0) * per_cell, float(4) * per_cell);
                     if over <= 0.0 {
                         continue;
                     }
@@ -276,7 +280,8 @@ impl Renderer {
 
         let lights: Vec<_> = map.lights.iter().map(|l| l.settings(CELL)).collect();
         for l in &map.lights {
-            file.exactly(&l.shape, (COOKIE_SIZE * COOKIE_SIZE) as usize)?;
+            let side = layout::LIGHT.bytes() * mvtt::LIGHT_SHAPE as usize;
+            file.exactly(&l.shape, side * mvtt::LIGHT_SHAPE as usize)?;
         }
         let read = |name: &str| {
             let shape = file.part(name).ok()?;
@@ -384,24 +389,23 @@ fn picture(file: &File, name: &str) -> Result<RgbaImage, Error> {
     Ok(image.into_rgba8())
 }
 
-/// Half floats from `file`, one a texel.
-fn halves(
+/// Floats from `file`, one a texel, as half floats on the graphics card.
+fn floats(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     file: &File,
     texels: &Texels,
+    format: TexelFormat,
 ) -> Result<wgpu::TextureView, Error> {
-    let data = file.texels(texels)?;
+    debug_assert_eq!(format, TexelFormat::R32Float);
+    let data = file.texels(texels, format)?;
     let size = UVec2::from(texels.size);
     let most = device.limits().max_texture_dimension_2d;
-    if texels.format != TexelFormat::R16Float
-        || size.min_element() == 0
-        || size.max_element() > most
-    {
+    if size.min_element() == 0 || size.max_element() > most {
         return Err(Error::Length(texels.data.clone()));
     }
-    let data: Vec<u16> = (data.chunks_exact(2))
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    let data: Vec<u16> = (data.chunks_exact(4))
+        .map(|b| f16_bits(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
         .collect();
     Ok(distance_texture(device, queue, size, &data))
 }

@@ -10,7 +10,9 @@
 //! Positions and lengths are in grid cells from the map's top-left, y down,
 //! and angles in degrees. Pictures are WebP or PNG, sRGB, their alpha
 //! straight. Measurements are raw texels, row by row ([`Texels`]), since
-//! browsers change pixels when they decode pictures.
+//! browsers change pixels when they decode pictures. Each kind of
+//! measurement is always laid out the same way ([`layout`]), so the file
+//! doesn't say how.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
@@ -195,30 +197,52 @@ pub struct Sky {
 }
 
 /// What a texel is, named as WebGPU does. Numbers are little-endian.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TexelFormat {
+    /// A byte, 0 to 255 for 0 to 1.
     R8Unorm,
+    /// Four bytes.
     Rgba8Unorm,
-    R16Float,
-    Rg16Float,
+    /// A 32-bit float.
+    R32Float,
+    /// Two 32-bit floats.
+    Rg32Float,
 }
 
 impl TexelFormat {
     pub fn bytes(self) -> usize {
         match self {
             Self::R8Unorm => 1,
-            Self::R16Float => 2,
-            Self::Rgba8Unorm | Self::Rg16Float => 4,
+            Self::Rgba8Unorm | Self::R32Float => 4,
+            Self::Rg32Float => 8,
         }
     }
 }
 
-/// Measurements over the map, texel (0, 0) at its top-left.
+/// How each kind of measurement's texels are laid out.
+pub mod layout {
+    use super::TexelFormat;
+
+    pub const BLOCKERS: TexelFormat = TexelFormat::Rgba8Unorm;
+    pub const OVERHEAD: TexelFormat = TexelFormat::Rg32Float;
+    pub const SHORE: TexelFormat = TexelFormat::R32Float;
+    pub const STANDING: TexelFormat = TexelFormat::R32Float;
+    pub const SMOKE: TexelFormat = TexelFormat::R32Float;
+    /// A door's [`super::Patch`].
+    pub const PATCH: TexelFormat = TexelFormat::R8Unorm;
+    /// A [`super::Light`]'s shape, which is [`super::LIGHT_SHAPE`] texels
+    /// each way.
+    pub const LIGHT: TexelFormat = TexelFormat::R8Unorm;
+}
+
+/// How many texels a light's shape is across and down.
+pub const LIGHT_SHAPE: u32 = 256;
+
+/// Measurements over the map, texel (0, 0) at its top-left, laid out as
+/// [`layout`] says for what they are.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Texels {
     pub data: String,
-    pub format: TexelFormat,
     pub size: [u32; 2],
     pub texels_per_cell: f64,
 }
@@ -687,12 +711,12 @@ impl File {
             .ok_or_else(|| Error::Length(name.to_owned()))
     }
 
-    /// What `texels` describes.
-    pub fn texels(&self, texels: &Texels) -> Result<&[u8], Error> {
+    /// What `texels` describes, laid out as `format`.
+    pub fn texels(&self, texels: &Texels, format: TexelFormat) -> Result<&[u8], Error> {
         let [w, h] = texels.size.map(|v| v as usize);
         self.exactly(
             &texels.data,
-            w.saturating_mul(h).saturating_mul(texels.format.bytes()),
+            w.saturating_mul(h).saturating_mul(format.bytes()),
         )
     }
 
@@ -816,7 +840,6 @@ mod tests {
             blockers: Blockers {
                 texels: Texels {
                     data: part("blockers.bin", &[0; 2 * 4]),
-                    format: TexelFormat::Rgba8Unorm,
                     size: [2, 1],
                     texels_per_cell: 1.0,
                 },
@@ -919,11 +942,20 @@ mod tests {
     fn texels_have_to_be_there_and_fit() {
         let mut file = file();
         let mut texels = file.map.blockers.texels.clone();
-        assert_eq!(file.texels(&texels).unwrap().len(), 8);
+        let format = layout::BLOCKERS;
+        assert_eq!(file.texels(&texels, format).unwrap().len(), 8);
+        let wrong = file.texels(&texels, TexelFormat::Rg32Float);
+        assert!(matches!(wrong, Err(Error::Length(_))));
         texels.size = [u32::MAX; 2];
-        assert!(matches!(file.texels(&texels), Err(Error::Length(_))));
+        assert!(matches!(
+            file.texels(&texels, format),
+            Err(Error::Length(_))
+        ));
         file.parts.clear();
-        assert!(matches!(file.texels(&texels), Err(Error::Missing(_))));
+        assert!(matches!(
+            file.texels(&texels, format),
+            Err(Error::Missing(_))
+        ));
     }
 
     #[test]
