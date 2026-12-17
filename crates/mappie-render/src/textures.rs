@@ -642,26 +642,48 @@ fn bake_shadow(img: &RgbaImage, radius: u32) -> RgbaImage {
     })
 }
 
-/// 2x2 box filter (edge texels clamp for odd sizes).
+/// Half as big (rounded down, but at least 1), each texel the average of just
+/// what it covers: 2 texels across and down, or a little more where the size
+/// is odd, so that art's last row and column count too.
 fn downsample(src: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    let (xs, across) = halved(w, nw);
+    let (ys, down) = halved(h, nh);
+    let share = 1.0 / (across * down) as f32;
+    let stride = w as usize * 4;
     let mut out = Vec::with_capacity((nw * nh * 4) as usize);
-    for y in 0..nh {
-        for x in 0..nw {
-            let xs = [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)];
-            let ys = [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)];
-            for c in 0..4 {
-                let sum: u32 = ys
-                    .iter()
-                    .flat_map(|&sy| {
-                        xs.iter()
-                            .map(move |&sx| src[((sy * w + sx) * 4 + c) as usize] as u32)
-                    })
-                    .sum();
-                out.push(((sum + 2) / 4) as u8);
+    let mut column = vec![0u32; stride];
+    for (y, weights) in ys {
+        column.fill(0);
+        let rows = src[y * stride..].chunks_exact(stride);
+        for (row, weight) in rows.zip(weights).filter(|&(_, weight)| weight > 0) {
+            for (sum, &v) in column.iter_mut().zip(row) {
+                *sum += u32::from(v) * weight;
             }
+        }
+        for &(x, weights) in &xs {
+            let mut sums = [0.0f32; 4];
+            for (texel, weight) in column[x * 4..].chunks_exact(4).zip(weights) {
+                for (sum, &v) in sums.iter_mut().zip(texel) {
+                    *sum += v as f32 * weight as f32;
+                }
+            }
+            out.extend(sums.map(|sum| (sum * share + 0.5) as u8));
         }
     }
     out
+}
+
+/// For each of the `half` texels that `size` shrink to, the first it covers
+/// and how much of that and the next two, and what each one's shares add up
+/// to.
+fn halved(size: u32, half: u32) -> (Vec<(usize, [u32; 3])>, u32) {
+    let covered = |i: u32| match size {
+        1 => [1, 0, 0],
+        _ if size.is_multiple_of(2) => [1, 1, 0],
+        _ => [half - i, half, i + 1],
+    };
+    let texels = (0..half).map(|i| (2 * i as usize, covered(i))).collect();
+    (texels, covered(0).iter().sum())
 }
 
 #[cfg(test)]
@@ -751,6 +773,36 @@ mod tests {
         let img = RgbaImage::from_pixel(2, 2, image::Rgba([200, 100, 50, 64]));
         let t = prepare(img, 4096, TextureKind::Data);
         assert_eq!(&t.data[..4], &[200, 100, 50, 64]);
+    }
+
+    #[test]
+    fn every_row_and_column_counts_when_art_shrinks() {
+        // One bright row (or column) of each in turn gives the same light.
+        let size = 7;
+        for bright in 0..size {
+            let row: Vec<u8> = (0..size * size)
+                .flat_map(|i| [if i / size == bright { 210 } else { 0 }; 4])
+                .collect();
+            let column: Vec<u8> = (0..size * size)
+                .flat_map(|i| [if i % size == bright { 210 } else { 0 }; 4])
+                .collect();
+            for src in [row, column] {
+                let small = downsample(&src, size, size, 3, 3);
+                let sum: u32 = small.iter().map(|&v| u32::from(v)).sum();
+                // Of 9 texels of 4, a seventh of 210 each.
+                assert_eq!(sum, 9 * 4 * 30, "{bright}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_art_stays_as_it_is_when_it_shrinks() {
+        for (w, h) in [(1, 1), (1, 9), (5, 1), (2, 3), (4, 4), (1023, 17)] {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let src = [255, 128, 1, 254].repeat((w * h) as usize);
+            let plain = [255, 128, 1, 254].repeat((nw * nh) as usize);
+            assert_eq!(downsample(&src, w, h, nw, nh), plain, "{w}×{h}");
+        }
     }
 
     #[test]
