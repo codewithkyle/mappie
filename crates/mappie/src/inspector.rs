@@ -904,11 +904,21 @@ pub fn more_ui(
             Some(Blocks::Vision) => "vision only",
             Some(Blocks::LightAndVision) => "light and vision",
         };
-        theme::fold(ui, BLOCKING, note, false, |ui| {
+        let rows = |ui: &mut egui::Ui| {
             theme::form(ui, "blocking", |ui| {
-                edited = blocking_rows(ui, group, shared, lighting.wall_height).or(edited.take());
+                blocking_rows(ui, group, shared, lighting.wall_height)
+            })
+        };
+        // Blocking is most of what a wall is for, and it has little else to
+        // set, so a wall's is never folded away.
+        if kind == Kind::Wall {
+            theme::section(ui, BLOCKING);
+            edited = rows(ui).or(edited);
+        } else {
+            theme::fold(ui, BLOCKING, note, false, |ui| {
+                edited = rows(ui).or(edited.take());
             });
-        });
+        }
     }
 
     if let [Element::Light(light)] = group {
@@ -1356,11 +1366,12 @@ mod tests {
             },
             group,
         );
-        // What they block is folded away until it's asked for.
-        assert!(h.query_by_label("Blocks").is_none());
-        h.get_by_role_and_label(Role::DisclosureTriangle, BLOCKING)
-            .click();
-        h.run();
+        // What walls block isn't folded away.
+        assert!(h.query_by_label(BLOCKING).is_some());
+        assert!(
+            h.query_by_role_and_label(Role::DisclosureTriangle, BLOCKING)
+                .is_none()
+        );
         h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
         h.run();
         h.get_by_label("Vision only").click();
@@ -1387,9 +1398,6 @@ mod tests {
             },
             wall(1, Blocks::LightAndVision),
         );
-        h.get_by_role_and_label(Role::DisclosureTriangle, BLOCKING)
-            .click();
-        h.run();
         h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
         h.run();
         h.get_by_label("Vision only").click();

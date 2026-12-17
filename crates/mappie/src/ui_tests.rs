@@ -338,10 +338,7 @@ fn group_toggle_walls() {
     assert!(selection(&h).iter().all(|r| r.kind == Kind::Wall));
     shot(&mut h, "5-walls-selected");
 
-    // Their shared dropdown sets what every one blocks, as one step. It's
-    // folded away until it's wanted.
-    assert!(h.query_by_label("Blocks").is_none());
-    fold(&mut h, crate::inspector::BLOCKING);
+    // Their shared dropdown sets what every one blocks, as one step.
     h.get_by_role_and_label(Role::ComboBox, "Blocks").click();
     h.run_steps(2);
     h.get_by_label("Nothing").click();
@@ -2716,6 +2713,20 @@ fn the_wall_tool_draws_walls_that_portals_go_in() {
     let finished = current_level(&h).walls.last().unwrap().clone();
     assert_eq!(finished.points, [a, b, c]);
     assert!(!finished.closed);
+    assert_eq!(finished.blocks, Blocks::LightAndVision);
+
+    // Glass walls block nothing. The tool's choice comes before the
+    // selected wall's.
+    let mut blocks = h.get_all_by_role_and_label(Role::ComboBox, "Blocks");
+    blocks.next().unwrap().click();
+    drop(blocks);
+    h.run_steps(2);
+    h.get_by_label("Nothing").click();
+    h.run_steps(2);
+    drag(&mut h, at_a, at_c);
+    let glass = current_level(&h).walls.last().unwrap().clone();
+    assert_eq!(glass.points, [a, c]);
+    assert_eq!(glass.blocks, Blocks::None);
 
     // Backspace takes a point back; Esc drops the rest, then leaves the tool.
     click(&mut h, at_a, Modifiers::NONE);
@@ -2726,9 +2737,9 @@ fn the_wall_tool_draws_walls_that_portals_go_in() {
     key(&mut h, Modifiers::NONE, Key::Escape);
     assert!(!h.state().walls.is_drawing());
     assert_eq!(h.state().tool, crate::app::Tool::Wall);
-    assert_eq!(current_level(&h).walls.len(), start.walls.len() + 4);
+    assert_eq!(current_level(&h).walls.len(), start.walls.len() + 5);
 
-    for _ in 0..4 {
+    for _ in 0..5 {
         key(&mut h, Modifiers::COMMAND, Key::Z);
     }
     assert_eq!(current_level(&h).walls, start.walls);

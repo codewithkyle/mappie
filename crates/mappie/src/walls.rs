@@ -4,8 +4,9 @@ use eframe::egui::{self, CursorIcon};
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{EditBuilder, Element};
-use mappie_doc::{AssetPath, Color, Level, Wall};
+use mappie_doc::{AssetPath, Blocks, Color, Level, Wall};
 
+use crate::inspector::blocks_ui;
 use crate::line::{self, Finished, Line};
 use crate::room::{Asset, picker};
 use crate::select::{Changed, Target};
@@ -19,6 +20,8 @@ pub struct WallTool {
     pub texture: AssetPath,
     /// Its colour, if it's not to be the one it comes in.
     pub tint: Option<Color>,
+    /// What the next wall blocks: glass walls block nothing.
+    pub blocks: Blocks,
     pub snap: bool,
     /// Picker search text.
     query: String,
@@ -30,6 +33,7 @@ impl Default for WallTool {
         Self {
             texture: AssetPath::new(),
             tint: None,
+            blocks: Blocks::LightAndVision,
             snap: true,
             query: String::new(),
             line: Line::default(),
@@ -84,6 +88,7 @@ impl WallTool {
     pub fn match_to(&mut self, w: &Wall, assets: &AssetLibrary) {
         self.texture = w.texture.clone();
         self.tint = tint::chosen(assets, &w.texture, w.color);
+        self.blocks = w.blocks;
     }
 
     pub fn assets_ui(&mut self, ui: &mut egui::Ui, walls: &[Asset], thumbs: &mut Thumbnails) {
@@ -104,6 +109,11 @@ impl WallTool {
         theme::section(ui, "Drawing");
         theme::form(ui, "wall options", |ui| {
             tint::surface_row(ui, assets, &self.texture, None, &mut self.tint);
+            let label = ui.label("Blocks");
+            if let Some(b) = blocks_ui(ui, "wall tool blocks", Some(self.blocks), label.id) {
+                self.blocks = b;
+            }
+            ui.end_row();
         });
         ui.checkbox(&mut self.snap, "Snap to grid")
             .on_hover_text("Snap points to half grid cells. Hold Ctrl to invert.");
@@ -135,7 +145,8 @@ impl WallTool {
         let color = self
             .tint
             .unwrap_or_else(|| tint::own(assets, &self.texture));
-        let wall = wall(&self.texture, color, line.points, line.closed);
+        let mut wall = wall(&self.texture, color, line.points, line.closed);
+        wall.blocks = self.blocks;
         let mut b = EditBuilder::new(t.doc, t.level, "Draw wall");
         let placed = b.add(Element::Wall(wall));
         let edit = b.finish();
