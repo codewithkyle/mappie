@@ -77,7 +77,7 @@ enum Command {
         lighting: LightingArgs,
     },
     /// Export a map (.dungeondraft_map or .mappie) for tabletop apps, as a
-    /// Universal VTT file: a WebP picture plus walls, doors and lights.
+    /// Universal VTT file: a picture plus walls, doors and lights.
     ExportVtt {
         map: PathBuf,
         #[arg(short, long)]
@@ -91,10 +91,16 @@ enum Command {
         /// Draw the grid in the picture.
         #[arg(long)]
         grid: bool,
-        /// Leave what blocks only vision out of the lists every app reads
-        /// (it's always in Mappie's own list).
+        /// Put the picture in as WebP rather than PNG.
+        #[arg(long)]
+        webp: bool,
+        /// Leave out what blocks only vision, rather than making it walls.
         #[arg(long)]
         leave_out_vision_only: bool,
+        /// Write blocking objects as the format's objects, which Roll20 lets
+        /// players see past and Foundry leaves out, rather than as walls.
+        #[arg(long)]
+        as_objects: bool,
         /// Which level, counting from 0.
         #[arg(long, default_value_t = 0)]
         level: usize,
@@ -319,7 +325,9 @@ fn main() -> Result<()> {
             ppc,
             baked,
             grid,
+            webp,
             leave_out_vision_only,
+            as_objects,
             level,
             lower_levels,
             dd,
@@ -329,13 +337,18 @@ fn main() -> Result<()> {
             let options = mappie_render::vtt::Options {
                 pixels_per_grid: ppc,
                 baked_lighting: baked,
-                vision_only_as_walls: !leave_out_vision_only,
+                vision_only: !leave_out_vision_only,
+                objects_as_walls: !as_objects,
                 ..Default::default()
             };
             export_vtt(
                 &map,
                 &out,
                 &options,
+                match webp {
+                    true => mappie_render::vtt::PictureFormat::WebP,
+                    false => mappie_render::vtt::PictureFormat::Png,
+                },
                 grid,
                 level,
                 lower_levels,
@@ -1140,6 +1153,7 @@ fn export_vtt(
     map: &PathBuf,
     out: &PathBuf,
     options: &mappie_render::vtt::Options,
+    format: mappie_render::vtt::PictureFormat,
     grid: bool,
     level: usize,
     lower_levels: Option<f32>,
@@ -1155,9 +1169,9 @@ fn export_vtt(
     };
     let assets = open_assets(dd, packs)?;
     let size = glam::UVec2::new(doc.grid.width, doc.grid.height) * options.pixels_per_grid;
-    if size.max_element() > vtt::MAX_WEBP_SIDE {
+    if format == vtt::PictureFormat::WebP && size.max_element() > vtt::MAX_WEBP_SIDE {
         anyhow::bail!(
-            "{}×{} pixels is too big for WebP (at most {} across): lower --ppc",
+            "{}×{} pixels is too big for WebP (at most {} across): use PNG, or lower --ppc",
             size.x,
             size.y,
             vtt::MAX_WEBP_SIDE
@@ -1170,14 +1184,7 @@ fn export_vtt(
         mut file,
         sealed,
         gaps,
-    } = vtt::build(
-        &lvl,
-        &doc.grid,
-        &doc.lighting,
-        &doc.object_shadows,
-        options,
-        |p| r.vtt_sprite(p),
-    );
+    } = vtt::build(&lvl, &doc.grid, &doc.lighting, options, |p| r.vtt_sprite(p));
     let camera = mappie_render::Camera {
         center: doc.grid.world_size() * 0.5,
         zoom: options.pixels_per_grid as f32 / doc.grid.cell_size,
@@ -1195,22 +1202,20 @@ fn export_vtt(
         tabletop: Some(options),
         below: lower_levels,
     });
-    file.set_picture(&vtt::encode_webp(&picture).map_err(anyhow::Error::msg)?);
+    file.set_picture(&vtt::encode_picture(&picture, format).map_err(anyhow::Error::msg)?);
     let writer = std::io::BufWriter::new(
         std::fs::File::create(out).with_context(|| format!("writing {}", out.display()))?,
     );
     file.write(writer)?;
     println!(
-        "{}x{} -> {}: {} wall lines, {} object outlines, {} vision-only lines, {} vision-only outlines, {} one-way lines, {} doors, {} lights",
+        "{}x{} -> {}: {} wall lines, {} objects, {} doors, {} windows, {} lights",
         size.x,
         size.y,
         out.display(),
         file.line_of_sight.len(),
         file.objects_line_of_sight.len(),
-        file.vision_only_line_of_sight.len(),
-        file.vision_only_objects_line_of_sight.len(),
-        file.one_way_line_of_sight.len(),
-        file.portals.len(),
+        file.portals.iter().filter(|p| p.closed).count(),
+        file.portals.iter().filter(|p| !p.closed).count(),
         file.lights.len()
     );
     if sealed > 0 {

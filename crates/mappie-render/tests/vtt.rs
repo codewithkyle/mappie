@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use mappie_doc::PortalKind;
 use mappie_doc::vtt::{Line, Point, Uvtt};
 use mappie_render::vtt::{self, Options};
 
@@ -36,31 +37,13 @@ fn compare(map: &str, export: &str, unsaved_lines: usize) {
         baked_lighting: dd.environment.baked_lighting,
         ..Default::default()
     };
-    let out = vtt::build(
-        &doc.levels[0],
-        &doc.grid,
-        &doc.lighting,
-        &doc.object_shadows,
-        &options,
-        |_| None,
-    );
+    let out = vtt::build(&doc.levels[0], &doc.grid, &doc.lighting, &options, |_| None);
     // Dungeondraft's walls all meet where they should.
     assert_eq!(out.sealed, 0);
     let ours = out.file;
 
     assert_eq!(ours.resolution, dd.resolution);
-    // Dungeondraft's keys; the rest are our own.
-    assert_eq!(
-        (
-            &ours.environment.baked_lighting,
-            &ours.environment.ambient_light
-        ),
-        (
-            &dd.environment.baked_lighting,
-            &dd.environment.ambient_light
-        )
-    );
-    assert!(ours.environment.lighting.is_some());
+    assert_eq!(ours.environment, dd.environment);
 
     // The same walls, cut at the same doors, in the same order.
     let walls = dd.line_of_sight.len() - unsaved_lines;
@@ -69,20 +52,34 @@ fn compare(map: &str, export: &str, unsaved_lines: usize) {
         assert!(same_line(a, b), "{a:?}\nvs Dungeondraft's\n{b:?}");
     }
 
-    assert_eq!(ours.portals.len(), dd.portals.len());
-    for p in &ours.portals {
-        let theirs = dd
+    // The same doors and windows. Dungeondraft writes whether each stands
+    // open, which importers take for a window, so we say what it is instead:
+    // a door is closed, and an open archway is left out.
+    let kind = |q: &mappie_doc::vtt::Portal| {
+        let cell = doc.grid.cell_size;
+        let here =
+            |p: &&mappie_doc::Portal| close(Point::cells(p.transform.position, cell), q.position);
+        doc.levels[0].portals.iter().find(here).unwrap().kind()
+    };
+    let mut written = 0;
+    for theirs in &dd.portals {
+        let found = ours
             .portals
             .iter()
-            .find(|q| close(p.position, q.position))
-            .unwrap_or_else(|| panic!("no door at {:?}", p.position));
+            .find(|p| close(p.position, theirs.position));
+        let kind = kind(theirs);
+        if kind == PortalKind::Archway && !theirs.closed {
+            assert_eq!(found, None);
+            continue;
+        }
+        let p = found.unwrap_or_else(|| panic!("no door at {:?}", theirs.position));
+        written += 1;
         assert!(close(p.bounds[0], theirs.bounds[0]) && close(p.bounds[1], theirs.bounds[1]));
         assert!((p.rotation - theirs.rotation).abs() < 1e-5);
-        assert_eq!(
-            (p.closed, p.freestanding),
-            (theirs.closed, theirs.freestanding)
-        );
+        assert_eq!(p.freestanding, theirs.freestanding);
+        assert_eq!(p.closed, theirs.closed || kind == PortalKind::Door);
     }
+    assert_eq!(ours.portals.len(), written);
 
     assert_eq!(ours.lights.len(), dd.lights.len());
     for (a, b) in ours.lights.iter().zip(&dd.lights) {

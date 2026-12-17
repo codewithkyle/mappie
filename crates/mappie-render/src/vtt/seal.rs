@@ -8,7 +8,6 @@
 //! gap there is the door.
 
 use glam::Vec2;
-use mappie_doc::Blocks;
 
 /// Loose ends this close to another line, in cells, are moved onto it.
 pub const SNAP: f32 = 0.1;
@@ -33,14 +32,8 @@ const POINT_PREFERENCE: f32 = 0.02;
 #[derive(Debug, Clone)]
 pub(super) struct Piece {
     pub points: Vec<Vec2>,
-    pub blocks: Blocks,
-    /// An object's outline, which has its own list.
+    /// An object's outline, with no loose ends.
     pub object: bool,
-    /// It stops only what's on its right.
-    pub one_way: bool,
-    /// How tall it is in cells, when it blocks light at less than full
-    /// height.
-    pub low: Option<f32>,
 }
 
 /// A loose end that comes close to a line without touching it, in world
@@ -289,10 +282,7 @@ mod tests {
                 .iter()
                 .map(|&(x, y)| Vec2::new(x, y) * CELL)
                 .collect(),
-            blocks: Blocks::LightAndVision,
             object: false,
-            one_way: false,
-            low: None,
         }
     }
 

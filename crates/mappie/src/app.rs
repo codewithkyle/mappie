@@ -778,14 +778,10 @@ impl App {
         let Some(level) = roofs::as_lit(&open.doc, self.level) else {
             return false;
         };
-        let out = mappie_render::vtt::build(
-            &level,
-            &open.doc.grid,
-            &open.doc.lighting,
-            &open.doc.object_shadows,
-            &options,
-            |p| r.vtt_sprite(p),
-        );
+        let out =
+            mappie_render::vtt::build(&level, &open.doc.grid, &open.doc.lighting, &options, |p| {
+                r.vtt_sprite(p)
+            });
         self.tabletop_check = Some(export::Check {
             options,
             level: self.level,
@@ -934,19 +930,15 @@ impl App {
             let options = settings.vtt_options();
             let level = roofs::as_lit(&open.doc, self.level)
                 .unwrap_or(std::borrow::Cow::Borrowed(&open.doc.levels[self.level]));
-            let file = mappie_render::vtt::build(
-                &level,
-                grid,
-                &open.doc.lighting,
-                &open.doc.object_shadows,
-                &options,
-                |p| r.vtt_sprite(p),
-            )
+            let file = mappie_render::vtt::build(&level, grid, &open.doc.lighting, &options, |p| {
+                r.vtt_sprite(p)
+            })
             .file;
-            let summary = export::summary(&file, &options);
+            let summary = export::summary(&file);
             (file, summary)
         });
         let options = settings.vtt_options();
+        let picture = settings.tabletop_picture();
         let drawn = r.picture(
             &rs.device,
             &rs.queue,
@@ -970,7 +962,7 @@ impl App {
                 self.exported = None;
                 self.export_job = Some(std::thread::spawn(move || match tabletop {
                     Some((file, summary)) => {
-                        export::save_vtt(file, &image, &path).map(|()| (path, summary))
+                        export::save_vtt(file, &image, picture, &path).map(|()| (path, summary))
                     }
                     None => export::save(&image, &path, format).map(|()| (path, String::new())),
                 }));
@@ -1394,11 +1386,10 @@ impl eframe::App for App {
                     .then_some(self.select.hovered)
                     .flatten();
                 let selection = &open.selection;
-                let show = |e: Option<mappie_doc::edit::ElementRef>| match e {
-                    _ if everything => true,
-                    Some(e) => selection.contains(&e) || hovered == Some(e),
-                    None => false,
-                };
+                let picked =
+                    |e: mappie_doc::edit::ElementRef| selection.contains(&e) || hovered == Some(e);
+                let show =
+                    |e: Option<mappie_doc::edit::ElementRef>| everything || e.is_some_and(picked);
                 let level = &open.doc.levels[self.level];
                 let lines = mappie_render::vtt::vision_only_lines(
                     level,
@@ -1407,7 +1398,9 @@ impl eframe::App for App {
                     |p| r.vtt_sprite(p),
                 );
                 crate::select::paint_vision_only(&ui.painter_at(view.rect), &view, &lines);
-                let one_way = mappie_render::vtt::one_way_lines(level, |e| show(Some(e)));
+                // A tabletop file has them block both ways, so they aren't
+                // all shown for one.
+                let one_way = mappie_render::vtt::one_way_lines(level, picked);
                 crate::select::paint_one_way(&ui.painter_at(view.rect), &view, &one_way);
                 if everything && let Some(check) = &self.tabletop_check {
                     crate::select::paint_gaps(&ui.painter_at(view.rect), &view, &check.gaps);

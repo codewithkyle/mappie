@@ -1517,31 +1517,18 @@ fn exports_for_tabletops_with_walls_doors_and_lights() {
     let file = std::fs::read_to_string(dir.join("map.uvtt")).unwrap();
     let file = mappie_doc::vtt::Uvtt::read(&file).unwrap();
     assert_eq!(file.resolution.pixels_per_grid, 16);
-    assert_eq!(file.portals.len(), 7);
+    // Four windows, a door and a portcullis; the open door frame is only a
+    // gap in its wall.
+    let doors = file.portals.iter().filter(|p| p.closed).count();
+    assert_eq!((doors, file.portals.len()), (2, 6));
     assert_eq!(file.lights.len(), 10);
-    assert_eq!(file.software.as_deref(), Some("Mappie"));
-    // Every door and light has its own id, and doors say what they are.
-    let mut ids: Vec<u64> = file.portals.iter().filter_map(|p| p.id).collect();
-    ids.extend(file.lights.iter().filter_map(|l| l.id));
-    ids.sort();
-    ids.dedup();
-    assert_eq!(ids.len(), 17);
-    assert!(file.portals.iter().all(|p| p.kind.is_some()));
-    // The vision-only wall is in our list, and as a wall for other apps.
-    assert!(!file.vision_only_line_of_sight.is_empty());
-    for line in &file.vision_only_line_of_sight {
-        assert!(file.line_of_sight.contains(line));
-    }
-    for line in &file.vision_only_objects_line_of_sight {
-        assert!(file.objects_line_of_sight.contains(line));
-    }
     assert!(!file.environment.baked_lighting);
     let picture =
-        image::load_from_memory_with_format(&file.picture().unwrap(), image::ImageFormat::WebP)
+        image::load_from_memory_with_format(&file.picture().unwrap(), image::ImageFormat::Png)
             .unwrap();
     assert_eq!((picture.width(), picture.height()), (640, 320));
     let said = format!(
-        "Exported map.uvtt: {} sight lines, 7 doors, 10 lights",
+        "Exported map.uvtt: {} wall lines, 2 doors, 4 windows, 10 lights",
         file.line_of_sight.len()
     );
     assert!(h.query_by_label(&said).is_some(), "{said}");

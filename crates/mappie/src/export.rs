@@ -2,18 +2,16 @@
 //! apps: a picture plus what blocks sight, the doors and the lights.
 
 use std::ffi::OsString;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use glam::UVec2;
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::codecs::webp::WebPEncoder;
-use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use image::RgbaImage;
 use mappie_doc::Grid;
 use mappie_doc::vtt::Uvtt;
 use mappie_render::backdrop::MAX_BLUR;
-use mappie_render::vtt::{self, MAX_WEBP_SIDE};
+use mappie_render::vtt::{self, MAX_WEBP_SIDE, PictureFormat};
 use mappie_render::{Camera, ViewOptions};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +26,7 @@ const MAX_PIXELS: u64 = 500_000_000;
 pub enum Format {
     Png,
     WebP,
-    /// A Universal VTT file, with a WebP picture inside.
+    /// A Universal VTT file, with a picture inside.
     Vtt,
 }
 
@@ -80,13 +78,17 @@ pub struct Tabletop {
     /// Light the picture. Off, the tabletop app lights it from the lights
     /// in the file instead of lighting it twice.
     pub bake_lighting: bool,
+    /// The picture inside is WebP rather than PNG.
+    pub webp: bool,
     pub walls: bool,
     pub doors: bool,
     pub lights: bool,
     /// Paths and objects set to block.
     pub blockers: bool,
-    /// What blocks only vision also goes in the lists every app reads.
+    /// What blocks only vision goes in as walls, rather than not at all.
     pub vision_only_as_walls: bool,
+    /// Blocking objects go in as walls, rather than as the format's objects.
+    pub objects_as_walls: bool,
 }
 
 impl Default for Tabletop {
@@ -95,11 +97,13 @@ impl Default for Tabletop {
         Self {
             pixels_per_cell: o.pixels_per_grid,
             bake_lighting: o.baked_lighting,
+            webp: false,
             walls: o.walls,
             doors: o.portals,
             lights: o.lights,
             blockers: o.paths_and_objects,
-            vision_only_as_walls: o.vision_only_as_walls,
+            vision_only_as_walls: o.vision_only,
+            objects_as_walls: o.objects_as_walls,
         }
     }
 }
@@ -206,7 +210,16 @@ impl Settings {
             portals: t.doors,
             lights: t.lights,
             paths_and_objects: t.blockers,
-            vision_only_as_walls: t.vision_only_as_walls,
+            vision_only: t.vision_only_as_walls,
+            objects_as_walls: t.objects_as_walls,
+        }
+    }
+
+    /// What kind of picture goes in a tabletop file.
+    pub fn tabletop_picture(&self) -> PictureFormat {
+        match self.tabletop.webp {
+            true => PictureFormat::WebP,
+            false => PictureFormat::Png,
         }
     }
 
@@ -218,19 +231,19 @@ impl Settings {
         }
         if size.max_element() > MAX_WEBP_SIDE {
             match self.format {
-                Format::Png => {}
                 Format::WebP => {
                     return Some(format!(
                         "WebP images can't be over {MAX_WEBP_SIDE} pixels across. \
                          Use PNG, or lower the pixels per cell."
                     ));
                 }
-                Format::Vtt => {
+                Format::Vtt if self.tabletop.webp => {
                     return Some(format!(
-                        "The picture in a tabletop file is WebP, which can't be over \
-                         {MAX_WEBP_SIDE} pixels across. Lower the pixels per cell."
+                        "A WebP picture can't be over {MAX_WEBP_SIDE} pixels across. \
+                         Use PNG, or lower the pixels per cell."
                     ));
                 }
+                Format::Png | Format::Vtt => {}
             }
         }
         None
@@ -281,8 +294,8 @@ impl Settings {
                     let r = ui.selectable_value(&mut self.format, format, format.name());
                     if format == Format::Vtt {
                         r.on_hover_text(
-                            "For tabletop apps: the picture (WebP) with the walls, \
-                             doors and lights",
+                            "For Foundry, Roll20 and other tabletop apps: the \
+                             picture with its walls, doors and lights",
                         );
                     }
                 }
@@ -391,16 +404,38 @@ impl Settings {
             ui.checkbox(&mut t.blockers, "Blocking paths and objects");
         });
         ui.add_space(4.0);
-        ui.label("Vision-only blockers in other apps")
-            .on_hover_text(
-                "What blocks vision but not light is always written for apps that \
-                 understand it. Apps that don't can get it as ordinary walls, which \
-                 also stop their light, or not at all, which lets players see past it.",
-            );
+        ui.label("Blocking objects").on_hover_text(
+            "As objects, Roll20 stops movement at them but players see past, and \
+             Foundry's importer leaves them out.",
+        );
+        ui.add_enabled_ui(t.blockers, |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut t.objects_as_walls, true, "As walls");
+                ui.radio_value(&mut t.objects_as_walls, false, "As objects");
+            });
+        });
+        ui.label("What blocks only vision").on_hover_text(
+            "The format has nothing that blocks vision but not light. As walls it \
+             stops light too; left out, players see past it.",
+        );
         ui.horizontal(|ui| {
             ui.radio_value(&mut t.vision_only_as_walls, true, "As full walls");
             ui.radio_value(&mut t.vision_only_as_walls, false, "Leave out");
         });
+        ui.label("Picture").on_hover_text(
+            "Every app reads PNG. WebP is quicker to save and works in Foundry, \
+             but Roll20 doesn't list it among the pictures it takes. Both keep \
+             full quality.",
+        );
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut t.webp, false, "PNG");
+            ui.radio_value(&mut t.webp, true, "WebP");
+        });
+        ui.add_space(4.0);
+        ui.weak(
+            "One-way walls block both ways and low ones block fully: it's all \
+             the format can say.",
+        );
     }
 }
 
@@ -461,27 +496,38 @@ pub fn save(image: &RgbaImage, path: &Path, format: Format) -> Result<(), String
 
 /// Puts `image` into `file` and writes it to `path`, leaving nothing
 /// half-written there if it fails.
-pub fn save_vtt(mut file: Uvtt, image: &RgbaImage, path: &Path) -> Result<(), String> {
+pub fn save_vtt(
+    mut file: Uvtt,
+    image: &RgbaImage,
+    picture: PictureFormat,
+    path: &Path,
+) -> Result<(), String> {
     save_with(path, |to| {
-        file.set_picture(&vtt::encode_webp(image)?);
+        file.set_picture(&vtt::encode_picture(image, picture)?);
         let out = std::fs::File::create(to).map_err(|e| e.to_string())?;
         file.write(BufWriter::new(out)).map_err(|e| e.to_string())
     })
 }
 
 /// What's in a tabletop file, for saying so.
-pub fn summary(file: &Uvtt, options: &vtt::Options) -> String {
-    let mut lines = file.line_of_sight.len() + file.objects_line_of_sight.len();
-    if !options.vision_only_as_walls {
-        lines += file.vision_only_line_of_sight.len();
-        lines += file.vision_only_objects_line_of_sight.len();
+pub fn summary(file: &Uvtt) -> String {
+    let objects = file.objects_line_of_sight.len();
+    let mut parts = vec![plural(
+        file.line_of_sight.len(),
+        "1 wall line",
+        "wall lines",
+    )];
+    if objects > 0 {
+        parts.push(plural(objects, "1 object", "objects"));
     }
-    format!(
-        "{}, {}, {}",
-        plural(lines, "1 sight line", "sight lines"),
-        plural(file.portals.len(), "1 door", "doors"),
-        plural(file.lights.len(), "1 light", "lights")
-    )
+    let doors = file.portals.iter().filter(|p| p.closed).count();
+    parts.push(plural(doors, "1 door", "doors"));
+    let windows = file.portals.len() - doors;
+    if windows > 0 {
+        parts.push(plural(windows, "1 window", "windows"));
+    }
+    parts.push(plural(file.lights.len(), "1 light", "lights"));
+    parts.join(", ")
 }
 
 /// Writes to a file beside `path` with `write`, then puts it in place.
@@ -499,22 +545,13 @@ fn save_with(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Re
 }
 
 fn write(image: &RgbaImage, path: &Path, format: Format) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut out = BufWriter::new(file);
-    let (width, height) = image.dimensions();
-    let color = ExtendedColorType::Rgba8;
-    let encoded = match format {
-        Format::Png => {
-            PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive)
-                .write_image(image, width, height, color)
-        }
-        Format::WebP => {
-            WebPEncoder::new_lossless(&mut out).write_image(image, width, height, color)
-        }
+    let format = match format {
+        Format::Png => PictureFormat::Png,
+        Format::WebP => PictureFormat::WebP,
         Format::Vtt => unreachable!("tabletop files are written by save_vtt"),
     };
-    encoded.map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())
+    let picture = vtt::encode_picture(image, format)?;
+    std::fs::write(path, picture).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -609,27 +646,36 @@ mod tests {
     }
 
     #[test]
-    fn tabletop_pictures_are_webp_so_have_its_limit() {
+    fn tabletop_pictures_have_webps_limit_only_as_webp() {
         let mut s = Settings::default();
         s.for_tabletop(true);
+        assert!(s.problem(&grid(118, 10)).is_none(), "PNG unless asked");
+        s.tabletop.webp = true;
         assert!(s.problem(&grid(117, 10)).is_none());
         let problem = s.problem(&grid(118, 10)).unwrap();
-        assert!(problem.contains("Lower the pixels per cell"), "{problem}");
+        assert!(problem.contains("lower the pixels per cell"), "{problem}");
     }
 
     #[test]
     fn says_what_a_tabletop_file_holds() {
         let mut file = Uvtt::new(glam::Vec2::ONE, 1);
+        assert_eq!(summary(&file), "0 wall lines, 0 doors, 0 lights");
         file.line_of_sight = vec![vec![]; 3];
-        file.vision_only_line_of_sight = vec![vec![]; 2];
-        file.vision_only_objects_line_of_sight = vec![vec![]; 4];
-        let options = vtt::Options::default();
-        assert_eq!(summary(&file, &options), "3 sight lines, 0 doors, 0 lights");
-        let options = vtt::Options {
-            vision_only_as_walls: false,
-            ..options
-        };
-        assert_eq!(summary(&file, &options), "9 sight lines, 0 doors, 0 lights");
+        file.objects_line_of_sight = vec![vec![]];
+        let origin = mappie_doc::vtt::Point { x: 0.0, y: 0.0 };
+        file.portals = [true, false, false]
+            .map(|closed| mappie_doc::vtt::Portal {
+                position: origin,
+                bounds: [origin; 2],
+                rotation: 0.0,
+                closed,
+                freestanding: false,
+            })
+            .into();
+        assert_eq!(
+            summary(&file),
+            "3 wall lines, 1 object, 1 door, 2 windows, 0 lights"
+        );
     }
 
     #[test]
@@ -638,17 +684,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let picture = RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
         let images = [Format::Png, Format::WebP];
+        let inside = [PictureFormat::Png, PictureFormat::WebP];
         for format in images {
             let path = dir.join(format!("map.{}", format.extension()));
             save(&picture, &path, format).unwrap();
             assert_eq!(image::open(&path).unwrap().to_rgba8(), picture);
         }
-        let file = Uvtt::new(glam::Vec2::new(3.0, 2.0), 1);
-        let path = dir.join("map.uvtt");
-        save_vtt(file, &picture, &path).unwrap();
-        let back = Uvtt::read(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let inside = image::load_from_memory(&back.picture().unwrap()).unwrap();
-        assert_eq!(inside.to_rgba8(), picture);
+        for format in inside {
+            let file = Uvtt::new(glam::Vec2::new(3.0, 2.0), 1);
+            let path = dir.join("map.uvtt");
+            save_vtt(file, &picture, format, &path).unwrap();
+            let back = Uvtt::read(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let inside = image::load_from_memory(&back.picture().unwrap()).unwrap();
+            assert_eq!(inside.to_rgba8(), picture);
+        }
         let names = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(names, images.len() + 1);
         std::fs::remove_dir_all(&dir).unwrap();
