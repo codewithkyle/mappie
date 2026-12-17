@@ -72,13 +72,13 @@ fn all() -> Vec<Tool> {
     vec![
         Tool {
             name: "search_assets",
-            description: "Finds furniture and objects by what they are. Each result is one kind of thing: its id, name, size in cells, folder, and the colours it comes in with how many variants of each. Ids work everywhere an asset is asked for: \"812\" lets Mappie pick the colour that matches the level, \"812/walnut\" picks the colour, and \"812/walnut/2\" one variant. Use plain words, a colour or wood if it matters, and one kind of thing per query.",
+            description: "Finds furniture and objects by what they are. Each result is one kind of thing: its id, name, size in cells, folder, and the colours it comes in with how many variants of each. Ids work everywhere an asset is asked for: \"812\" lets Mappie pick the colour that matches the level, \"812/walnut\" picks the colour, and \"812/walnut/2\" one variant. Use plain words, a colour or wood if it matters, and one kind of thing per query. Results also name the tags packs give that have the words, with how many kinds each has: a tag can gather a theme from all over a pack, so list one with `tags` to see more to choose from.",
             input: json!({
                 "type": "object",
                 "properties": {
                     "queries": {"type": "array", "items": {"type": "string"}, "description": "Such as [\"walnut bed\", \"nightstand\", \"red rug\"]"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags as results named them, to list what's in them. Such as [\"[FA] Nursery\"]"},
                 },
-                "required": ["queries"],
             }),
         },
         Tool {

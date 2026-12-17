@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use glam::Vec2;
 use mappie_assets::AssetLibrary;
@@ -69,6 +70,9 @@ struct Work<'w> {
     room: Room,
     style: Style,
     edit: Option<Edit>,
+    /// Orders search results that are as good as each other, differently
+    /// from one request to the next.
+    seed: u64,
 }
 
 impl<'a> Assistant<'a> {
@@ -131,6 +135,9 @@ impl<'a> Assistant<'a> {
             doc,
             room,
             edit: None,
+            seed: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |t| t.as_nanos() as u64),
         };
         let (system, tools) = (system(provider.sees()), tools(provider.sees()));
         loop {
@@ -218,15 +225,30 @@ impl<'a> Assistant<'a> {
     fn search(&self, work: &Work, input: &Value) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Input {
+            #[serde(default)]
             queries: Vec<String>,
+            #[serde(default)]
+            tags: Vec<String>,
         }
-        let Input { queries } = read(input)?;
+        let Input { queries, tags } = read(input)?;
         let scale = usual_scale(&work.doc.levels[self.level]).unwrap_or(0.8);
+        let describe = |found: crate::search::Results| {
+            found.describe(|p| self.sizes.get(p), scale, work.doc.grid.cell_size)
+        };
         let mut out = String::new();
         for q in &queries {
-            let found = self.assets.search(q, &work.style);
-            let told = found.describe(|p| self.sizes.get(p), scale, work.doc.grid.cell_size);
-            let _ = writeln!(out, "\"{q}\":\n{told}");
+            let found = self.assets.search(q, &work.style, work.seed);
+            let _ = writeln!(out, "\"{q}\":\n{}", describe(found));
+        }
+        for t in &tags {
+            let told = match self.assets.in_tag(t, &work.style, work.seed) {
+                Ok(found) => describe(found),
+                Err(why) => format!("{why}\n"),
+            };
+            let _ = writeln!(out, "In tag \"{t}\":\n{told}");
+        }
+        if out.is_empty() {
+            return Err("give queries or tags".into());
         }
         Ok(out)
     }

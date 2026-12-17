@@ -232,6 +232,12 @@ enum Command {
         /// Colours to list first, as a level's style.
         #[arg(long, value_delimiter = ',')]
         style: Vec<String>,
+        /// List what's in this tag instead.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Orders results that are as good as each other.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
         #[arg(long, default_value = "dd/Dungeondraft.pck")]
         dd: PathBuf,
         #[arg(long, default_value = "samples")]
@@ -484,6 +490,8 @@ fn main() -> Result<()> {
         Command::Search {
             query,
             style,
+            tag,
+            seed,
             dd,
             packs,
         } => {
@@ -497,7 +505,12 @@ fn main() -> Result<()> {
                 colours: style,
                 ..assets.style(&mappie_doc::Document::new(1, 1), 0)
             };
-            let results = assets.search(&query.join(" "), &style);
+            let results = match &tag {
+                Some(tag) => assets
+                    .in_tag(tag, &style, seed)
+                    .map_err(anyhow::Error::msg)?,
+                None => assets.search(&query.join(" "), &style, seed),
+            };
             let searched = start.elapsed();
             let sizes = DrawnSizes::new(&lib);
             let start = Instant::now();

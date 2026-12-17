@@ -4,8 +4,13 @@
 //!
 //! Assets go by ids like "812/walnut/2": the kind, its colour and which of
 //! those it is. The last parts can be left off.
+//!
+//! The tags packs give their assets count as words of theirs too, and can
+//! be listed whole: a tag can gather a theme, such as a nursery, from all
+//! over a pack's folders.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use glam::Vec2;
@@ -136,6 +141,10 @@ const FILLER: [&str; 10] = [
 /// How many kinds a search lists, and colours for each.
 const LISTED: usize = 10;
 const COLOURS_LISTED: usize = 8;
+/// How many kinds a tag's listing has.
+const LISTED_IN_TAG: usize = 20;
+/// How many tags a search mentions.
+const TAGS_LISTED: usize = 6;
 
 /// Variants of one thing, colours included.
 #[derive(Debug)]
@@ -144,10 +153,23 @@ struct AssetKind {
     name: Vec<String>,
     folder: String,
     folder_words: Vec<String>,
+    /// The words of its tags.
+    tag_words: Vec<String>,
     /// Who made its pack, by its place in [`Assets::makers`].
     maker: usize,
     /// By colour, "" for those that have none.
     colours: BTreeMap<String, Vec<AssetPath>>,
+}
+
+/// A tag packs give their assets.
+#[derive(Debug)]
+struct Tag {
+    name: String,
+    /// Those of its name, without the pack's mark: "[FA] Food - Fish" is
+    /// food and fish.
+    words: Vec<String>,
+    /// The kinds it has, by their place in [`Assets::kinds`].
+    kinds: Vec<usize>,
 }
 
 /// Every object in the loaded packs, by kind.
@@ -156,6 +178,7 @@ pub struct Assets {
     makers: Vec<String>,
     /// Whose each pack is, by its id.
     packs: HashMap<String, usize>,
+    tags: Vec<Tag>,
 }
 
 /// What new things should look like, to match what's there.
@@ -188,19 +211,26 @@ pub struct Results {
     pub matched: usize,
     /// Nothing matched all the words, so these match only some.
     pub partly: bool,
+    /// Tags with the words, and how many kinds each has.
+    pub tags: Vec<(String, usize)>,
+    /// How many more tags have them.
+    pub more_tags: usize,
 }
 
 impl Assets {
     pub fn new(lib: &AssetLibrary) -> Self {
         let metas = lib.packs().iter().filter_map(|p| p.meta.as_ref());
         let makers = metas.map(|m| (m.id.clone(), m.author.clone()));
-        Self::from_paths(lib.textures().map(|(p, _)| p), makers)
+        let tags = lib.tags().iter().map(|(t, p)| (t.as_str(), p.as_slice()));
+        Self::from_paths(lib.textures().map(|(p, _)| p), makers, tags)
     }
 
-    /// `packs` are packs' ids and makers.
+    /// `packs` are packs' ids and makers, and `tags` the tags packs give
+    /// their assets.
     fn from_paths<'a>(
         paths: impl Iterator<Item = &'a str>,
         packs: impl Iterator<Item = (String, String)>,
+        tags: impl Iterator<Item = (&'a str, &'a [String])>,
     ) -> Self {
         // The first is for what's in no known pack: Dungeondraft's own.
         let mut makers = vec![String::new()];
@@ -221,6 +251,8 @@ impl Assets {
         paths.sort_unstable();
         let mut kinds: Vec<AssetKind> = Vec::new();
         let mut index: HashMap<(&str, Vec<String>), usize> = HashMap::new();
+        let mut kind_of: HashMap<&str, usize> = HashMap::new();
+        let mut in_pack: HashMap<&str, usize> = HashMap::new();
         for path in paths {
             let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
             let (name, colour) = name_and_colour(file);
@@ -232,6 +264,7 @@ impl Assets {
                     name: name.clone(),
                     folder: shown.trim_matches('/').replace('_', " "),
                     folder_words: words(shown),
+                    tag_words: Vec::new(),
                     maker: pack_of(folder)
                         .and_then(|p| packs.get(p))
                         .copied()
@@ -242,11 +275,48 @@ impl Assets {
             });
             let colours = &mut kinds[kind].colours;
             colours.entry(colour).or_default().push(path.to_owned());
+            kind_of.insert(path, kind);
+            *in_pack
+                .entry(pack_of(path).unwrap_or_default())
+                .or_default() += 1;
+        }
+        let mut kept = Vec::new();
+        for (name, paths) in tags {
+            // Colours are told apart already.
+            if name.eq_ignore_ascii_case("colorable") {
+                continue;
+            }
+            let (mut of, mut counts) = (BTreeSet::new(), HashMap::new());
+            for p in paths.iter().filter_map(|p| kind_of.get_key_value(&**p)) {
+                of.insert(*p.1);
+                *counts.entry(pack_of(p.0).unwrap_or_default()).or_insert(0) += 1;
+            }
+            // A tag for all of a pack says only whose it is.
+            let whole = counts.iter().any(|(pack, n)| in_pack.get(pack) == Some(n));
+            if of.is_empty() || whole {
+                continue;
+            }
+            let shown = name.split_once(']').map_or(name, |(_, rest)| rest);
+            let words = words(shown);
+            for &k in &of {
+                let has = &mut kinds[k].tag_words;
+                for w in &words {
+                    if !has.contains(w) {
+                        has.push(w.clone());
+                    }
+                }
+            }
+            kept.push(Tag {
+                name: name.to_owned(),
+                words,
+                kinds: of.into_iter().collect(),
+            });
         }
         Self {
             kinds,
             makers,
             packs,
+            tags: kept,
         }
     }
 
@@ -290,56 +360,131 @@ impl Assets {
     }
 
     /// The kinds that best match `query`'s words, those in `style` first.
-    pub fn search(&self, query: &str, style: &Style) -> Results {
+    /// Those that match as well as each other come in an order `seed`
+    /// picks, so that one request after another doesn't always get the
+    /// same few.
+    pub fn search(&self, query: &str, style: &Style, seed: u64) -> Results {
         let mut query = words(query);
         query.retain(|w| !FILLER.contains(&&**w));
         if query.is_empty() {
             return Results::default();
         }
-        let maker = style.maker.as_ref();
-        let maker = maker.and_then(|m| self.makers.iter().position(|n| n == m));
+        let maker = self.maker(style);
         let mut matches: Vec<(Score, usize)> = Vec::new();
         for (i, kind) in self.kinds.iter().enumerate() {
             if let Some(mut score) = kind.score(&query) {
-                if maker.is_some_and(|m| m != kind.maker) {
-                    score.worth -= 1.5;
-                }
-                // Art for recolouring is a glaring red as it is.
-                if !score.colours.is_empty()
-                    && score.colours.iter().all(|c| c.contains("colorable"))
-                {
-                    score.worth -= 1.5;
-                }
+                score.worth += self.in_style(kind, &score.colours, maker);
                 matches.push((score, i));
             }
         }
         let most = matches.iter().map(|(s, _)| s.words).max().unwrap_or(0);
         matches.retain(|(s, _)| s.words == most);
-        matches.sort_by(|(a, i), (b, j)| b.worth.total_cmp(&a.worth).then(i.cmp(j)));
+        rank(&mut matches, |s| s.worth, seed);
         let all = matches.first().is_some_and(|(s, _)| s.all);
         if all {
             matches.retain(|(s, _)| s.all);
         }
         let matched = matches.len();
-        let found = matches.into_iter().take(LISTED).map(|(score, i)| {
-            let kind = &self.kinds[i];
-            let colours = in_style(score.colours, style);
-            let counted = |c: &&str| ((*c).to_owned(), kind.colours[*c].len());
-            Found {
-                id: (i + 1).to_string(),
-                name: kind.name.join(" "),
-                folder: kind.folder.clone(),
-                example: kind.colours[colours[0]][0].clone(),
-                colours: colours.iter().map(counted).collect(),
-                maker: maker
-                    .filter(|&m| m != kind.maker)
-                    .map(|_| self.makers[kind.maker].clone()),
-            }
-        });
+        let found = matches.into_iter().take(LISTED);
+        let found = found.map(|(score, i)| self.found(i, score.colours, style, maker));
+        let mut tags: Vec<(usize, &Tag)> = (self.tags.iter())
+            .filter_map(|t| {
+                let has = |q: &&String| t.words.iter().any(|w| alike(w, q) > 0.0);
+                let has = query
+                    .iter()
+                    .filter(|q| !COLOURS.contains(&&***q))
+                    .filter(has);
+                Some(has.count()).filter(|&n| n > 0).map(|n| (n, t))
+            })
+            .collect();
+        tags.sort_by_key(|(n, t)| (Reverse(*n), Reverse(t.kinds.len())));
         Results {
             found: found.collect(),
             matched,
             partly: !all,
+            more_tags: tags.len().saturating_sub(TAGS_LISTED),
+            tags: (tags.into_iter().take(TAGS_LISTED))
+                .map(|(_, t)| (t.name.clone(), t.kinds.len()))
+                .collect(),
+        }
+    }
+
+    /// The kinds a tag has, plainest first, `seed` ordering those that are
+    /// as plain as each other. A tag can be named without its pack's mark,
+    /// so "Graves" is "[FA] Graves", and all such.
+    pub fn in_tag(&self, tag: &str, style: &Style, seed: u64) -> Result<Results, String> {
+        let tag = tag.trim();
+        let named = |t: &&Tag| t.name.eq_ignore_ascii_case(tag);
+        let mut tags: Vec<&Tag> = self.tags.iter().filter(named).collect();
+        if tags.is_empty() {
+            let unmarked = |t: &&Tag| {
+                let shown = t.name.split_once(']').map_or(&*t.name, |(_, rest)| rest);
+                shown.trim().eq_ignore_ascii_case(tag)
+            };
+            tags = self.tags.iter().filter(unmarked).collect();
+        }
+        if tags.is_empty() {
+            return Err(format!(
+                "there's no tag \"{tag}\"; give one as a search listed it"
+            ));
+        }
+        let kinds: BTreeSet<usize> = tags.iter().flat_map(|t| t.kinds.iter().copied()).collect();
+        let maker = self.maker(style);
+        let mut matches: Vec<(f32, usize)> = (kinds.into_iter())
+            .map(|i| {
+                let kind = &self.kinds[i];
+                let colours: Vec<&str> = kind.colours.keys().map(String::as_str).collect();
+                let worth = kind.plainness(&[]) + self.in_style(kind, &colours, maker);
+                (worth, i)
+            })
+            .collect();
+        rank(&mut matches, |w| *w, seed);
+        let matched = matches.len();
+        let found = matches.into_iter().take(LISTED_IN_TAG).map(|(_, i)| {
+            let colours = self.kinds[i].colours.keys().map(String::as_str).collect();
+            self.found(i, colours, style, maker)
+        });
+        Ok(Results {
+            found: found.collect(),
+            matched,
+            ..Results::default()
+        })
+    }
+
+    /// The style's maker, by their place in [`Self::makers`].
+    fn maker(&self, style: &Style) -> Option<usize> {
+        let maker = style.maker.as_ref();
+        maker.and_then(|m| self.makers.iter().position(|n| n == m))
+    }
+
+    /// What `kind` loses for not being in the style, if it does: with
+    /// `colours`, those it would be listed in.
+    fn in_style(&self, kind: &AssetKind, colours: &[&str], maker: Option<usize>) -> f32 {
+        let mut worth = 0.0;
+        if maker.is_some_and(|m| m != kind.maker) {
+            worth -= 1.5;
+        }
+        // Art for recolouring is a glaring red as it is.
+        if !colours.is_empty() && colours.iter().all(|c| c.contains("colorable")) {
+            worth -= 1.5;
+        }
+        worth
+    }
+
+    /// One line of results: kind `i` in `colours`.
+    fn found(&self, i: usize, colours: Vec<&str>, style: &Style, maker: Option<usize>) -> Found {
+        let kind = &self.kinds[i];
+        let colours = in_style(colours, style);
+        let counted = |c: &&str| ((*c).to_owned(), kind.colours[*c].len());
+        Found {
+            id: (i + 1).to_string(),
+            name: kind.name.join(" "),
+            folder: kind.folder.clone(),
+            example: kind.colours[colours[0]][0].clone(),
+            colours: colours.iter().map(counted).collect(),
+            maker: maker
+                .filter(|&m| m != kind.maker)
+                .map(|_| self.makers[kind.maker].clone()),
         }
     }
 
@@ -427,7 +572,9 @@ impl AssetKind {
             colours: self.colours.keys().map(String::as_str).collect(),
         };
         for q in query {
-            let (name, folder) = (best(&self.name, q), best(&self.folder_words, q));
+            let name = best(&self.name, q);
+            // A tag is much like a folder.
+            let folder = best(&self.folder_words, q).max(best(&self.tag_words, q));
             if name > 0.0 || folder > 0.0 {
                 // In both is best: a rug among the rugs, not a rug beater.
                 out.worth += 3.0 * name + if name > 0.0 { 0.5 * folder } else { folder };
@@ -446,24 +593,47 @@ impl AssetKind {
         if out.words == 0 {
             return None;
         }
+        out.worth += self.plainness(query);
+        Some(out)
+    }
+
+    /// What it loses for being less than a whole, plain thing, unless
+    /// `query` asks for that.
+    fn plainness(&self, query: &[String]) -> f32 {
         // Plainer names first: "bed" rather than "bed warmer".
-        out.worth -= 0.2 * self.name.len() as f32;
+        let mut worth = -0.2 * self.name.len() as f32;
         let has = |words: &[String], list: &[&str]| {
             let unasked = |w: &&String| !query.iter().any(|q| alike(w, q) > 0.0);
             let mut unasked = words.iter().filter(unasked);
             unasked.any(|w| list.contains(&&*singular(w)))
         };
         if has(&self.name, &WRECKED) || has(&self.folder_words, &WRECKED) {
-            out.worth -= 3.0;
+            worth -= 3.0;
         }
         if has(&self.name, &PARTS) {
-            out.worth -= 2.0;
+            worth -= 2.0;
         }
         if has(&self.folder_words, &LESSER) {
-            out.worth -= 1.0;
+            worth -= 1.0;
         }
-        Some(out)
+        worth
     }
+}
+
+/// Sorts `matches` best first by what `worth` says. Those worth the same
+/// come in an order `seed` picks.
+fn rank<T>(matches: &mut [(T, usize)], worth: impl Fn(&T) -> f32, seed: u64) {
+    // Worths are made of tenths, give or take rounding.
+    let tenths = |t: &T| (worth(t) * 10.0).round() as i64;
+    matches.sort_by_cached_key(|(t, i)| (Reverse(tenths(t)), mix(seed ^ mix(*i as u64))));
+}
+
+/// Scrambles a number (SplitMix64's), so the order it gives looks random.
+fn mix(n: u64) -> u64 {
+    let mut z = n.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 impl Results {
@@ -519,6 +689,16 @@ impl Results {
         let more = self.matched - self.found.len();
         if more > 0 {
             let _ = writeln!(out, "{more} more kinds match; add words to narrow it down.");
+        }
+        if !self.tags.is_empty() {
+            let tags: Vec<String> = (self.tags.iter())
+                .map(|(t, n)| format!("\"{t}\" ({n})"))
+                .collect();
+            let _ = write!(out, "Tags with these words: {}", tags.join(", "));
+            if self.more_tags > 0 {
+                let _ = write!(out, " and {} more", self.more_tags);
+            }
+            out.push('\n');
         }
         out
     }
@@ -644,7 +824,7 @@ mod tests {
         let paths = paths.iter().map(String::as_str).chain([other]);
         let packs = [("a", "Ann"), ("b", "Bob")];
         let packs = packs.map(|(id, maker)| (id.to_owned(), maker.to_owned()));
-        Assets::from_paths(paths, packs.into_iter())
+        Assets::from_paths(paths, packs.into_iter(), std::iter::empty())
     }
 
     fn style(colours: &[&str]) -> Style {
@@ -655,7 +835,7 @@ mod tests {
     }
 
     fn names(query: &str) -> Vec<String> {
-        let found = assets().search(query, &style(&[])).found;
+        let found = assets().search(query, &style(&[]), 0).found;
         found.into_iter().map(|f| f.name).collect()
     }
 
@@ -676,10 +856,10 @@ mod tests {
     #[test]
     fn a_search_narrows_colours_and_says_when_it_falls_short() {
         let a = assets();
-        let r = a.search("walnut bed", &style(&[]));
+        let r = a.search("walnut bed", &style(&[]), 0);
         assert_eq!(r.found[0].colours, [("walnut".to_owned(), 1)]);
         assert!(!r.partly);
-        let r = a.search("enormous bed", &style(&["walnut"]));
+        let r = a.search("enormous bed", &style(&["walnut"]), 0);
         assert!(r.partly);
         // The level's colour comes first.
         let colours: Vec<&str> = r.found[0].colours.iter().map(|(c, _)| &**c).collect();
@@ -696,7 +876,7 @@ mod tests {
     #[test]
     fn ids_can_leave_the_rest_to_the_levels_style() {
         let a = assets();
-        let bed = &a.search("double bed", &style(&[])).found[0].id;
+        let bed = &a.search("double bed", &style(&[]), 0).found[0].id;
         let ends = |id: &str, style: &Style| -> String {
             let path = a.resolve(id, style).unwrap();
             path.rsplit('/').next().unwrap().to_owned()
@@ -710,7 +890,7 @@ mod tests {
             ends(&format!("{bed}/dark/2"), &style(&[])),
             "Double_Bed_Dark_B_2x2.webp"
         );
-        let pot = &a.search("pot", &style(&[])).found[0].id;
+        let pot = &a.search("pot", &style(&[]), 0).found[0].id;
         assert_eq!(ends(&format!("{pot}/2"), &style(&[])), "Pot_B_1x1.webp");
         // Every asset's full id leads back to it.
         for (id, path) in a
@@ -731,5 +911,96 @@ mod tests {
             let said = a.resolve(id, &style(&[])).unwrap_err();
             assert!(said.contains(why), "{said}");
         }
+    }
+
+    /// Ann's pack, with a nursery and a pack's own tag, and Bob's whole
+    /// pack tagged with its name.
+    fn tagged() -> Assets {
+        let path = |pack: &str, f: &str| format!("res://packs/{pack}/textures/objects/{f}");
+        let paths = [
+            path("a", "Furniture/Cots/Cot_Wood_A_1x2.webp"),
+            path("a", "Furniture/Chairs/Highchair_Wood_A_1x1.webp"),
+            path("a", "Furniture/Chairs/Chair_Wood_A_1x1.webp"),
+            path("a", "Decor/Rugs/Rug_Red_A_2x2.webp"),
+            path("b", "Decor/Lamp_A_1x1.webp"),
+            path("b", "Decor/Bench_A_2x1.webp"),
+        ];
+        let tags = [
+            ("[A] Nursery", vec![paths[0].clone(), paths[1].clone()]),
+            ("Colorable", vec![paths[3].clone()]),
+            ("Bob's City Pack", vec![paths[4].clone(), paths[5].clone()]),
+            ("Only elsewhere", vec![path("c", "Thing.webp")]),
+        ];
+        let packs = [("a", "Ann"), ("b", "Bob")];
+        let packs = packs.map(|(id, maker)| (id.to_owned(), maker.to_owned()));
+        Assets::from_paths(
+            paths.iter().map(String::as_str),
+            packs.into_iter(),
+            tags.iter().map(|(t, p)| (*t, p.as_slice())),
+        )
+    }
+
+    #[test]
+    fn tags_are_words_and_can_be_listed() {
+        let a = tagged();
+        let names =
+            |r: Results| -> BTreeSet<String> { r.found.into_iter().map(|f| f.name).collect() };
+        let found = a.search("nursery", &style(&[]), 0);
+        assert_eq!(
+            names(found.clone()),
+            BTreeSet::from(["cot wood".into(), "highchair wood".into()])
+        );
+        assert_eq!(found.tags, [("[A] Nursery".to_owned(), 2)]);
+        let text = found.describe(|_| None, 0.8, 256.0);
+        assert!(
+            text.contains("Tags with these words: \"[A] Nursery\" (2)"),
+            "{text}"
+        );
+        // Tags for a whole pack or for colours, or with nothing loaded, say
+        // nothing of what things are.
+        assert!(a.search("city", &style(&[]), 0).found.is_empty());
+        assert!(a.search("colorable", &style(&[]), 0).found.is_empty());
+        assert_eq!(a.tags.len(), 1);
+
+        for name in ["[A] Nursery", "[a] nursery", " Nursery "] {
+            let listed = a.in_tag(name, &style(&[]), 0).unwrap();
+            assert_eq!(listed.matched, 2);
+            assert_eq!(
+                names(listed),
+                BTreeSet::from(["cot wood".into(), "highchair wood".into()])
+            );
+        }
+        let said = a.in_tag("Bob's City Pack", &style(&[]), 0).unwrap_err();
+        assert!(said.contains("no tag"), "{said}");
+    }
+
+    #[test]
+    fn what_ties_comes_in_a_different_order_for_each_seed() {
+        let animals = [
+            "Cat", "Dog", "Owl", "Ram", "Elk", "Fox", "Bat", "Yak", "Eel", "Ape", "Cow", "Pig",
+        ];
+        let mut paths = vec!["res://packs/a/textures/objects/Statues/Statue_A_1x1.webp".to_owned()];
+        paths.extend(
+            animals.map(|a| format!("res://packs/a/textures/objects/Statues/Statue_{a}_1x1.webp")),
+        );
+        paths.push("res://packs/a/textures/objects/Statues/Statue_Big_Cat_1x1.webp".into());
+        let packs = std::iter::once(("a".to_owned(), "Ann".to_owned()));
+        let a = Assets::from_paths(paths.iter().map(String::as_str), packs, std::iter::empty());
+        let order = |seed| -> Vec<String> {
+            let found = a.search("statue", &style(&[]), seed).found;
+            found.into_iter().map(|f| f.name).collect()
+        };
+        let orders: HashSet<Vec<String>> = (0..8).map(order).collect();
+        assert!(orders.len() > 4, "{orders:?}");
+        for o in &orders {
+            // The plainest is still first, and the wordier one never takes
+            // the place of what's as good but plainer.
+            assert_eq!(o[0], "statue");
+            assert!(!o.contains(&"statue big cat".to_owned()), "{o:?}");
+        }
+        // Ten listed of thirteen, so a seed changes what's seen too.
+        let seen: HashSet<&String> = orders.iter().flatten().collect();
+        assert!(seen.len() > LISTED, "{seen:?}");
+        assert_eq!(order(5), order(5));
     }
 }
