@@ -4815,6 +4815,91 @@ fn the_look_and_clouds_are_set_on_the_global_page() {
     assert!(egui_kittest::kittest::NodeT::accesskit_node(&exposure).is_disabled());
 }
 
+/// Writes a 256 by 16 strip that turns colours to grey, darker by `dim`.
+fn grey_lut(name: &str, dim: f32) -> PathBuf {
+    let strip = image::RgbImage::from_fn(256, 16, |x, y| {
+        let [r, g, b] = [x % 16, y, x / 16].map(|s| s as f32 * 17.0);
+        image::Rgb([((0.3 * r + 0.6 * g + 0.1 * b) * dim) as u8; 3])
+    });
+    let path = scratch_file(name);
+    strip.save(&path).unwrap();
+    path
+}
+
+#[test]
+fn luts_are_added_chosen_and_saved_with_the_map() {
+    let Some(mut h) = harness() else { return };
+    let look = |h: &Harness<App>| current_level(h).look;
+    let names = |h: &Harness<App>| -> Vec<String> {
+        let luts = &h.state().doc.as_ref().unwrap().doc.luts;
+        luts.iter().map(|l| l.name.clone()).collect()
+    };
+    h.get_by_label("Global").click();
+    h.run_steps(2);
+    for group in [crate::levels::LEVELS, "Look"] {
+        fold(&mut h, group);
+    }
+    let disabled = |h: &Harness<App>, role, name: &str| {
+        let node = h.get_by_role_and_label(role, name);
+        egui_kittest::kittest::NodeT::accesskit_node(&node).is_disabled()
+    };
+    assert!(disabled(&h, Role::Slider, "LUT strength"));
+    assert!(disabled(&h, Role::Button, "Remove LUT"));
+    shot(&mut h, "lut-none");
+
+    // Adding one uses it.
+    h.state_mut()
+        .add_lut(&grey_lut("A film look with a long name.png", 1.0));
+    h.run_steps(3);
+    let film = look(&h).lut.expect("it's in use");
+    assert!(h.state().doc.as_ref().unwrap().settings_changed);
+    h.state_mut().add_lut(&grey_lut("Dim.png", 0.5));
+    h.run_steps(3);
+    assert_eq!(names(&h), ["A film look with a long name", "Dim"]);
+    assert_ne!(look(&h).lut, Some(film));
+    shot(&mut h, "lut-dim");
+    h.get_by_role_and_label(Role::ComboBox, "LUT").click();
+    h.run_steps(2);
+    shot(&mut h, "lut-choosing");
+    h.get_by_label("A film look with a long name").click();
+    h.run_steps(3);
+    assert_eq!(look(&h).lut, Some(film));
+    h.get_by_role_and_label(Role::Slider, "LUT strength")
+        .set_value_accesskit(0.75);
+    h.run_steps(3);
+    assert_eq!(look(&h).lut_strength, 0.75);
+    shot(&mut h, "lut-film");
+
+    // Presets leave it alone.
+    h.get_by_role_and_label(Role::ComboBox, "Preset").click();
+    h.run_steps(2);
+    h.get_by_label("Cold crypt").click();
+    h.run_steps(3);
+    assert_eq!(look(&h).warmth, -0.35);
+    assert_eq!((look(&h).lut, look(&h).lut_strength), (Some(film), 0.75));
+
+    // The map's file has them, so the pictures aren't needed again.
+    let path = scratch_file("luts.mappie");
+    assert!(h.state_mut().save_to(path.clone()));
+    let back = mappie_doc::Document::open(&path).unwrap();
+    assert_eq!(back.luts, h.state().doc.as_ref().unwrap().doc.luts);
+    assert_eq!(back.levels[h.state().level].look, look(&h));
+
+    h.get_by_role_and_label(Role::Button, "Remove LUT").click();
+    h.run_steps(3);
+    assert_eq!(look(&h).lut, None);
+    assert_eq!(names(&h), ["Dim"]);
+    assert!(h.state().doc.as_ref().unwrap().settings_changed);
+
+    // A picture that isn't one is turned down.
+    let path = scratch_file("not a lut.png");
+    image::RgbImage::new(30, 20).save(&path).unwrap();
+    h.state_mut().add_lut(&path);
+    let error = h.state_mut().error.take().unwrap();
+    assert!(error.contains("30 × 20"), "{error}");
+    assert_eq!(names(&h), ["Dim"]);
+}
+
 #[test]
 fn glow_is_set_on_objects_and_terrain_textures() {
     let Some(mut h) = harness() else { return };

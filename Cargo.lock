@@ -2360,6 +2360,7 @@ dependencies = [
  "dd-format",
  "glam",
  "i_overlay",
+ "image",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

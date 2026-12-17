@@ -100,6 +100,7 @@ pub fn import_dungeondraft(
         },
         lighting: Lighting::default(),
         water_effects: Default::default(),
+        luts: Vec::new(),
         levels,
         imported_from: Some(ImportSource {
             file_name: file_name.into(),

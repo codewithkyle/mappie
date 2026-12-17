@@ -35,7 +35,8 @@ struct Params {
     /// 1 to lay the map over `backdrop`, which shows where `src` isn't
     /// opaque. `src` has nothing else there.
     backed: u32,
-    _pad: u32,
+    /// How much of what `lut` does shows; 0 without one.
+    lut_strength: f32,
     /// Where the view's top-left corner is on `backdrop`, and how much of
     /// it the view covers.
     backdrop_from: vec2<f32>,
@@ -61,6 +62,9 @@ struct Params {
 @group(0) @binding(8) var soft_light: texture_2d<f32>;
 /// A finished picture of what's behind the map, sRGB-encoded.
 @group(0) @binding(9) var backdrop: texture_2d<f32>;
+/// What each colour becomes, by its red, green and blue, all
+/// sRGB-encoded.
+@group(0) @binding(10) var lut: texture_3d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -115,8 +119,23 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
     return mix(held, shoulder(c), w);
 }
 
+/// What the LUT makes of `c`. It's made for finished pictures, so it takes
+/// and gives colours as they'd be saved.
+fn looked_up(c: vec3<f32>) -> vec3<f32> {
+    if params.lut_strength <= 0.0 {
+        return c;
+    }
+    let encoded = linear_to_srgb(clamp(c, vec3(0.0), vec3(1.0)));
+    // The first and last steps are at the middles of the outer texels.
+    let steps = f32(textureDimensions(lut).x);
+    let at = (encoded * (steps - 1.0) + 0.5) / steps;
+    let found = textureSampleLevel(lut, light_sampler, at, 0.0).rgb;
+    return srgb_to_linear(mix(encoded, found, params.lut_strength));
+}
+
 /// The look (`mappie_doc::Look`) given to lit light `c`: white balance,
-/// contrast, the tone curve, saturation, then tints for dark and bright.
+/// contrast, the tone curve, saturation, tints for dark and bright, then
+/// the LUT.
 fn finish(c_in: vec3<f32>) -> vec3<f32> {
     var c = max(c_in * params.white, vec3(0.0));
     // Contrast spreads brightness about mid grey, keeping colours.
@@ -129,7 +148,7 @@ fn finish(c_in: vec3<f32>) -> vec3<f32> {
     c = max(vec3(y2) + (c - vec3(y2)) * params.saturation, vec3(0.0));
     // How bright it looks, 0 to 1, picks between the tints.
     let t = smoothstep(0.05, 0.4, pow(luma(c), 1.0 / 2.2));
-    return c * mix(params.shadow_tint, params.light_tint, t);
+    return looked_up(c * mix(params.shadow_tint, params.light_tint, t));
 }
 
 fn dither_hash(x: u32) -> u32 {
@@ -181,7 +200,9 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
             if params.layered == 1u {
                 rgb = mix(below, rgb, clamp(drawn.a, 0.0, 1.0));
             }
-            spill = clamp(finish(b * params.bloom_strength), vec3(0.0), vec3(1.0));
+            // Where none spills a LUT may still turn black into something.
+            let none = looked_up(vec3(0.0));
+            spill = clamp(finish(b * params.bloom_strength) - none, vec3(0.0), vec3(1.0));
             grain = dither(vec2<i32>(floor(world * params.zoom)));
         }
     }

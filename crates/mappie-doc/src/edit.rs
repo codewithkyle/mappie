@@ -920,6 +920,7 @@ mod tests {
             object_shadows: Default::default(),
             lighting: Default::default(),
             water_effects: Default::default(),
+            luts: Vec::new(),
             levels: vec![Level {
                 objects: vec![object(1, 0.0), object(2, 10.0), object(3, 20.0)],
                 ..Default::default()

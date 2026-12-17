@@ -24,6 +24,8 @@ use crate::tint;
 /// The tool rail's width and each tile in it, in points.
 pub const RAIL_WIDTH: f32 = 62.0;
 const RAIL_TILE: egui::Vec2 = egui::vec2(50.0, 50.0);
+/// How wide the box to choose a LUT in is, which leaves room for buttons.
+const LUT_WIDTH: f32 = 110.0;
 
 /// The ways of changing what's over what: its icon, its keys, and what it
 /// does, for the Edit menu and a selection's properties.
@@ -1108,6 +1110,8 @@ impl App {
         };
         let look = &mut level.look;
         let before = *look;
+        let luts = &open.doc.luts;
+        let (mut add_lut, mut remove_lut) = (false, None);
         theme::fold(ui, "Look", "", false, |ui| {
             ui.add_enabled_ui(lit, |ui| {
                 theme::form(ui, "look", |ui| {
@@ -1119,7 +1123,7 @@ impl App {
                         .show_ui(ui, |ui| {
                             for preset in mappie_doc::look::Preset::ALL {
                                 if ui.selectable_label(false, preset.name()).clicked() {
-                                    *look = preset.look();
+                                    look.start_from(preset);
                                 }
                             }
                         })
@@ -1164,6 +1168,59 @@ impl App {
                         .on_hover_text("A colour the bright parts take on; white for none");
                     theme::color_button(ui, &mut look.light_tint);
                     ui.end_row();
+
+                    let label = ui.label("LUT").on_hover_text(
+                        "A picture that says what each colour becomes, made in a photo or \
+                         video editor. It goes over the rest of the look. LUTs are saved \
+                         in the map's file.",
+                    );
+                    let chosen = look.lut.and_then(|id| luts.iter().find(|l| l.id == id));
+                    ui.horizontal(|ui| {
+                        let name = chosen.map_or("None", |l| &l.name);
+                        ui.scope(|ui| {
+                            // However long its name is.
+                            ui.set_max_width(LUT_WIDTH);
+                            egui::ComboBox::from_id_salt("look lut")
+                                .selected_text(name)
+                                .width(LUT_WIDTH)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut look.lut, None, "None");
+                                    for lut in luts {
+                                        let id = Some(lut.id);
+                                        ui.selectable_value(&mut look.lut, id, &lut.name);
+                                    }
+                                })
+                                .response
+                                .on_hover_text(name)
+                                .labelled_by(label.id);
+                        });
+                        add_lut = theme::icon_button(ui, icon::PLUS, false, true, "Add LUT")
+                            .on_hover_text("Add a LUT from a picture: a strip, a grid or a HALD")
+                            .clicked();
+                        let remove = theme::icon_button(
+                            ui,
+                            icon::TRASH,
+                            false,
+                            chosen.is_some(),
+                            "Remove LUT",
+                        )
+                        .on_hover_text("Take this LUT out of the map, for every level");
+                        if remove.clicked() {
+                            remove_lut = look.lut;
+                        }
+                    });
+                    ui.end_row();
+
+                    let label = ui
+                        .label("LUT strength")
+                        .on_hover_text("How much of what the LUT does shows");
+                    ui.add_enabled(
+                        chosen.is_some(),
+                        egui::Slider::new(&mut look.lut_strength, 0.0..=1.0).max_decimals(2),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
                 });
             });
         });
@@ -1204,11 +1261,46 @@ impl App {
                 });
             });
         });
-        if *look != before {
+        let changed = *look != before;
+        if let Some(id) = remove_lut {
+            open.doc.remove_lut(id);
+        }
+        if changed || remove_lut.is_some() {
             open.settings_changed = true;
             levels::share(&mut open.doc, self.level);
             self.update_look();
         }
+        if add_lut
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("LUT picture", mappie_doc::lut::EXTENSIONS)
+                .pick_file()
+        {
+            self.add_lut(&path);
+        }
+    }
+
+    /// Puts the LUT in the picture at `path` into the map, and the current
+    /// level's colours through it.
+    pub(crate) fn add_lut(&mut self, path: &std::path::Path) {
+        let Some(open) = &mut self.doc else { return };
+        let cube = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| mappie_doc::lut::Cube::from_picture(&b).map_err(|e| e.to_string()));
+        let cube = match cube {
+            Ok(cube) => cube,
+            Err(e) => {
+                self.error = Some(format!("Adding the LUT {}: {e}", path.display()));
+                return;
+            }
+        };
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let id = open.doc.add_lut(&name, cube);
+        if let Some(level) = open.doc.levels.get_mut(self.level) {
+            level.look.lut = Some(id);
+        }
+        open.settings_changed = true;
+        levels::share(&mut open.doc, self.level);
+        self.update_look();
     }
 
     /// How water plays with light, on every level. Edits show live, without

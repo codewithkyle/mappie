@@ -4,6 +4,7 @@
 use glam::{UVec2, Vec2};
 use image::RgbaImage;
 use mappie_assets::AssetLibrary;
+use mappie_doc::lut::Cube;
 use mappie_doc::{Color, Document, Glow, Look, Pattern, Transform};
 use mappie_render::headless::Headless;
 use mappie_render::{Camera, ViewOptions};
@@ -402,4 +403,106 @@ fn gaps_leave_out_clouds_and_keep_the_rest_as_they_were() {
     assert!((0.3..0.7).contains(&left), "{left}");
     assert!(few > 0 && few < some / 2, "{few}");
     assert_eq!(none, 0);
+}
+
+/// A LUT as a strip of squares, 32 steps a side, from what it makes of a
+/// colour (0 to 1).
+fn lut(grade: impl Fn([f32; 3]) -> [f32; 3]) -> Cube {
+    let n = 32;
+    let strip = image::RgbImage::from_fn(n * n, n, |x, y| {
+        let steps = [x % n, y, x / n].map(|s| s as f32 / (n - 1) as f32);
+        image::Rgb(grade(steps).map(|c| (c * 255.0).round() as u8))
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    strip.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    Cube::from_picture(&png.into_inner()).unwrap()
+}
+
+#[test]
+fn a_lut_changes_the_finished_colours_as_it_says() {
+    let Some(mut gpu) = gpu() else { return };
+    let bloom = Look {
+        bloom: 0.5,
+        ..Look::default()
+    };
+    let plain = picture(&mut gpu, &map(bloom), Vec2::ZERO, UVec2::ZERO);
+    let swap = |[r, g, b]: [f32; 3]| [b, r, 0.2 + 0.5 * g];
+    let mut doc = map(bloom);
+    let swapped = doc.add_lut("Swapped", lut(swap));
+    let same = doc.add_lut("Same", lut(|c| c));
+    doc.levels[0].look.lut = Some(swapped);
+
+    // Off by a step for each time it's rounded, and the grain.
+    let check = |img: &RgbaImage, want: &dyn Fn([f32; 3]) -> [f32; 3], what: &str| {
+        for (p, q) in plain.pixels().zip(img.pixels()) {
+            let [r, g, b, _] = p.0.map(|c| f32::from(c) / 255.0);
+            let want = want([r, g, b]).map(|c| c * 255.0);
+            let off = (0..3).map(|i| (want[i] - f32::from(q[i])).abs());
+            assert!(off.fold(0.0, f32::max) <= 3.0, "{what}: {p:?} {q:?}");
+        }
+    };
+    let shot = |gpu: &mut Headless, doc: &Document| picture(gpu, doc, Vec2::ZERO, UVec2::ZERO);
+    check(&shot(&mut gpu, &doc), &swap, "all of it");
+    doc.levels[0].look.lut_strength = 0.5;
+    let half = |c: [f32; 3]| {
+        let to = swap(c);
+        std::array::from_fn(|i| (c[i] + to[i]) * 0.5)
+    };
+    check(&shot(&mut gpu, &doc), &half, "half of it");
+    doc.levels[0].look.lut_strength = 1.0;
+    doc.levels[0].look.lut = Some(same);
+    check(&shot(&mut gpu, &doc), &|c| c, "one that changes nothing");
+
+    // Another map's LUT with the same id isn't taken for this one's.
+    let mut other = map(bloom);
+    let id = other.add_lut("Swapped", lut(|[r, g, b]| [g, b, r]));
+    assert_eq!(id, swapped);
+    other.levels[0].look.lut = Some(id);
+    check(&shot(&mut gpu, &other), &|[r, g, b]| [g, b, r], "another");
+
+    other.remove_lut(id);
+    assert_eq!(shot(&mut gpu, &other), plain);
+}
+
+#[test]
+fn a_lut_that_lifts_black_puts_no_haze_over_the_level_below() {
+    let Some(mut gpu) = gpu() else { return };
+    let assets = AssetLibrary::new();
+    let mut doc = map(Look::default());
+    let mut below = doc.levels[0].clone();
+    below.id = 7;
+    below.elevation = -1.5;
+    below.own_settings = true;
+    below.patterns.truncate(1);
+    doc.levels.push(below);
+    // Only the pool is on the upper level, and it blooms.
+    doc.levels[0].patterns.remove(0);
+    doc.levels[0].look.bloom = 0.5;
+    doc.levels[0].own_settings = true;
+    let shot = |gpu: &mut Headless, doc: &Document| {
+        gpu.load_level(doc, 0, &assets);
+        gpu.load_lower(doc, 0, &assets);
+        let size = doc.grid.world_size();
+        let camera = Camera {
+            center: size * 0.5,
+            zoom: PX / CELL,
+        };
+        let options = ViewOptions {
+            show_grid: false,
+            show_lighting: true,
+            lower_blur: Some(0.1),
+            ..ViewOptions::default()
+        };
+        gpu.render(&camera, (size * PX / CELL).as_uvec2(), &options)
+    };
+    let plain = shot(&mut gpu, &doc);
+    let id = doc.add_lut("Faded", lut(|c| c.map(|c| 0.3 + 0.7 * c)));
+    doc.levels[0].look.lut = Some(id);
+    let faded = shot(&mut gpu, &doc);
+
+    let (pool, far) = (Vec2::new(4.0, 4.0), Vec2::new(14.0, 4.0));
+    println!("{:?} {:?}", at(&plain, pool), at(&faded, pool));
+    assert!(at(&faded, pool)[2] > at(&plain, pool)[2] + 10.0);
+    let off = brightness(at(&faded, far)) - brightness(at(&plain, far));
+    assert!(off.abs() <= 1.0, "{off}");
 }

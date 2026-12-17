@@ -510,6 +510,7 @@ impl App {
         let rs = &self.render_state;
         let mut renderer = rs.renderer.write();
         let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        r.set_luts(&rs.device, &rs.queue, &doc.luts);
         r.set_look(&level.look);
         r.set_water_effects(&doc.water_effects);
     }

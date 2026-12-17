@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Color;
+use crate::{Color, ElementId};
 
 /// A level's finishing touches. The default changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -30,6 +30,11 @@ pub struct Look {
     /// How bright something must be to bloom: 1 is as bright as the
     /// map's art in full light.
     pub bloom_threshold: f32,
+    /// The map's [`Lut`](crate::Lut) its colours go through last of all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lut: Option<ElementId>,
+    /// How much of what the LUT does shows: 0 for none, 1 for all of it.
+    pub lut_strength: f32,
 }
 
 impl Default for Look {
@@ -44,6 +49,8 @@ impl Default for Look {
             bloom: 0.0,
             bloom_size: 1.5,
             bloom_threshold: 0.9,
+            lut: None,
+            lut_strength: 1.0,
         }
     }
 }
@@ -60,6 +67,15 @@ impl Look {
             bloom: 0.3,
             ..Self::default()
         }
+    }
+
+    /// Starts over from `preset`. The LUT stays, as presets have none.
+    pub fn start_from(&mut self, preset: Preset) {
+        *self = Self {
+            lut: self.lut,
+            lut_strength: self.lut_strength,
+            ..preset.look()
+        };
     }
 
     pub fn has_bloom(&self) -> bool {

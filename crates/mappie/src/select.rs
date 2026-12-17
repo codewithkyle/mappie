@@ -1628,6 +1628,7 @@ mod tests {
             object_shadows: Default::default(),
             lighting: Default::default(),
             water_effects: Default::default(),
+            luts: Vec::new(),
             levels: vec![Level {
                 walls: vec![wall],
                 portals: vec![door],

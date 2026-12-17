@@ -25,6 +25,7 @@ mod bloom;
 pub mod glow;
 pub mod headless;
 pub mod lighting;
+mod luts;
 pub mod mesh;
 mod path_shadows;
 mod preview;
@@ -41,12 +42,13 @@ use std::time::{Duration, Instant};
 use glam::{Mat4, UVec2, Vec2};
 use mappie_assets::AssetLibrary;
 use mappie_doc::terrain::Region;
-use mappie_doc::{Document, DropShadow, Level, Look, Tiles, WaterEffects, levels, roofs, sun};
+use mappie_doc::{Document, DropShadow, Level, Look, Lut, Tiles, WaterEffects, levels, roofs, sun};
 use wgpu::util::DeviceExt;
 
 use backdrop::Backdrop;
 use bloom::{Bloom, BloomKey};
 use lighting::{Baked, LightBaker, LightGrid, OverheadMap, WaterLight};
+use luts::Luts;
 use mesh::{Batch, SceneMesh, Vertex};
 use path_shadows::{PathShadows, SHADE_FORMAT};
 use preview::{Defocus, Lower};
@@ -190,7 +192,7 @@ struct BlitParams {
     smoky: u32,
     layered: u32,
     backed: u32,
-    _pad: u32,
+    lut_strength: f32,
     backdrop_from: [f32; 2],
     backdrop_span: [f32; 2],
     background: [f32; 3],
@@ -623,6 +625,8 @@ pub struct Renderer {
     /// How the lit map is finished: set by relighting, and by
     /// [`Renderer::set_look`] between.
     look: Look,
+    /// The map's LUTs, for looks to pick from, set like `look`.
+    luts: Luts,
     /// How water plays with light, set like `look`.
     water_effects: WaterEffects,
     /// Counts rebuilds of the level's geometry and of what's over it
@@ -1039,6 +1043,16 @@ impl Renderer {
                 texture_entry(7),
                 texture_entry(8),
                 texture_entry(9),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1107,6 +1121,7 @@ impl Renderer {
             baker: LightBaker::new(device),
             bloom: Bloom::new(device),
             look: Look::default(),
+            luts: Luts::new(device),
             water_effects: WaterEffects::default(),
             geometry_generation: 0,
             light: None,
@@ -1131,6 +1146,7 @@ impl Renderer {
     /// they might be drawn again, which is until then. Load a level again
     /// afterwards.
     pub fn forget_textures(&mut self) {
+        self.luts.clear();
         self.lower = None;
         self.textures.clear();
         self.outlines.clear();
@@ -1709,6 +1725,7 @@ impl Renderer {
             .filter(|_| look.has_bloom())
             .map(|(_, view)| view);
         let backdrop = self.backdrop.as_ref();
+        let lut = look.lut.and_then(|id| self.luts.get(id));
         let params = BlitParams {
             encode_srgb: u32::from(self.encode_srgb),
             lit: u32::from(light.is_some()),
@@ -1727,7 +1744,7 @@ impl Renderer {
             smoky: u32::from(smoky),
             layered: u32::from(below.is_some()),
             backed: u32::from(backdrop.is_some()),
-            _pad: 0,
+            lut_strength: lut.map_or(0.0, |_| look.lut_strength.clamp(0.0, 1.0)),
             backdrop_from: backdrop.map_or([0.0; 2], |b| b.from),
             backdrop_span: backdrop.map_or([0.0; 2], |b| b.span),
             background: [self.background.r, self.background.g, self.background.b].map(|c| c as f32),
@@ -1784,6 +1801,10 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(
                         backdrop.map_or(neutral, |b| &b.view),
                     ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(lut.unwrap_or(&self.luts.none)),
                 },
             ],
         }));
@@ -2074,6 +2095,7 @@ impl Renderer {
         };
         let level = level.as_ref();
         self.look = level.look;
+        self.luts.fit(device, queue, &doc.luts);
         self.water_effects = doc.water_effects;
         let outdoors = sun::needs_covered(level);
         if outdoors {
@@ -2262,6 +2284,12 @@ impl Renderer {
     /// it's being edited; relighting takes the level's own.
     pub fn set_look(&mut self, look: &Look) {
         self.look = *look;
+    }
+
+    /// Takes up the map's LUTs as they are now, like
+    /// [`Renderer::set_look`].
+    pub fn set_luts(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, luts: &[Lut]) {
+        self.luts.fit(device, queue, luts);
     }
 
     /// Has water play with light as `effects` says from the next frame on,

@@ -1005,6 +1005,12 @@ struct LightingArgs {
     /// How bright light must be to bloom (1 = the art in full light).
     #[arg(long)]
     bloom_threshold: Option<f32>,
+    /// A picture of a LUT to put every level's colours through.
+    #[arg(long)]
+    lut: Option<PathBuf>,
+    /// How much of what the LUT does shows, 0 to 1.
+    #[arg(long)]
+    lut_strength: Option<f32>,
 }
 
 impl LightingArgs {
@@ -1051,6 +1057,18 @@ impl LightingArgs {
                     .ok_or(format!("--look: not one I know: {name}"))?,
             ),
         };
+        let lut = match &self.lut {
+            None => None,
+            Some(path) => {
+                let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+                let picture = std::fs::read(path).map_err(|e| failed(&e))?;
+                let cube = mappie_doc::lut::Cube::from_picture(&picture).map_err(|e| failed(&e))?;
+                Some(doc.add_lut(
+                    &path.file_stem().unwrap_or_default().to_string_lossy(),
+                    cube,
+                ))
+            }
+        };
         use mappie_doc::{Smoke, smoke::Style};
         let smoke = match self.smoke.as_deref() {
             None => None,
@@ -1074,7 +1092,7 @@ impl LightingArgs {
                 t.apply(level);
             }
             if let Some(p) = preset {
-                level.look = p.look();
+                level.look.start_from(p);
             }
             let look = &mut level.look;
             look.exposure = self.exposure.unwrap_or(look.exposure);
@@ -1084,6 +1102,8 @@ impl LightingArgs {
             look.bloom = self.bloom.unwrap_or(look.bloom);
             look.bloom_size = self.bloom_size.unwrap_or(look.bloom_size);
             look.bloom_threshold = self.bloom_threshold.unwrap_or(look.bloom_threshold);
+            look.lut = lut.or(look.lut);
+            look.lut_strength = self.lut_strength.unwrap_or(look.lut_strength);
             level.sun.clouds = self.clouds.unwrap_or(level.sun.clouds);
             level.sun.cloud_size = self.cloud_size.unwrap_or(level.sun.cloud_size);
             level.sun.cloud_seed = self.cloud_seed.unwrap_or(level.sun.cloud_seed);

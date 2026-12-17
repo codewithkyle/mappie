@@ -18,6 +18,7 @@ pub mod geom;
 mod import;
 pub mod levels;
 pub mod look;
+pub mod lut;
 pub mod points;
 pub mod portals;
 pub mod resize;
@@ -38,6 +39,7 @@ use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 pub use look::Look;
+pub use lut::Lut;
 pub use smoke::Smoke;
 pub use sun::{Sky, Sun};
 pub use water::WaterEffects;
@@ -95,6 +97,9 @@ pub struct Document {
     pub lighting: Lighting,
     #[serde(default)]
     pub water_effects: WaterEffects,
+    /// The LUTs that levels' looks can use, in the order they were added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub luts: Vec<Lut>,
     pub levels: Vec<Level>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<ImportSource>,
@@ -1091,6 +1096,7 @@ impl Document {
             object_shadows: DropShadow::default(),
             lighting: Lighting::default(),
             water_effects: WaterEffects::default(),
+            luts: Vec::new(),
             levels: vec![Level::named(FIRST_LEVEL)],
             imported_from: None,
         }
@@ -1164,8 +1170,14 @@ impl Document {
                 ));
             }
         }
+        for name in self.drop_broken_luts() {
+            notes.push(format!("The LUT {name} was damaged, so it was left out."));
+        }
         // New elements must never share an id with one that's there.
-        let highest = self.levels.iter().map(Level::highest_id).max().unwrap_or(0);
+        let luts = self.luts.iter().map(|l| l.id);
+        let highest = (self.levels.iter().map(Level::highest_id).chain(luts))
+            .max()
+            .unwrap_or(0);
         self.next_id = self.next_id.max(highest.saturating_add(1));
         levels::settle(self);
         Ok(notes)

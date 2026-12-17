@@ -446,6 +446,7 @@ mod tests {
             object_shadows: Default::default(),
             lighting: Default::default(),
             water_effects: Default::default(),
+            luts: Vec::new(),
             levels: vec![level],
             imported_from: None,
         }
