@@ -331,10 +331,34 @@ struct Peeking {
     since: f64,
     /// When a cell was last pointed at.
     last: f64,
+    /// The pass a cell was last pointed at in.
+    pointed: u64,
     /// Whether a cell is shown: the next shows straight away.
     open: bool,
     /// The pass it was last shown in, so only one cell shows at a time.
     pass: u64,
+}
+
+fn peeking_id() -> Id {
+    Id::unique("browser peek")
+}
+
+/// Keeps the wait for [`peek`] going while nothing is drawn. Call before
+/// drawing.
+///
+/// Nothing is drawn while nothing changes, which can be for longer than
+/// [`PEEK_GRACE`]. A cell pointed at in the last pass was pointed at until
+/// now: the pointer leaving it would have been drawn.
+pub fn begin_frame(ctx: &egui::Context) {
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    ctx.data_mut(|d| {
+        if let Some(mut state) = d.get_temp::<Peeking>(peeking_id())
+            && state.pointed + 1 == pass
+        {
+            state.last = now;
+            d.insert_temp(peeking_id(), state);
+        }
+    });
 }
 
 /// Shows the picture of a cell or row up close beside its grid or list, with
@@ -350,7 +374,7 @@ pub fn peek(ui: &Ui, response: &Response, picture: Picture<'_>, details: impl Fn
     if !(response.hovered() || held) || pressed || covered {
         return;
     }
-    let id = Id::unique("browser peek");
+    let id = peeking_id();
     let pass = ctx.cumulative_pass_nr();
     let mut state: Peeking = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
     if state.pass == pass {
@@ -369,6 +393,7 @@ pub fn peek(ui: &Ui, response: &Response, picture: Picture<'_>, details: impl Fn
         }
     }
     state.last = now;
+    state.pointed = pass;
     state.open |= held || now - state.since >= PEEK_DELAY;
     if state.open {
         state.pass = pass;

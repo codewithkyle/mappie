@@ -4998,6 +4998,68 @@ fn asset_cells_show_up_close_and_resize() {
     shot(&mut h, "peek-bigger-cells");
 }
 
+/// Lets `seconds` go by with nobody touching anything, drawing only when the
+/// app asked to, as its window does.
+fn leave_alone(h: &mut Harness<App>, seconds: f64) {
+    let mut now = h.ctx.input(|i| i.time);
+    let end = now + seconds;
+    loop {
+        let asked = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        // A screen's worth, when it asked for a new frame straight away.
+        now += asked.as_secs_f64().max(1.0 / 60.0);
+        if now > end {
+            break;
+        }
+        h.input_mut().time = Some(now);
+        h.step();
+    }
+    h.input_mut().time = Some(end);
+}
+
+#[test]
+fn close_ups_stay_while_the_pointer_rests() {
+    let Some(mut h) = harness_for("Dune Reavers Hideout.dungeondraft_map") else {
+        return;
+    };
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    h.state_mut().objects.browser.set_query("barrel wood");
+    h.run_steps(2);
+    let app = h.state_mut();
+    let catalog = app.catalog.as_ref().unwrap();
+    let found = app.objects.browser.matches(catalog);
+    let [first, next] = [found[0], found[1]].map(|i| catalog.assets[i as usize].name.clone());
+    let [cell, beside] =
+        [&first, &next].map(|n| h.get_by_role_and_label(Role::Button, n).rect().center());
+
+    // It comes up without the pointer moving, and whatever is drawn later,
+    // such as when a picture has loaded, leaves it up.
+    h.hover_at(cell);
+    h.step();
+    for _ in 0..5 {
+        leave_alone(&mut h, 2.0);
+        h.step();
+        assert!(close_up(&h, &first).is_some());
+    }
+
+    // However long that was, the next cell shows straight away.
+    leave_alone(&mut h, 2.0);
+    h.hover_at(beside);
+    h.run_steps(2);
+    assert!(close_up(&h, &first).is_none());
+    assert!(close_up(&h, &next).is_some());
+
+    // Leaving puts it away, and coming back later waits again.
+    let map = map_rect(&h).center();
+    h.hover_at(map);
+    h.step();
+    assert!(close_up(&h, &next).is_none());
+    leave_alone(&mut h, 2.0);
+    h.hover_at(cell);
+    h.run_steps(2);
+    assert!(close_up(&h, &first).is_none());
+}
+
 /// Where `name` is written in a close-up: the rows and cells are buttons.
 fn close_up(h: &Harness<App>, name: &str) -> Option<egui::Rect> {
     h.query_by_role_and_label(Role::Label, name)

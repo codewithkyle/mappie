@@ -1127,6 +1127,7 @@ impl eframe::App for App {
         self.art_was_open = std::mem::take(&mut self.art_menu_open);
         self.collect_packs(&ctx);
         self.thumbs.begin_frame();
+        browser::begin_frame(&ctx);
         self.finish_export();
         self.collect_assistant(&ctx);
         if !self.is_modal() {
