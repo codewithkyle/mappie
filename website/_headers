@@ -1,0 +1,18 @@
+# Cloudflare Pages response headers. Pages and scripts keep Cloudflare's
+# default (always check for a newer copy); the fonts never change, and the
+# pictures and videos are kept a day, then refreshed in the background.
+
+/assets/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/*.webp
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/assets/*.png
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/assets/*.webm
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/assets/*.mp4
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
