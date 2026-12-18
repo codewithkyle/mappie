@@ -17,6 +17,7 @@ struct VsIn {
     @location(4) rule: vec4<f32>,
     @location(5) glow: vec4<f32>,
     @location(6) glow_match: f32,
+    @location(7) wiggle: vec4<f32>,
 }
 
 struct VsOut {
@@ -27,12 +28,48 @@ struct VsOut {
     @location(3) rule: vec4<f32>,
     @location(4) glow: vec4<f32>,
     @location(5) glow_match: f32,
+    @location(6) wiggle: vec4<f32>,
 }
 
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     let clip = globals.view_proj * vec4(v.pos, 0.0, 1.0);
-    return VsOut(clip, v.uv, v.color, v.recolor, v.rule, v.glow, v.glow_match);
+    return VsOut(clip, v.uv, v.color, v.recolor, v.rule, v.glow, v.glow_match, v.wiggle);
+}
+
+/// How far apart, in cells, the waves of a breeze through art that wiggles.
+const WIGGLE_WAVE: f32 = 1.4;
+/// Seconds the wiggling takes to start, so a still picture (time 0) shows
+/// the art as it is and moving ones start gently.
+const WIGGLE_START: f32 = 1.5;
+
+/// Where to sample art that wiggles (`mesh::wiggle`), for what shows at
+/// `uv`: a little way off, in waves that sway to and fro across it. `w` is
+/// the texture's span in cells (xy), how far the art moves at most, in
+/// cells (z), and where it is in the breeze (w). Nothing wiggles in the
+/// colours the lighting bounces.
+fn wiggled(uv: vec2<f32>, w: vec4<f32>) -> vec2<f32> {
+    if w.z <= 0.0 || globals.time <= 0.0 || globals.bake > 0.5 {
+        return uv;
+    }
+    let t = globals.time;
+    let p = (uv - 0.5) * w.xy * (6.2831853 / WIGGLE_WAVE);
+    let d = vec2(
+        sin(1.7 * t + p.y + w.w) + 0.6 * sin(2.9 * t + 0.8 * p.x + 0.5 * p.y + 1.3 * w.w),
+        sin(1.3 * t + p.x + 1.7 * w.w + 1.0)
+            + 0.6 * sin(2.3 * t - 0.6 * p.x + 0.9 * p.y + 0.7 * w.w + 2.0),
+    ) / 1.6;
+    let start = smoothstep(0.0, WIGGLE_START, t);
+    return uv - d * (w.z * start) / max(w.xy, vec2(1e-6));
+}
+
+/// 0 where art that wiggles samples past its texture's edges (into the
+/// room left round it to sway into), otherwise 1.
+fn in_texture(uv: vec2<f32>, w: vec4<f32>) -> f32 {
+    if w.z > 0.0 && (any(uv < vec2(0.0)) || any(uv > vec2(1.0))) {
+        return 0.0;
+    }
+    return 1.0;
 }
 
 /// Art in a custom colour: `rest` of it, with the colour as much as `red`
@@ -49,13 +86,14 @@ const SMEAR_TAPS: i32 = 16;
 /// A blurred silhouette smeared by `smear` (texture coordinates): the most
 /// of it anywhere from `uv` back along the smear, fading a little towards
 /// the far end the way a shadow's tip softens.
-fn smeared(uv: vec2<f32>, smear: vec2<f32>) -> f32 {
+/// `w` is how its object wiggles, if it does.
+fn smeared(uv: vec2<f32>, smear: vec2<f32>, w: vec4<f32>) -> f32 {
     let dx = dpdx(uv);
     let dy = dpdy(uv);
     var a = 0.0;
     for (var i = 0; i <= SMEAR_TAPS; i++) {
         let s = f32(i) / f32(SMEAR_TAPS);
-        let q = uv - smear * s;
+        let q = wiggled(uv - smear * s, w);
         var here = textureSampleGrad(tex, samp, q, dx, dy).a;
         // Clamped sampling would repeat the edge past the texture.
         if any(q < vec2(0.0)) || any(q > vec2(1.0)) {
@@ -69,13 +107,14 @@ fn smeared(uv: vec2<f32>, smear: vec2<f32>) -> f32 {
 @fragment
 fn fs_main(v: VsOut) -> MapOut {
     // Sampled before branching, where derivatives are still defined.
-    let sample = textureSample(tex, samp, v.uv);
+    let uv = wiggled(v.uv, v.wiggle);
+    let sample = textureSample(tex, samp, uv) * in_texture(uv, v.wiggle);
     let dx = dpdx(v.uv);
     let dy = dpdy(v.uv);
     // A drop shadow cast by the sun (`SceneMesh::smeared_shadow`) has its
     // smear in `rule`. Shadows don't hide glows.
     if v.rule.w > 0.5 {
-        return MapOut(smeared(v.uv, v.rule.xy) * v.color, vec4(0.0));
+        return MapOut(smeared(v.uv, v.rule.xy, v.wiggle) * v.color, vec4(0.0));
     }
     // Texture and tint are both premultiplied.
     let c = sample * v.color;
@@ -85,8 +124,9 @@ fn fs_main(v: VsOut) -> MapOut {
 /// Art in a custom colour.
 @fragment
 fn fs_recolored(v: VsOut) -> MapOut {
-    let rest = textureSample(tex, samp, v.uv);
-    let red = textureSample(reds, reds_samp, v.uv);
+    let uv = wiggled(v.uv, v.wiggle);
+    let rest = textureSample(tex, samp, uv) * in_texture(uv, v.wiggle);
+    let red = textureSample(reds, reds_samp, uv) * in_texture(uv, v.wiggle);
     let dx = dpdx(v.uv);
     let dy = dpdy(v.uv);
     let c = recolored(rest, red, v.recolor) * v.color;
@@ -99,8 +139,9 @@ fn fs_recolored(v: VsOut) -> MapOut {
     for (var i = 0; i < GLOW_TAPS; i++) {
         for (var j = 0; j < GLOW_TAPS; j++) {
             let uv = v.uv + glow_tap(i, j, dx, dy);
-            let rest = textureSampleGrad(tex, samp, uv, dx / n, dy / n);
-            let red = textureSampleGrad(reds, reds_samp, uv, dx / n, dy / n);
+            let inside = in_texture(uv, v.wiggle);
+            let rest = textureSampleGrad(tex, samp, uv, dx / n, dy / n) * inside;
+            let red = textureSampleGrad(reds, reds_samp, uv, dx / n, dy / n) * inside;
             sum += glow_of(recolored(rest, red, v.recolor) * v.color, v.glow, v.glow_match);
         }
     }
@@ -151,7 +192,8 @@ fn sprite_glow(v: VsOut, c: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32
     let n = f32(GLOW_TAPS);
     for (var i = 0; i < GLOW_TAPS; i++) {
         for (var j = 0; j < GLOW_TAPS; j++) {
-            let s = textureSampleGrad(tex, samp, v.uv + glow_tap(i, j, dx, dy), dx / n, dy / n);
+            let uv = v.uv + glow_tap(i, j, dx, dy);
+            let s = textureSampleGrad(tex, samp, uv, dx / n, dy / n) * in_texture(uv, v.wiggle);
             sum += glow_of(s * v.color, v.glow, v.glow_match);
         }
     }

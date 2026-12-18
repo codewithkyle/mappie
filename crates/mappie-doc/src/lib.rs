@@ -955,6 +955,19 @@ pub struct Object {
     /// outline, rippling and foaming around it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_water: bool,
+    /// How much its art sways, as if in a breeze, from 0 (still) to
+    /// [`Object::MAX_WIGGLE`]. Only while the map is animated.
+    #[serde(default, skip_serializing_if = "is_still")]
+    pub wiggle: f32,
+}
+
+impl Object {
+    /// The most an object can wiggle.
+    pub const MAX_WIGGLE: f32 = 1.0;
+}
+
+fn is_still(wiggle: &f32) -> bool {
+    *wiggle <= 0.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1362,6 +1375,7 @@ mod tests {
     fn object(texture: &str) -> Object {
         Object {
             in_water: false,
+            wiggle: 0.0,
             glow: Default::default(),
             id: 1,
             transform: Transform::default(),
@@ -1413,6 +1427,17 @@ mod tests {
         doc.levels[0].objects[0].in_water = true;
         let (back, notes) = Document::load(saved(&doc).as_bytes()).unwrap();
         assert!(back.levels[0].objects[0].in_water && notes.is_empty());
+    }
+
+    #[test]
+    fn wiggle_is_saved_only_when_it_has_some() {
+        let (mut doc, _) = loaded(|_| {}).unwrap();
+        let saved = |doc: &Document| String::from_utf8(doc.to_json().unwrap()).unwrap();
+        assert_eq!(doc.levels[0].objects[0].wiggle, 0.0);
+        assert!(!saved(&doc).contains("wiggle"));
+        doc.levels[0].objects[0].wiggle = 0.5;
+        let (back, notes) = Document::load(saved(&doc).as_bytes()).unwrap();
+        assert!(back.levels[0].objects[0].wiggle == 0.5 && notes.is_empty());
     }
 
     #[test]

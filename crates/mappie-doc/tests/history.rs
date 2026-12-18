@@ -85,6 +85,7 @@ fn object(at: Vec2) -> Element {
         height: Default::default(),
         glow: None,
         in_water: false,
+        wiggle: 0.0,
     })
 }
 

@@ -887,6 +887,7 @@ mod tests {
     fn object(id: ElementId, x: f32) -> Object {
         Object {
             in_water: false,
+            wiggle: 0.0,
             glow: Default::default(),
             id,
             transform: Transform {

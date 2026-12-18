@@ -234,6 +234,7 @@ mod tests {
     fn object(glow: Option<Glow>) -> Element {
         Element::Object(Object {
             in_water: false,
+            wiggle: 0.0,
             glow,
             id: 1,
             transform: Default::default(),

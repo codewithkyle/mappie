@@ -774,6 +774,7 @@ mod tests {
     fn object(blocks: Blocks) -> Object {
         Object {
             in_water: false,
+            wiggle: 0.0,
             glow: Default::default(),
             id: 60,
             transform: Transform {

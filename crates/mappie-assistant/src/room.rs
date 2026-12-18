@@ -803,6 +803,7 @@ pub(crate) mod tests {
             height: Default::default(),
             glow: None,
             in_water: false,
+            wiggle: 0.0,
         }
     }
 

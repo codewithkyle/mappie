@@ -258,8 +258,8 @@ impl SmokeTool {
                 }
                 ui.end_row();
                 let name = ui.label("Drift").on_hover_text(
-                    "How fast it moves, in cells a second, with View > Moving Water, \
-                     Smoke and Clouds on. Exports hold still.",
+                    "How fast it moves, in cells a second, with View > Animation on. \
+                     Exports hold still.",
                 );
                 if ui
                     .add(egui::Slider::new(&mut s.drift, 0.0..=3.0).max_decimals(2))

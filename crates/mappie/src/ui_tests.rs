@@ -2341,6 +2341,7 @@ fn the_map_grows_and_shrinks_on_any_side() {
     h.run_steps(3);
     let object = |x: f32| mappie_doc::Object {
         in_water: false,
+        wiggle: 0.0,
         glow: Default::default(),
         id: x as u64 + 1000,
         transform: mappie_doc::Transform {
@@ -3416,6 +3417,7 @@ fn a_selection_is_arranged_and_moved_between_layers() {
     // usual layer.
     let object = |id: u64, cell: f32, texture: String| mappie_doc::Object {
         in_water: false,
+        wiggle: 0.0,
         glow: Default::default(),
         id,
         transform: mappie_doc::Transform {
@@ -4029,6 +4031,70 @@ fn objects_stand_in_the_water_by_a_tick() {
     assert!(objects.last().unwrap().in_water);
 }
 
+#[test]
+fn objects_wiggle_by_a_slider() {
+    use crate::inspector::{WIGGLE, WIGGLE_UNDO};
+    let Some(mut h) = harness() else { return };
+    let wiggle_of = |h: &Harness<App>, r: ElementRef| {
+        let objects = objects_of(h);
+        objects.iter().find(|o| o.id == r.id).unwrap().wiggle
+    };
+    let (object, at) = clickable_object(&h);
+    click(&mut h, at, Modifiers::NONE);
+    assert_eq!(selection(&h), [object]);
+    // Nothing moves on this map until something wiggles.
+    h.state_mut().settings.moving_water = true;
+    h.run_steps(2);
+    assert_eq!(h.state().view.time, 0.0, "still until something wiggles");
+
+    // It's folded away.
+    assert!(h.query_by_role_and_label(Role::Slider, "Amount").is_none());
+    fold(&mut h, WIGGLE);
+    h.get_by_role_and_label(Role::Slider, "Amount")
+        .set_value_accesskit(0.5);
+    h.run_steps(3);
+    assert_eq!(wiggle_of(&h, object), 0.5);
+    assert_eq!(undo_label(&h).as_deref(), Some(WIGGLE_UNDO));
+    assert!(h.state().view.time > 0.0, "moving");
+    shot(&mut h, "wiggle");
+    h.state_mut().settings.moving_water = false;
+    h.run_steps(2);
+    assert_eq!(h.state().view.time, 0.0, "still unless asked");
+
+    // With many selected, it sets them all, as one step.
+    let all = select_kind(&mut h, Kind::Object);
+    h.get_by_role_and_label(Role::Slider, "Amount")
+        .set_value_accesskit(0.25);
+    h.run_steps(3);
+    assert!(all.iter().all(|&r| wiggle_of(&h, r) == 0.25));
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(wiggle_of(&h, object), 0.5);
+    assert!(
+        all.iter()
+            .filter(|&&r| r != object)
+            .all(|&r| wiggle_of(&h, r) == 0.0)
+    );
+
+    // New objects take it from the object tool.
+    h.state_mut().doc.as_mut().unwrap().selection.clear();
+    key(&mut h, Modifiers::NONE, Key::O);
+    wait_until(&mut h, |app| app.catalog.is_some());
+    h.run_steps(2);
+    assert_eq!(h.state().objects.wiggle, 0.0);
+    h.get_by_role_and_label(Role::Slider, WIGGLE)
+        .set_value_accesskit(0.75);
+    h.run_steps(2);
+    assert_eq!(h.state().objects.wiggle, 0.75);
+    let texture = objects_of(&h)[0].texture.clone();
+    h.state_mut().objects.chosen = Some(texture);
+    h.run_steps(2);
+    let before = objects_of(&h).len();
+    click(&mut h, Pos2::new(690.0, 375.0), Modifiers::NONE);
+    let objects = objects_of(&h);
+    assert_eq!(objects.len(), before + 1);
+    assert_eq!(objects.last().unwrap().wiggle, 0.75);
+}
+
 fn smoke_of(h: &Harness<App>) -> Option<mappie_doc::Smoke> {
     current_level(h).smoke
 }
@@ -4275,6 +4341,7 @@ fn a_paste_asks_for_the_packs_it_needs() {
 
     let object = |pack: &str| mappie_doc::Object {
         in_water: false,
+        wiggle: 0.0,
         glow: Default::default(),
         id: 1,
         transform: mappie_doc::Transform {
@@ -4582,6 +4649,7 @@ fn heights_are_set_on_what_blocks_light_and_on_lights() {
     level.ambient_light = mappie_doc::Color::rgba(40, 40, 50, 255);
     level.objects.push(mappie_doc::Object {
         in_water: false,
+        wiggle: 0.0,
         glow: Default::default(),
         id: object,
         transform: mappie_doc::Transform {
@@ -4772,6 +4840,7 @@ fn the_sun_is_set_on_the_global_page() {
     for (i, x) in [9.5_f32, 11.0].into_iter().enumerate() {
         level.objects.push(mappie_doc::Object {
             in_water: false,
+            wiggle: 0.0,
             glow: Default::default(),
             id: 2 + i as u64,
             transform: mappie_doc::Transform {
@@ -5116,6 +5185,7 @@ fn glow_is_set_on_objects_and_terrain_textures() {
     level.ambient_light = mappie_doc::Color::rgba(20, 20, 28, 255);
     level.objects.push(mappie_doc::Object {
         in_water: false,
+        wiggle: 0.0,
         id: 1,
         transform: mappie_doc::Transform {
             position: Vec2::new(5.0, 4.0) * cell,
@@ -6717,10 +6787,9 @@ fn ctrl_click_selects_the_next_thing_down() {
 fn pick_color(h: &mut Harness<App>, label: &str, [r, g, b]: [u8; 3]) {
     h.get_by_role_and_label(Role::ColorWell, label).click();
     h.run_steps(3);
-    let parts: Vec<_> = h.get_all_by_role(Role::SpinButton).collect();
-    let at = parts.len() - 3;
-    for (part, v) in parts[at..].iter().zip([r, g, b]) {
-        part.set_value_accesskit(v.into());
+    for (part, v) in ["R", "G", "B"].into_iter().zip([r, g, b]) {
+        h.get_by_role_and_label(Role::SpinButton, part)
+            .set_value_accesskit(v.into());
     }
     h.run_steps(2);
     shot(h, "colour-picker");

@@ -34,6 +34,8 @@ pub struct Vertex {
     pub glow: [f32; 4],
     /// The glow's match.
     pub glow_match: f32,
+    /// How an object's art sways ([`wiggle`]); none where `[2]` is 0.
+    pub wiggle: [f32; 4],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +63,25 @@ pub const WALL_LAYER: i32 = 600;
 /// Dungeondraft's "Below Water" layer: it and the layers under it draw
 /// beneath water.
 pub const BELOW_WATER: i32 = -100;
+
+/// How far an object's art moves at most, in cells, when it wiggles as
+/// much as it can ([`Object::MAX_WIGGLE`]).
+pub const WIGGLE_REACH: f32 = 0.05;
+
+/// How `o`'s art, drawn on a quad `half` its unscaled half-size, sways
+/// (`wiggled` in sprite.wgsl): how many cells its texture spans each way,
+/// how far it moves at most, in cells, and where in the breeze it is, which
+/// changes across the map so neighbors don't sway as one. `cell` is the
+/// map's cell size.
+pub fn wiggle(o: &Object, half: Vec2, cell: f32) -> [f32; 4] {
+    let reach = o.wiggle.clamp(0.0, Object::MAX_WIGGLE) * WIGGLE_REACH;
+    if reach <= 0.0 || cell <= 0.0 {
+        return [0.0; 4];
+    }
+    let span = 2.0 * half * o.transform.scale.abs() / cell;
+    let at = o.transform.position / cell;
+    [span.x, span.y, reach, at.dot(Vec2::new(0.9, 0.6))]
+}
 
 /// Pieces of wall shorter than this (world units) around a gap are dropped.
 const GAP_EPSILON: f32 = 0.01;
@@ -199,6 +220,7 @@ pub fn build_level_parts(
                     unreachable!()
                 };
                 let half = size(&o.texture) * 0.5 + pad as f32;
+                let swaying = wiggle(o, half, cell);
                 if level.sun.enabled {
                     let cast = sun_shadow_offset(shadow, &level.sun);
                     mesh.smeared_shadow(
@@ -217,6 +239,9 @@ pub fn build_level_parts(
                     };
                     mesh.quad(kind, &o.texture, &t, half, o.mirror, shadow.color);
                 }
+                for v in &mut mesh.vertices[first..] {
+                    v.wiggle = swaying;
+                }
             }
             Item::Object(o) => {
                 let half = size(&o.texture) * 0.5;
@@ -224,7 +249,14 @@ pub fn build_level_parts(
                     Some(_) => TextureKind::Recolored,
                     None => TextureKind::Color,
                 };
-                mesh.quad(kind, &o.texture, &o.transform, half, o.mirror, Color::WHITE);
+                let swaying = wiggle(o, half, cell);
+                // Room around the art for it to sway into, in its own units.
+                let room = swaying[2] * cell / o.transform.scale.abs().max(Vec2::splat(1e-6));
+                let t = &o.transform;
+                mesh.padded_quad(kind, &o.texture, t, half, room, o.mirror, Color::WHITE);
+                for v in &mut mesh.vertices[first..] {
+                    v.wiggle = swaying;
+                }
                 if let Some(c) = o.custom_color {
                     for v in &mut mesh.vertices[first..] {
                         v.recolor = c.to_f32();
@@ -1093,18 +1125,36 @@ impl SceneMesh {
         mirror: bool,
         tint: Color,
     ) {
+        self.padded_quad(kind, texture, t, half, Vec2::ZERO, mirror, tint);
+    }
+
+    /// [`Self::quad`] with `pad` (unscaled) more all round, past the
+    /// texture's edges.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn padded_quad(
+        &mut self,
+        kind: TextureKind,
+        texture: &str,
+        t: &Transform,
+        half: Vec2,
+        pad: Vec2,
+        mirror: bool,
+        tint: Color,
+    ) {
         self.begin(kind, texture, Wrap::Clamp);
         let base = self.vertices.len() as u32;
         let color = premultiplied(tint);
-        for (corner, uv) in [
-            (Vec2::new(-1.0, -1.0), Vec2::new(0.0, 0.0)),
-            (Vec2::new(1.0, -1.0), Vec2::new(1.0, 0.0)),
-            (Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)),
-            (Vec2::new(-1.0, 1.0), Vec2::new(0.0, 1.0)),
+        let out = (half + pad) / half.max(Vec2::splat(1e-6));
+        for corner in [
+            Vec2::new(-1.0, -1.0),
+            Vec2::new(1.0, -1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(-1.0, 1.0),
         ] {
+            let uv = (corner * out + 1.0) * 0.5;
             let u = if mirror { 1.0 - uv.x } else { uv.x };
             self.vertices.push(Vertex {
-                pos: apply(t, corner * half).into(),
+                pos: apply(t, corner * (half + pad)).into(),
                 uv: [u, uv.y],
                 color,
                 ..Default::default()
@@ -1612,6 +1662,7 @@ mod tests {
     fn object(texture: &str, layer: i32, x: f32) -> Object {
         Object {
             in_water: false,
+            wiggle: 0.0,
             glow: Default::default(),
             id: 0,
             transform: Transform {

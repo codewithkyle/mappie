@@ -1116,6 +1116,7 @@ impl Placer<'_> {
             height: Default::default(),
             glow: None,
             in_water: false,
+            wiggle: 0.0,
         }));
         if let Some(b) = below {
             self.draw_below(placed, b);

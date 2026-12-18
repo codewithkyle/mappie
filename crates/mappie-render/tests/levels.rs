@@ -354,6 +354,7 @@ fn the_level_below_keeps_up_with_the_maps_shadow_settings() {
         height: Default::default(),
         glow: None,
         in_water: false,
+        wiggle: 0.0,
     });
     doc.object_shadows.enabled = true;
     doc.object_shadows.color = Color::rgba(0, 0, 0, 255);

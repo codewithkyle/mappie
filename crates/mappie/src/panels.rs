@@ -264,11 +264,12 @@ impl App {
             if ui
                 .add(egui::Button::selectable(
                     self.settings.moving_water,
-                    "Moving Water, Smoke and Clouds",
+                    "Animation",
                 ))
                 .on_hover_text(
-                    "Let water's ripples move, and smoke and clouds drift. The map is then \
-                     redrawn all the time while any of them move, which takes more power.",
+                    "Let water's ripples move, smoke and clouds drift and objects wiggle. \
+                     The map is then redrawn all the time while any of them move, which \
+                     takes more power.",
                 )
                 .clicked()
             {
@@ -1083,8 +1084,8 @@ impl App {
                     ui.end_row();
 
                     let label = ui.label("Drift").on_hover_text(
-                        "How fast the clouds move, in cells a second, with View > Moving \
-                         Water, Smoke and Clouds on. 0 holds them still. Exports hold still.",
+                        "How fast the clouds move, in cells a second, with View > Animation \
+                         on. 0 holds them still. Exports hold still.",
                     );
                     ui.add_enabled(
                         cloudy,

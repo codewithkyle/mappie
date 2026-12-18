@@ -448,6 +448,7 @@ mod tests {
                 height: Default::default(),
                 glow: None,
                 in_water: true,
+                wiggle: 0.0,
             };
             Key::new(&object, 2)
         };

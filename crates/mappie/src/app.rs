@@ -1293,7 +1293,8 @@ impl eframe::App for App {
                 let moving = self.settings.moving_water
                     && (level.water.as_ref().is_some_and(ripples)
                         || level.smoke.as_ref().is_some_and(drifts)
-                        || (lit && level.sun.clouds_drift()));
+                        || (lit && level.sun.clouds_drift())
+                        || level.objects.iter().any(|o| o.wiggle > 0.0));
                 self.view.time = if moving {
                     ui.ctx().request_repaint();
                     // Wrapped so it stays precise; the jump comes once an hour.

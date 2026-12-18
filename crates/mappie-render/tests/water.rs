@@ -63,6 +63,7 @@ fn map() -> Document {
 fn object(id: u64, at: Vec2, layer: i32) -> Object {
     Object {
         in_water: false,
+        wiggle: 0.0,
         glow: Default::default(),
         id,
         transform: Transform {

@@ -5,8 +5,8 @@ use eframe::egui;
 use mappie_assets::AssetLibrary;
 use mappie_doc::edit::{Element, Kind};
 use mappie_doc::{
-    BlockedSide, Blocks, Color, Glow, Height, Layer, Lighting, PathShadow, PortalKind, Roof,
-    RoofKind, ShadowSide, Transform,
+    BlockedSide, Blocks, Color, Glow, Height, Layer, Lighting, Object, PathShadow, PortalKind,
+    Roof, RoofKind, ShadowSide, Transform,
 };
 
 use crate::objects::layer_ui;
@@ -574,6 +574,22 @@ pub const IN_WATER_HINT: &str = "The water stops at its outline, with foam and r
                                  as for a rock or a post. Leave it off for bridges and the like.";
 pub const IN_WATER_UNDO: &str = "Edit in water";
 
+/// How much an object sways ([`Object::wiggle`]).
+pub const WIGGLE: &str = "Wiggle";
+pub const WIGGLE_HINT: &str = "Sways its art a little, as if in a breeze, while View > Animation \
+                               is on. For trees, plants, flags and the like.";
+pub const WIGGLE_UNDO: &str = "Edit wiggle";
+
+/// A slider for how much an object wiggles, as a percentage.
+pub fn wiggle_slider(wiggle: &mut f32) -> egui::Slider<'_> {
+    egui::Slider::new(wiggle, 0.0..=Object::MAX_WIGGLE)
+        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+        .custom_parser(|s| {
+            let n: f64 = s.trim().trim_end_matches('%').trim().parse().ok()?;
+            Some(n / 100.0)
+        })
+}
+
 /// An on/off setting that a group of elements can share.
 #[derive(Clone, Copy)]
 enum Toggle {
@@ -965,7 +981,49 @@ pub fn more_ui(
             });
         });
     }
+
+    let mut copies = group.to_vec();
+    let wiggles: Vec<f32> = copies
+        .iter_mut()
+        .filter_map(wiggle_of)
+        .map(|w| *w)
+        .collect();
+    if let Some(&first) = wiggles.first() {
+        let note = if wiggles.iter().all(|&w| w <= 0.0) {
+            String::new()
+        } else if wiggles.iter().all(|&w| w == first) {
+            format!("{:.0}%", first * 100.0)
+        } else {
+            "mixed".to_owned()
+        };
+        theme::fold(ui, WIGGLE, &note, false, |ui| {
+            theme::form(ui, "wiggle", |ui| {
+                let mut wiggle = first;
+                let label = ui.label("Amount").on_hover_text(WIGGLE_HINT);
+                let r = ui
+                    .add(wiggle_slider(&mut wiggle))
+                    .labelled_by(label.id)
+                    .on_hover_text(WIGGLE_HINT);
+                if r.changed() {
+                    for v in copies.iter_mut().filter_map(wiggle_of) {
+                        *v = wiggle;
+                    }
+                    let merge = r.dragged() && !r.drag_started();
+                    edited = Some((std::mem::take(&mut copies), WIGGLE_UNDO, merge));
+                }
+                ui.end_row();
+            });
+        });
+    }
     edited
+}
+
+/// How much `e` wiggles, if it's an object.
+fn wiggle_of(e: &mut Element) -> Option<&mut f32> {
+    match e {
+        Element::Object(o) => Some(&mut o.wiggle),
+        _ => None,
+    }
 }
 
 /// The rows of a form for what `group` blocks (`shared`, if they agree),
@@ -1446,6 +1504,7 @@ mod tests {
     fn object(id: u64, layer: i32) -> Element {
         Element::Object(mappie_doc::Object {
             in_water: false,
+            wiggle: 0.0,
             glow: Default::default(),
             id,
             transform: Transform::default(),

@@ -12,7 +12,7 @@ use mappie_doc::{AssetPath, Color, Layer, Level, Object, Transform};
 use mappie_render::mesh::WALL_LAYER;
 
 use crate::browser::{self, GAP};
-use crate::inspector::{IN_WATER, IN_WATER_HINT};
+use crate::inspector::{IN_WATER, IN_WATER_HINT, WIGGLE, WIGGLE_HINT, wiggle_slider};
 use crate::place;
 use crate::scatter::{self, Look, Roll, Trail, Turn, Variation};
 use crate::select::{ACCENT, Changed, Target};
@@ -450,6 +450,8 @@ pub struct ObjectTool {
     pub shadow: bool,
     /// Whether it stands in the water, on levels that have some.
     pub in_water: bool,
+    /// How much it sways while the map is animated ([`Object::wiggle`]).
+    pub wiggle: f32,
     /// Snap to half cells. Ctrl inverts it.
     pub snap: bool,
     pub variation: Variation,
@@ -483,6 +485,7 @@ impl Default for ObjectTool {
             layer: DEFAULT_LAYER,
             shadow: true,
             in_water: false,
+            wiggle: 0.0,
             snap: false,
             variation: Variation::default(),
             spacing: 1.0,
@@ -528,6 +531,7 @@ impl ObjectTool {
         self.layer = o.layer;
         self.shadow = o.shadow;
         self.in_water = o.in_water;
+        self.wiggle = o.wiggle;
         self.browser.reveal();
     }
 
@@ -574,6 +578,11 @@ impl ObjectTool {
             if self.chosen.as_ref().is_some_and(|p| assets.is_colorable(p)) {
                 tint::object_row(ui, &mut self.color);
             }
+            let label = ui.label(WIGGLE).on_hover_text(WIGGLE_HINT);
+            ui.add(wiggle_slider(&mut self.wiggle))
+                .labelled_by(label.id)
+                .on_hover_text(WIGGLE_HINT);
+            ui.end_row();
         });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.shadow, "Shadow");
@@ -802,6 +811,7 @@ impl ObjectTool {
         Object {
             // Without water the choice isn't shown, so it doesn't count.
             in_water: self.in_water && level.water.is_some(),
+            wiggle: self.wiggle,
             glow: Default::default(),
             id: 0,
             transform: Transform {
