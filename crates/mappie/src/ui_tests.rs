@@ -4985,6 +4985,23 @@ fn the_look_and_clouds_are_set_on_the_global_page() {
     h.run_steps(3);
     assert!(current_level(&h).sun.cloud_seed <= 9999);
 
+    // They drift with the wind, and the map keeps moving only when asked to.
+    h.get_by_role_and_label(Role::SpinButton, "Blows to")
+        .set_value_accesskit(200.0);
+    h.run_steps(3);
+    assert_eq!(current_level(&h).sun.cloud_wind, 200.0);
+    h.state_mut().settings.moving_water = true;
+    h.run_steps(3);
+    assert_eq!(h.state().view.time, 0.0, "still until they drift");
+    h.get_by_role_and_label(Role::Slider, "Drift")
+        .set_value_accesskit(1.5);
+    h.run_steps(3);
+    assert_eq!(current_level(&h).sun.cloud_drift, 1.5);
+    assert!(h.state().view.time > 0.0, "drifting");
+    h.state_mut().settings.moving_water = false;
+    h.run_steps(2);
+    assert_eq!(h.state().view.time, 0.0, "still unless asked");
+
     // With the map's lighting off there's no look to set.
     h.get_by_label("Lighting on").click();
     h.run_steps(2);

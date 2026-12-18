@@ -73,8 +73,8 @@ enum Command {
         /// one is empty, as exports can.
         #[arg(long, value_name = "BLUR", conflicts_with = "show_below")]
         lower_levels: Option<f32>,
-        /// Seconds into the map's motion: how far smoke has drifted and
-        /// water's ripples have moved.
+        /// Seconds into the map's motion: how far smoke and clouds have
+        /// drifted and water's ripples have moved.
         #[arg(long, default_value_t = 0.0)]
         time: f32,
         /// Render this many frames from --time on, `--fps` a second, each
@@ -768,10 +768,16 @@ fn bench(
     };
     let size = glam::UVec2::new(1920, 1080);
     headless.render(&camera, size, &view);
+    // A sixtieth of a second apart, as when the map moves, so what's
+    // worked out again only as time passes counts.
     show(
         "1080p frame",
-        (0..runs.max(10))
-            .map(|_| {
+        (1..=runs.max(10))
+            .map(|i| {
+                let view = mappie_render::ViewOptions {
+                    time: i as f32 / 60.0,
+                    ..view
+                };
                 let start = Instant::now();
                 headless.render(&camera, size, &view);
                 start.elapsed()
@@ -1048,6 +1054,14 @@ struct LightingArgs {
     /// Share of the clouds to leave out, 0 to 1: fewer, but about as big.
     #[arg(long)]
     cloud_gaps: Option<f32>,
+    /// The bearing the wind blows the clouds towards, in degrees: 0 is the
+    /// top of the map, 90 its right.
+    #[arg(long)]
+    cloud_wind: Option<f32>,
+    /// How fast the clouds drift with the wind, in cells a second (see
+    /// render's --time).
+    #[arg(long)]
+    cloud_drift: Option<f32>,
     /// Cover the whole map in smoke: smoke, black-smoke, steam, fog, mist,
     /// haze, dust or poison-gas. `none` takes away what there is.
     #[arg(long)]
@@ -1195,6 +1209,8 @@ impl LightingArgs {
             level.sun.cloud_size = self.cloud_size.unwrap_or(level.sun.cloud_size);
             level.sun.cloud_seed = self.cloud_seed.unwrap_or(level.sun.cloud_seed);
             level.sun.cloud_gaps = self.cloud_gaps.unwrap_or(level.sun.cloud_gaps);
+            level.sun.cloud_wind = self.cloud_wind.unwrap_or(level.sun.cloud_wind);
+            level.sun.cloud_drift = self.cloud_drift.unwrap_or(level.sun.cloud_drift);
             if let Some(by) = &self.cloud_offset {
                 let &[x, y] = by.as_slice() else {
                     return Err("--cloud-offset takes two numbers, e.g. 4,-2.5".into());
@@ -1498,7 +1514,9 @@ fn render(
             None => out.to_path_buf(),
             Some(_) => {
                 let stem = out.file_stem().unwrap_or_default().to_string_lossy();
-                let ext = out.extension().map_or("png".into(), |e| e.to_string_lossy());
+                let ext = out
+                    .extension()
+                    .map_or("png".into(), |e| e.to_string_lossy());
                 out.with_file_name(format!("{stem}_{frame:04}.{ext}"))
             }
         };

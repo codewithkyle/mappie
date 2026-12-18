@@ -22,6 +22,7 @@
 
 pub mod backdrop;
 mod bloom;
+mod clouds;
 pub mod glow;
 pub mod headless;
 pub mod lighting;
@@ -198,6 +199,11 @@ struct BlitParams {
     backdrop_span: [f32; 2],
     background: [f32; 3],
     clipped: u32,
+    /// Drifting clouds: see `Params` in blit.wgsl.
+    clouds: [f32; 4],
+    cloud_offset: [f32; 2],
+    cloud_seed: u32,
+    _pad: u32,
 }
 
 /// How strongly the look's tints colour what they tint: a fully
@@ -277,6 +283,23 @@ struct LightMap {
     soft: Option<wgpu::TextureView>,
     /// What lights the level's water, if it has any.
     water: Option<WaterLight>,
+    /// The part of `view` that's bounced ([`lighting::Baked::bounced`]).
+    bounced: wgpu::TextureView,
+    /// Clouds that drift: they're laid over `view` as it's drawn, where
+    /// they've got to by then.
+    drifting: Option<Drifting>,
+}
+
+/// Clouds that drift, as [`LightMap`] keeps them.
+struct Drifting {
+    sun: mappie_doc::Sun,
+    /// How far bounced light carries, in world units: what's bounced into
+    /// a cloud's shade comes from about this far around.
+    bounce_reach: f32,
+    /// How much of the ground around each spot they cover
+    /// ([`clouds::Around`]), and the time it was worked out for.
+    around: wgpu::TextureView,
+    around_at: Option<f32>,
 }
 
 /// What the lighting reads of a level, drawn over its grid
@@ -634,6 +657,8 @@ pub struct Renderer {
     below_layers: LayerCache,
     baker: LightBaker,
     bloom: Bloom,
+    /// Works out what drifting clouds cover around each spot.
+    cloud_around: clouds::Around,
     /// How the lit map is finished: set by relighting, and by
     /// [`Renderer::set_look`] between.
     look: Look,
@@ -1075,11 +1100,13 @@ impl Renderer {
                     },
                     count: None,
                 },
+                texture_entry(11),
+                texture_entry(12),
             ],
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(blit_source().into()),
         });
         let blit_pipeline = pipeline(
             device,
@@ -1143,6 +1170,7 @@ impl Renderer {
             below_layers: LayerCache::default(),
             baker: LightBaker::new(device),
             bloom: Bloom::new(device),
+            cloud_around: clouds::Around::new(device),
             look: Look::default(),
             luts: Luts::new(device),
             water_effects: WaterEffects::default(),
@@ -1742,6 +1770,24 @@ impl Renderer {
                     .soften(device, encoder, &light.grid, light.cell_size, &light.view);
             light.soft = Some(soft);
         }
+        if options.show_lighting
+            && let Some(light) = &mut self.light
+            && let Some(d) = &mut light.drifting
+            && d.around_at != Some(options.time)
+        {
+            let offset = d.sun.cloud_offset_at(options.time) * light.cell_size;
+            self.cloud_around.run(
+                device,
+                encoder,
+                &d.around,
+                &light.grid,
+                light.cell_size,
+                &d.sun,
+                offset,
+                d.bounce_reach,
+            );
+            d.around_at = Some(options.time);
+        }
         let light = self.light.as_ref().filter(|_| options.show_lighting);
         let bloom = light
             .and_then(|l| l.bloom.as_ref())
@@ -1749,6 +1795,10 @@ impl Renderer {
             .map(|(_, view)| view);
         let backdrop = self.backdrop.as_ref();
         let lut = look.lut.and_then(|id| self.luts.get(id));
+        // Drifting clouds, and how far they've moved, in world units.
+        let drifting = light
+            .and_then(|l| l.drifting.as_ref())
+            .map(|d| (d, d.sun.cloud_offset_at(options.time) * globals.cell_size));
         let params = BlitParams {
             encode_srgb: u32::from(self.encode_srgb),
             lit: u32::from(light.is_some()),
@@ -1772,6 +1822,17 @@ impl Renderer {
             backdrop_span: backdrop.map_or([0.0; 2], |b| b.span),
             background: [self.background.r, self.background.g, self.background.b].map(|c| c as f32),
             clipped: u32::from(backdrop.is_some_and(|b| b.clipped)),
+            clouds: drifting.map_or([0.0; 4], |(d, _)| {
+                [
+                    d.sun.cloud_threshold(),
+                    d.sun.cloud_size.max(0.1) * globals.cell_size,
+                    d.sun.cloud_gap_threshold(),
+                    1.0,
+                ]
+            }),
+            cloud_offset: drifting.map_or([0.0; 2], |(_, offset)| offset.into()),
+            cloud_seed: drifting.map_or(0, |(d, _)| d.sun.cloud_seed),
+            _pad: 0,
         };
         queue.write_buffer(&self.blit_params, 0, bytemuck::bytes_of(&params));
         let light_view = light.map_or(&self.textures.neutral.view, |l| &l.view);
@@ -1779,6 +1840,8 @@ impl Renderer {
         let bloom_view = bloom.unwrap_or(neutral);
         let smoke_view = offscreen.smoke.as_ref().unwrap_or(neutral);
         let soft_view = light.and_then(|l| l.soft.as_ref()).unwrap_or(neutral);
+        let bounced_view = light.map_or(neutral, |l| &l.bounced);
+        let around_view = drifting.map_or(neutral, |(d, _)| &d.around);
         self.blit_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit"),
             layout: &self.blit_layout,
@@ -1828,6 +1891,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(lut.unwrap_or(&self.luts.none)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(bounced_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(around_view),
                 },
             ],
         }));
@@ -2281,7 +2352,11 @@ impl Renderer {
             return;
         };
         let shore = scene.art.water.as_ref();
-        let Baked { light, water } = self.baker.bake(
+        let Baked {
+            light,
+            bounced,
+            water,
+        } = self.baker.bake(
             device,
             queue,
             &mut encoder,
@@ -2308,6 +2383,13 @@ impl Renderer {
             bloom: None,
             soft: None,
             water,
+            bounced,
+            drifting: sources.sun.clouds_drift().then(|| Drifting {
+                sun: sources.sun,
+                bounce_reach: sources.settings.bounce_reach,
+                around: clouds::Around::texture(device, &grid),
+                around_at: None,
+            }),
         });
     }
 
@@ -2394,6 +2476,12 @@ impl Renderer {
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// The blit's shader, with the clouds it lays over the light.
+fn blit_source() -> String {
+    let clouds = include_str!("shaders/clouds.wgsl");
+    format!("{clouds}\n{}", include_str!("shaders/blit.wgsl"))
 }
 
 /// Drawing into `view`, starting from `color` all over.
@@ -2633,7 +2721,8 @@ mod shader_tests {
                 "smoke",
                 format!("{common}\n{}", include_str!("shaders/smoke.wgsl")),
             ),
-            ("blit", include_str!("shaders/blit.wgsl").to_owned()),
+            ("blit", super::blit_source()),
+            ("clouds around", crate::clouds::around_source()),
             ("bloom", include_str!("shaders/bloom.wgsl").to_owned()),
             ("defocus", include_str!("shaders/defocus.wgsl").to_owned()),
         ];

@@ -129,7 +129,7 @@ don't apply.
     "intensity": 1.0,
     "color": "#fff4e0ff",
     "softness": 1.5,
-    "clouds": { "cover": 0.3, "size": 12.0, "seed": 7, "offset": [0.0, 0.0], "gaps": 0.2 }
+    "clouds": { "cover": 0.3, "size": 12.0, "seed": 7, "offset": [0.0, 0.0], "gaps": 0.2, "wind": 90.0, "drift": 0.0 }
   },
   "sky": { "intensity": 0.4, "color": "#aac8ffff" },
 
@@ -333,6 +333,8 @@ For `sun`, `sky` and lights, an `intensity` of 1 adds the full colour.
 | `clouds.seed` | Which cloud pattern to use. Each number gives a different one. |
 | `clouds.offset` | How far the pattern is moved right and down, in cells. |
 | `clouds.gaps` | How many clouds are left out, 0–1. The rest keep their size and place. |
+| `clouds.wind` | Optional. The bearing the wind blows the clouds towards. |
+| `clouds.drift` | Optional. How fast the clouds drift with the wind, in cells per second. 0 or missing holds them still. |
 | `sky.intensity`, `sky.color` | Light from the open sky. At `intensity` 1 it adds its full colour where the sky is wide open. |
 
 The sun and sky shine down only where `blockers` say the sky isn't covered. The

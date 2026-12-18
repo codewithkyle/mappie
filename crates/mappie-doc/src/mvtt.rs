@@ -188,6 +188,12 @@ pub struct Clouds {
     pub seed: u32,
     pub offset: Point,
     pub gaps: f64,
+    /// The bearing the wind blows them towards.
+    #[serde(default)]
+    pub wind: f64,
+    /// How fast they drift with it, in cells a second.
+    #[serde(default)]
+    pub drift: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -479,6 +485,8 @@ impl Sun {
                 seed: s.cloud_seed,
                 offset: s.cloud_offset.to_array().map(round),
                 gaps: round(s.cloud_gaps),
+                wind: round(s.cloud_wind),
+                drift: round(s.cloud_drift),
             }),
         })
     }
@@ -501,6 +509,8 @@ impl Sun {
                 cloud_seed: c.seed,
                 cloud_offset: Vec2::from(c.offset.map(|v| v as f32)),
                 cloud_gaps: c.gaps as f32,
+                cloud_wind: c.wind as f32,
+                cloud_drift: c.drift as f32,
                 ..sun
             },
         }
@@ -908,6 +918,8 @@ mod tests {
             direction: 200.0,
             clouds: 0.3,
             cloud_seed: 9,
+            cloud_wind: 45.0,
+            cloud_drift: 0.75,
             ..Default::default()
         };
         assert_eq!(Sun::of(&sun).unwrap().settings(), sun);

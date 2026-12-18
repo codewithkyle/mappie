@@ -1289,9 +1289,11 @@ impl eframe::App for App {
                 let level = &open.doc.levels[self.level];
                 let ripples = |w: &mappie_doc::Water| w.ripples > 0.0 && !w.is_empty();
                 let drifts = |s: &mappie_doc::Smoke| s.drift > 0.0 && !s.is_empty();
+                let lit = open.doc.lighting.enabled && options.show_lighting;
                 let moving = self.settings.moving_water
                     && (level.water.as_ref().is_some_and(ripples)
-                        || level.smoke.as_ref().is_some_and(drifts));
+                        || level.smoke.as_ref().is_some_and(drifts)
+                        || (lit && level.sun.clouds_drift()));
                 self.view.time = if moving {
                     ui.ctx().request_repaint();
                     // Wrapped so it stays precise; the jump comes once an hour.

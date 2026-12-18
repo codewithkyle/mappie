@@ -28,7 +28,7 @@ const REACH_MULTIPLE: f32 = 6.0;
 /// in than that an opening lights too little to show.
 const DAYLIGHT_REACH: f32 = 16.0;
 
-const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Format of the map-space images the bake reads: the map's colors
 /// ([`LightGrid`]-sized, `LIGHT_FORMAT`) and its occluder mask.
 pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -157,11 +157,12 @@ struct GridUniform {
     /// After the walls' field, the heights of the others, in texels
     /// (light_trace.wgsl).
     class_heights: [[f32; 4]; 3],
-    /// Cloud shade on the sun (`cloud_light` in light_direct.wgsl): the
+    /// Cloud shade on the sun (`cloud_light` in light_reach.wgsl): the
     /// pattern's threshold, texels per pattern unit, how much shade a
     /// cloud gives (0 for no clouds), the gaps' threshold.
     clouds: [f32; 4],
-    /// How far the cloud pattern is moved, in texels, then unused.
+    /// How far the cloud pattern is moved, in texels; then 1 if the clouds
+    /// drift, so they're left to the blit, then unused.
     cloud_offset: [f32; 4],
     /// The cloud pattern's seed, then unused.
     cloud_seed: [u32; 4],
@@ -409,7 +410,8 @@ pub(crate) fn shader_sources() -> [(&'static str, String); 11] {
     let gather = include_str!("shaders/light_gather.wgsl");
     let overhead = include_str!("shaders/light_overhead.wgsl");
     let reach = include_str!("shaders/light_reach.wgsl");
-    let reach = format!("{overhead}\n{reach}");
+    let clouds = include_str!("shaders/clouds.wgsl");
+    let reach = format!("{overhead}\n{clouds}\n{reach}");
     [
         (
             "light_sdf",
@@ -492,8 +494,13 @@ pub struct WaterLight {
 
 /// What [`LightBaker::bake`] makes.
 pub struct Baked {
-    /// The light to multiply the map by.
+    /// The light to multiply the map by. Its alpha is the share of it
+    /// that a drifting cloud's full shade takes from the light that comes
+    /// straight to each spot.
     pub light: wgpu::TextureView,
+    /// The part of `light` that's bounced, at half its size. Its alpha is
+    /// how much of it (its luma) a drifting cloud's full shade takes away.
+    pub bounced: wgpu::TextureView,
     /// For the glints and caustics on the level's water, if it has any.
     pub water: Option<WaterLight>,
 }
@@ -808,7 +815,7 @@ impl LightBaker {
                 device,
                 resolve.0,
                 &resolve.1,
-                &[Uniform, Texture, StorageTexture],
+                &[Uniform, Texture, StorageTexture, Texture],
                 &["main"],
             ),
             combine: Pass::new(
@@ -1018,7 +1025,7 @@ impl LightBaker {
             cloud_offset: [
                 sun.cloud_offset.x * cell_size / grid.texel,
                 sun.cloud_offset.y * cell_size / grid.texel,
-                0.0,
+                if sun.clouds_drift() { 1.0 } else { 0.0 },
                 0.0,
             ],
             cloud_seed: [sun.cloud_seed, 0, 0, 0],
@@ -1471,6 +1478,7 @@ impl LightBaker {
                     u.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&cascade_views[0]),
                     wgpu::BindingResource::TextureView(&view(&indirect)),
+                    wgpu::BindingResource::TextureView(&surface_view),
                 ],
             ),
             &[],
@@ -1498,6 +1506,7 @@ impl LightBaker {
         pass.dispatch_workgroups(gx, gy, gz);
         Baked {
             light: light_view,
+            bounced: view(&indirect),
             water,
         }
     }

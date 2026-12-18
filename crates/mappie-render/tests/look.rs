@@ -363,6 +363,63 @@ fn clouds_can_be_moved() {
 }
 
 #[test]
+fn drifting_clouds_look_as_still_ones_and_move_with_the_wind() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut doc = field(0.4, 3);
+    doc.levels[0].sun.cloud_gaps = 0.3;
+    let still = picture(&mut gpu, &doc, Vec2::ZERO, UVec2::ZERO);
+    doc.levels[0].sun.cloud_offset = Vec2::new(-4.0, 3.0);
+    let moved = picture(&mut gpu, &doc, Vec2::ZERO, UVec2::ZERO);
+    // Up and to the right, a cell a second: in 5 seconds as far as moved.
+    doc.levels[0].sun.cloud_offset = Vec2::ZERO;
+    doc.levels[0].sun.cloud_wind = (-4.0f32).atan2(-3.0).to_degrees().rem_euclid(360.0);
+    doc.levels[0].sun.cloud_drift = 1.0;
+    let drifting = |gpu: &mut Headless, time: f32| {
+        gpu.load_level(&doc, 0, &AssetLibrary::new());
+        let size = doc.grid.world_size();
+        let camera = Camera {
+            center: size * 0.5,
+            zoom: PX / CELL,
+        };
+        let options = ViewOptions {
+            show_grid: false,
+            time,
+            ..ViewOptions::default()
+        };
+        gpu.render(&camera, (size * PX / CELL).as_uvec2(), &options)
+    };
+    let (now, later) = (drifting(&mut gpu, 0.0), drifting(&mut gpu, 5.0));
+    let compare = |a: &RgbaImage, b: &RgbaImage| {
+        let (mut off, mut worst, mut n) = (0.0f32, 0.0f32, 0);
+        for y in 2..30 {
+            for x in 2..30 {
+                let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let d = (brightness(at(a, p)) - brightness(at(b, p))).abs();
+                off += d;
+                worst = worst.max(d);
+                n += 1;
+            }
+        }
+        (off / n as f32, worst)
+    };
+    let sunlit = still.pixels().map(|p| p.0[0]).max().unwrap() as f32;
+    let shaded = still.pixels().map(|p| p.0[0]).min().unwrap() as f32;
+    println!("sun {sunlit}, cloud {shaded}");
+    // They're laid over the light rather than lit into it, with what's
+    // bounced shaded by how much of the ground around they cover: near
+    // enough the same, but for the softness of their edges.
+    for (name, a, b) in [("now", &still, &now), ("later", &moved, &later)] {
+        let (mean, worst) = compare(a, b);
+        println!("{name}: off by {mean} on average, {worst} at most");
+        assert!(mean < 4.0, "{name}: {mean}");
+        assert!(worst < (sunlit - shaded) * 0.3, "{name}: {worst}");
+    }
+    // and they did move.
+    let (mean, _) = compare(&now, &later);
+    assert!(mean > 5.0, "{mean}");
+}
+
+#[test]
 fn gaps_leave_out_clouds_and_keep_the_rest_as_they_were() {
     let Some(mut gpu) = gpu() else { return };
     let mut shades = |gaps: f32, seed: u32| {

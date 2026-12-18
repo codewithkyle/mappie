@@ -284,74 +284,16 @@ fn overhead_visibility(p: vec2<f32>, z: f32) -> f32 {
     return smoothstep(0.0, 1.0, f32(open) / f32(OVERHEAD_RAYS));
 }
 
-fn cloud_hash(x: u32) -> u32 {
-    let v = x * 747796405u + 2891336453u;
-    let w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return (w >> 22u) ^ w;
-}
-
-/// A random value (0 to 1) at whole point `i` of the cloud pattern.
-fn cloud_lattice(i: vec2<i32>, seed: u32) -> f32 {
-    let h = cloud_hash(bitcast<u32>(i.x) ^ cloud_hash(bitcast<u32>(i.y) ^ seed));
-    return f32(h) / 4294967295.0;
-}
-
-/// Smooth noise: the lattice's values blended between whole points.
-fn cloud_noise(q: vec2<f32>, seed: u32) -> f32 {
-    let i = vec2<i32>(floor(q));
-    let f = q - floor(q);
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    let a = cloud_lattice(i, seed);
-    let b = cloud_lattice(i + vec2(1, 0), seed);
-    let c = cloud_lattice(i + vec2(0, 1), seed);
-    let d = cloud_lattice(i + vec2(1, 1), seed);
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-/// How wide the soft edge of a cloud's shade is, in pattern values.
-const CLOUD_EDGE: f32 = 0.035;
-/// How big the gaps between clouds are, in clouds across.
-const CLOUD_GAP: f32 = 1.6;
-/// How sharply clouds thin out into a gap.
-const CLOUD_GAP_SLOPE: f32 = 2.0;
-
-/// How much the pattern at `q` loses to a gap: 0 outside the gaps. The
-/// gaps are a coarser pattern of their own, so what's left between them is
-/// mostly whole clouds, where they were.
-fn cloud_gap(q: vec2<f32>) -> f32 {
-    let least = grid.clouds.w;
-    if least < 0.0 {
-        return 0.0;
-    }
-    let seed = grid.cloud_seed.x ^ 0x5bd1e995u;
-    let g = q / CLOUD_GAP;
-    let turned = vec2(1.6 * g.x + 1.2 * g.y, -1.2 * g.x + 1.6 * g.y);
-    let there = mix(cloud_noise(g, seed), cloud_noise(turned, seed + 1013u), 0.3);
-    return max(least - there, 0.0) * CLOUD_GAP_SLOPE;
-}
-
-/// How much sunlight the clouds let through to `p` (1 where there are
-/// none). The pattern is five octaves of noise, each turned and twice as
-/// fine, spread about 0.5 (Rust's `Sun::cloud_threshold` relies on how);
-/// above the threshold it's shade, with a soft edge.
+/// How much sunlight the clouds the bake knows of let through to `p` (1
+/// where there are none). Drifting clouds aren't among them: they're laid
+/// over the light as it's drawn (blit.wgsl).
 fn cloud_light(p: vec2<f32>) -> f32 {
     let shade = grid.clouds.z;
-    if shade <= 0.0 {
+    if shade <= 0.0 || grid.cloud_offset.z > 0.0 {
         return 1.0;
     }
-    var q = (p - grid.cloud_offset.xy) / grid.clouds.y;
-    let gap = cloud_gap(q);
-    var sum = 0.0;
-    var amp = 0.5;
-    var total = 0.0;
-    for (var o = 0u; o < 5u; o++) {
-        sum += amp * cloud_noise(q, grid.cloud_seed.x + o * 1013u);
-        total += amp;
-        q = vec2(1.6 * q.x + 1.2 * q.y, -1.2 * q.x + 1.6 * q.y);
-        amp *= 0.5;
-    }
-    let t = grid.clouds.x;
-    return 1.0 - shade * smoothstep(t - CLOUD_EDGE, t + CLOUD_EDGE, sum / total - gap);
+    let q = (p - grid.cloud_offset.xy) / grid.clouds.y;
+    return 1.0 - shade * cloud_cover(q, grid.cloud_seed.x, grid.clouds.x, grid.clouds.w);
 }
 
 /// Fraction of the sun's disk visible from `p`. Under a roof only what

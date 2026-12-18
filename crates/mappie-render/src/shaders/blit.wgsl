@@ -1,3 +1,5 @@
+// Prefixed with clouds.wgsl.
+
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 
@@ -45,6 +47,13 @@ struct Params {
     /// backdrop shows only on the map.
     background: vec3<f32>,
     clipped: u32,
+    /// Drifting clouds (clouds.wgsl), laid over the light here rather than
+    /// worked into it: the pattern's threshold, world units to a cloud,
+    /// the gaps' threshold, and 1 if there are any.
+    clouds: vec4<f32>,
+    /// How far the cloud pattern is moved by now, in world units.
+    cloud_offset: vec2<f32>,
+    cloud_seed: u32,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var light: texture_2d<f32>;
@@ -65,6 +74,12 @@ struct Params {
 /// What each colour becomes, by its red, green and blue, all
 /// sRGB-encoded.
 @group(0) @binding(10) var lut: texture_3d<f32>;
+/// The part of `light` that's bounced, with in alpha how much of it a
+/// cloud's full shade takes away.
+@group(0) @binding(11) var bounced: texture_2d<f32>;
+/// How much of the ground around each spot drifting clouds cover, over
+/// the same part of the map as `light` (clouds_around.wgsl).
+@group(0) @binding(12) var clouds_around: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -167,6 +182,26 @@ fn dither(p: vec2<i32>) -> f32 {
     return a + b - 1.0;
 }
 
+/// Where `world` is in the cloud pattern.
+fn cloud_pattern_at(world: vec2<f32>) -> vec2<f32> {
+    return (world - params.cloud_offset) / params.clouds.y;
+}
+
+/// How much of `lit`, the light at `world` (`at` on the light texture),
+/// drifting clouds leave: x as it is there, y as blurred over the ground
+/// around. They're laid over the light here rather than lit into it.
+/// `lit`'s alpha is the share of it their full shade takes from the light
+/// that comes straight there (light_combine.wgsl), and `bounced`'s alpha
+/// what it takes from the bounced light, which comes from the ground
+/// around, so that's shaded as much as the clouds cover of it.
+fn under_clouds(world: vec2<f32>, at: vec2<f32>, lit: vec4<f32>) -> vec2<f32> {
+    let q = cloud_pattern_at(world);
+    let here = cloud_cover(q, params.cloud_seed, params.clouds.x, params.clouds.z);
+    let cut = textureSampleLevel(bounced, light_sampler, at, 0.0).a / max(luma(lit.rgb), 1e-6);
+    let around = textureSampleLevel(clouds_around, light_sampler, at, 0.0).r;
+    return max(vec2(1.0 - here * lit.a - around * cut, 1.0 - around * (lit.a + cut)), vec2(0.0));
+}
+
 @fragment
 fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
     // The scene is blended in sRGB terms, like DD; light works in linear.
@@ -188,13 +223,25 @@ fn fs_main(v: VsOut) -> @location(0) vec4<f32> {
         let world = params.center + (v.uv - 0.5) * params.viewport / params.zoom;
         if all(world >= vec2(0.0)) && all(world < params.map_size) {
             let at = world / params.light_size;
-            var l = textureSampleLevel(light, light_sampler, at, 0.0).rgb;
+            let lit = textureSampleLevel(light, light_sampler, at, 0.0);
+            var l = lit.rgb;
+            var b = textureSampleLevel(bloom, light_sampler, at, 0.0).rgb;
+            var soft = vec3(0.0);
             if params.smoky == 1u {
-                let soft = textureSampleLevel(soft_light, light_sampler, at, 0.0).rgb;
+                soft = textureSampleLevel(soft_light, light_sampler, at, 0.0).rgb;
+            }
+            if params.clouds.w > 0.0 {
+                let kept = under_clouds(world, at, lit);
+                l *= kept.x;
+                // What's bloomed and the light on smoke were made without
+                // the clouds, and blurred, so they're shaded as blurred.
+                b *= kept.y;
+                soft *= kept.y;
+            }
+            if params.smoky == 1u {
                 l = mix(l, soft, textureSampleLevel(smoke, samp, v.uv, 0.0).r);
             }
             let g = textureSampleLevel(glow, samp, v.uv, 0.0).rgb * thin;
-            let b = textureSampleLevel(bloom, light_sampler, at, 0.0).rgb;
             let below = rgb;
             rgb = finish((rgb * l + g) * params.exposure + b * params.bloom_strength);
             if params.layered == 1u {

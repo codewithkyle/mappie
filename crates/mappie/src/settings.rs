@@ -26,8 +26,8 @@ pub struct Settings {
     /// ([`Settings::default_prefab_folder`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefab_folder: Option<PathBuf>,
-    /// Water's ripples move and smoke drifts. Off, the map is only redrawn when something
-    /// changes.
+    /// Water's ripples move, and smoke and clouds drift. Off, the map is only redrawn when
+    /// something changes.
     pub moving_water: bool,
     /// The level below the one being edited doesn't show faintly.
     pub hide_below: bool,

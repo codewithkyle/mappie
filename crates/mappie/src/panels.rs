@@ -264,11 +264,11 @@ impl App {
             if ui
                 .add(egui::Button::selectable(
                     self.settings.moving_water,
-                    "Moving Water and Smoke",
+                    "Moving Water, Smoke and Clouds",
                 ))
                 .on_hover_text(
-                    "Let water's ripples move and smoke drift. The map is then redrawn all \
-                     the time while there's any of either, which takes more power.",
+                    "Let water's ripples move, and smoke and clouds drift. The map is then \
+                     redrawn all the time while any of them move, which takes more power.",
                 )
                 .clicked()
             {
@@ -1063,6 +1063,35 @@ impl App {
                         .labelled_by(label.id);
                         ui.end_row();
                     }
+
+                    let label = ui
+                        .label("Blows to")
+                        .on_hover_text("Which way the wind moves the clouds: 0° is the top of the map, 90° its right");
+                    ui.add_enabled_ui(cloudy, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::dial(ui, &mut sun.cloud_wind, "Cloud wind direction");
+                            ui.add(
+                                egui::DragValue::new(&mut sun.cloud_wind)
+                                    .range(0.0..=360.0)
+                                    .speed(1.0)
+                                    .max_decimals(0)
+                                    .suffix("°"),
+                            )
+                            .labelled_by(label.id);
+                        });
+                    });
+                    ui.end_row();
+
+                    let label = ui.label("Drift").on_hover_text(
+                        "How fast the clouds move, in cells a second, with View > Moving \
+                         Water, Smoke and Clouds on. 0 holds them still. Exports hold still.",
+                    );
+                    ui.add_enabled(
+                        cloudy,
+                        egui::Slider::new(&mut sun.cloud_drift, 0.0..=3.0).max_decimals(2),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
                 });
             });
         });
@@ -1087,6 +1116,7 @@ impl App {
         });
         if *sun != before || *sky != sky_before {
             sun.direction = sun.direction.rem_euclid(360.0);
+            sun.cloud_wind = sun.cloud_wind.rem_euclid(360.0);
             open.settings_changed = true;
             // Object shadows follow the sun.
             let moved = (sun.enabled, sun.direction, sun.angle)

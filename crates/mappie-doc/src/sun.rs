@@ -44,6 +44,12 @@ pub struct Sun {
     /// The share of the clouds left out, 0 (none) to 1: fewer of them, the
     /// rest about as big and where they were.
     pub cloud_gaps: f32,
+    /// Where the wind blows the clouds, as a compass bearing in degrees: 0
+    /// is towards the top of the map, 90 towards its right.
+    pub cloud_wind: f32,
+    /// How fast they drift with the wind where the map moves, in cells a
+    /// second; 0 holds them still.
+    pub cloud_drift: f32,
 }
 
 impl Default for Sun {
@@ -61,6 +67,8 @@ impl Default for Sun {
             cloud_seed: 0,
             cloud_offset: Vec2::ZERO,
             cloud_gaps: 0.0,
+            cloud_wind: 90.0,
+            cloud_drift: 0.0,
         }
     }
 }
@@ -91,9 +99,28 @@ impl Sun {
         self.clouds > 0.0 && self.cloud_size > 0.0
     }
 
+    /// Whether there are clouds and they drift. Their shade is then laid
+    /// over the light as it's drawn rather than worked into it, so they
+    /// can move without the map being lit again.
+    pub fn clouds_drift(&self) -> bool {
+        self.enabled && self.has_clouds() && self.cloud_drift > 0.0
+    }
+
+    /// A unit vector on the map (y down) the way the wind blows the clouds.
+    pub fn cloud_blows(&self) -> Vec2 {
+        let b = self.cloud_wind.to_radians();
+        Vec2::new(b.sin(), -b.cos())
+    }
+
+    /// How far the clouds are moved right and down, in cells, `time`
+    /// seconds into the map's motion.
+    pub fn cloud_offset_at(&self, time: f32) -> Vec2 {
+        self.cloud_offset + self.cloud_blows() * (self.cloud_drift * time)
+    }
+
     /// The pattern value (0 to 1) above which a spot is in the shade of a
     /// cloud, so that about `clouds` of the map is. The lighting's
-    /// pattern (`cloud_light` in light_direct.wgsl) is spread about 0.5,
+    /// pattern (`cloud_cover` in clouds.wgsl) is spread about 0.5,
     /// roughly evenly to either side, like a bell curve 0.135 wide.
     pub fn cloud_threshold(&self) -> f32 {
         let open = (1.0 - self.clouds).clamp(0.001, 0.999);
@@ -101,7 +128,7 @@ impl Sun {
     }
 
     /// The value (0 to 1) of the gaps' pattern (`cloud_gap` in
-    /// light_direct.wgsl) below which clouds are left out, so that about
+    /// clouds.wgsl) below which clouds are left out, so that about
     /// `cloud_gaps` of them are; below 0 for no gaps. The pattern's spread
     /// is like a bell curve 0.17 wide about 0.5; the 0.06 over that makes up
     /// for clouds reaching a little way into the gaps.
@@ -231,6 +258,8 @@ impl TimeOfDay {
             cloud_seed: level.sun.cloud_seed,
             cloud_offset: level.sun.cloud_offset,
             cloud_gaps: level.sun.cloud_gaps,
+            cloud_wind: level.sun.cloud_wind,
+            cloud_drift: level.sun.cloud_drift,
             ..sun
         };
         level.sky = sky;
@@ -403,6 +432,43 @@ mod tests {
     }
 
     #[test]
+    fn drifting_clouds_move_with_the_wind() {
+        let sun = Sun {
+            enabled: true,
+            clouds: 0.5,
+            cloud_offset: Vec2::new(1.0, 2.0),
+            cloud_wind: 180.0,
+            cloud_drift: 0.5,
+            ..Sun::default()
+        };
+        assert!(sun.clouds_drift());
+        // Towards the bottom of the map, half a cell a second.
+        assert!(
+            sun.cloud_offset_at(0.0)
+                .abs_diff_eq(Vec2::new(1.0, 2.0), 1e-5)
+        );
+        assert!(
+            sun.cloud_offset_at(4.0)
+                .abs_diff_eq(Vec2::new(1.0, 4.0), 1e-5)
+        );
+        // Still, without clouds, or without a sun, nothing moves.
+        let still = Sun {
+            cloud_drift: 0.0,
+            ..sun
+        };
+        assert_eq!(still.cloud_offset_at(10.0), sun.cloud_offset);
+        assert!(!still.clouds_drift());
+        assert!(!Sun { clouds: 0.0, ..sun }.clouds_drift());
+        assert!(
+            !Sun {
+                enabled: false,
+                ..sun
+            }
+            .clouds_drift()
+        );
+    }
+
+    #[test]
     fn more_gaps_leave_out_more_clouds() {
         let at = |cloud_gaps| {
             Sun {
@@ -428,6 +494,8 @@ mod tests {
             cloud_seed: u32::MAX,
             cloud_offset: Vec2::new(-3.5, 2.0),
             cloud_gaps: 0.6,
+            cloud_wind: 200.0,
+            cloud_drift: 1.5,
             ..Sun::default()
         };
         let before = level.sun;
@@ -439,6 +507,8 @@ mod tests {
                 cloud_seed: before.cloud_seed,
                 cloud_offset: before.cloud_offset,
                 cloud_gaps: before.cloud_gaps,
+                cloud_wind: before.cloud_wind,
+                cloud_drift: before.cloud_drift,
                 ..level.sun
             };
             assert_eq!(level.sun, clouds);
@@ -451,6 +521,8 @@ mod tests {
             serde_json::from_str(r#"{"clouds":0.5,"cloud_size":9.0,"cloud_seed":7}"#).unwrap();
         assert_eq!((old.clouds, old.cloud_size, old.cloud_seed), (0.5, 9.0, 7));
         assert_eq!((old.cloud_offset, old.cloud_gaps), (Vec2::ZERO, 0.0));
+        // and before they could drift: they hold still.
+        assert!(!old.clouds_drift());
     }
 
     #[test]

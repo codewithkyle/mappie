@@ -59,7 +59,8 @@ struct LightGrid {
     /// takes away (0: no clouds), and the value the gaps' pattern has to
     /// pass for there to be clouds (below 0: no gaps).
     clouds: vec4<f32>,
-    /// How far the cloud pattern is moved, in texels, then unused.
+    /// How far the cloud pattern is moved, in texels; then 1 if the clouds
+    /// drift (`cloud_light` in light_reach.wgsl), then unused.
     cloud_offset: vec4<f32>,
     /// The cloud pattern's seed in x.
     cloud_seed: vec4<u32>,
@@ -70,6 +71,9 @@ struct LightGrid {
 fn texel_index(p: vec2<u32>) -> u32 {
     return p.y * grid.size.x + p.x;
 }
+
+/// How much red, green and blue count towards brightness.
+const LUMA: vec3<f32> = vec3(0.2126, 0.7152, 0.0722);
 
 /// Lights are added up in sRGB-encoded terms, as Dungeondraft does: maps
 /// are authored by eye that way, and it keeps warm lights from turning
