@@ -1,6 +1,6 @@
 [package]
 name = "mappie"
-version = "0.7.2"
+version = "0.7.3"
 edition.workspace = true
 publish.workspace = true
 
@@ -8,7 +8,7 @@ publish.workspace = true
 anyhow = "1.0.104"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6.7", features = ["derive"] }
-dd-format = { version = "0.7.2", path = "../dd-format" }
+dd-format = { version = "0.7.3", path = "../dd-format" }
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "wayland", "x11"] }
 # Only for its emoji font, which its colour picker needs.
 egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
@@ -17,10 +17,10 @@ fastrand = "2"
 glam = "0.34.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 keyring = "4.2.0"
-mappie-assets = { version = "0.7.2", path = "../mappie-assets" }
-mappie-assistant = { version = "0.7.2", path = "../mappie-assistant" }
-mappie-doc = { version = "0.7.2", path = "../mappie-doc" }
-mappie-render = { version = "0.7.2", path = "../mappie-render" }
+mappie-assets = { version = "0.7.3", path = "../mappie-assets" }
+mappie-assistant = { version = "0.7.3", path = "../mappie-assistant" }
+mappie-doc = { version = "0.7.3", path = "../mappie-doc" }
+mappie-render = { version = "0.7.3", path = "../mappie-render" }
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

@@ -1004,7 +1004,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dd-format"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "image",
  "serde",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "ddtool"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2313,7 +2313,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mappie"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "mappie-assets"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "dd-format",
  "image",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "mappie-assistant"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64",
  "glam",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "mappie-doc"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "base64",
  "dd-format",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "mappie-render"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "bytemuck",
  "dd-format",
