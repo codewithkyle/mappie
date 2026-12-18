@@ -83,6 +83,8 @@ header {
 
 #menu { display: flex; align-items: center; gap: 3vw; margin-left: auto; }
 #menu a:hover { color: #a64b16; }
+#menu .external { display: flex; align-items: center; gap: .3em; }
+#menu .external svg { width: .85em; height: .85em; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
 
 .button {
   display: flex;
@@ -237,10 +239,10 @@ image-compare .badge + .badge { left: auto; right: 10%; transform: rotate(1deg);
   body { font-size: 16px; }
   main { padding: 0 3%; }
 
-  /* No page jumps on phones: just the logo. */
-  header { justify-content: center; padding: 10px 3%; }
+  /* No page jumps on phones: just the logo and the GitHub link. */
+  header { justify-content: space-between; padding: 10px 3%; }
   .brand { width: 34%; max-width: 155px; }
-  #menu { display: none; }
+  #menu a:not(.external) { display: none; }
 
   /* Sections stack, everything centred. */
   section { flex-direction: column; align-items: center; gap: 14px; margin-top: clamp(85px, 15vh, 155px); text-align: center; }
