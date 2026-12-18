@@ -1,0 +1,277 @@
+/* Fraunces and Lora are under the SIL Open Font License; see assets/fonts. */
+@font-face { font-family: Fraunces; src: url(assets/fonts/fraunces-bold-italic.woff); font-style: italic; font-weight: 700; font-display: swap; }
+@font-face { font-family: Lora; src: url(assets/fonts/lora-regular.woff); font-display: swap; }
+@font-face { font-family: Lora; src: url(assets/fonts/lora-bold.woff); font-weight: 700; font-display: swap; }
+
+* { box-sizing: border-box; }
+
+html {
+  --inset: clamp(36px, 9vh, 104px);
+  scroll-behavior: smooth;
+  scroll-padding-top: var(--inset);
+  background: #fff1d8;
+  color: #41200f;
+}
+
+body {
+  max-width: 1580px;
+  margin: auto;
+  font: clamp(17px, 1.55vw, 24px)/1.5 Lora, Georgia, serif;
+  background: radial-gradient(ellipse 50% 90% at 50% 38%, #fff7e8, transparent 78%);
+}
+
+/* Paper grain over everything. */
+body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 8;
+  pointer-events: none;
+  background: url(assets/grain.webp);
+  opacity: .054;
+  mix-blend-mode: multiply;
+}
+
+a, button { font: inherit; color: inherit; cursor: pointer; text-decoration: none; }
+button { border: none; background: none; }
+a:focus-visible, button:focus-visible { outline: 3px solid #b24a10; outline-offset: 5px; }
+img, video { display: block; max-width: 100%; height: auto; }
+
+h1, h2, figcaption {
+  margin: 0;
+  font: italic 700 clamp(32px, 3.6vw, 56px)/1.06 Fraunces, Georgia, serif;
+  letter-spacing: -.045em;
+}
+h1 { font-size: min(4.6vw, 72px); }
+h1 span { display: inline-block; white-space: nowrap; vertical-align: top; }
+
+/* Hand-drawn underline. */
+h1 span::after, #lighting h2::after, #atmosphere h2::after {
+  content: '';
+  display: block;
+  width: 68%;
+  height: .13em;
+  margin: .08em auto .2em;
+  background: #bd4e12;
+  border-radius: 100% 25% 99% 16%;
+  transform: rotate(-2deg);
+}
+
+p { margin: .8em 0 0; max-width: 34em; }
+small { font-size: .77em; }
+small a { text-decoration: underline; text-underline-offset: .15em; }
+small a:hover { color: #a64b16; }
+
+ul { padding: 0; margin: .9em 0 0; list-style: none; }
+li { margin: .28em 0; }
+li::before { content: '❧'; color: #6c780c; margin-right: .45em; font-weight: bold; }
+
+/* Header */
+
+header {
+  position: relative;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 4%;
+  padding: 1% 4% 0 2.5%;
+  font-weight: bold;
+  font-size: clamp(15px, 1.36vw, 21px);
+}
+.brand { width: 17%; margin-block: 1%; }
+.brand img { width: 100%; }
+
+#menu { display: flex; align-items: center; gap: 3vw; margin-left: auto; }
+#menu a:hover { color: #a64b16; }
+
+.button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .45em;
+  padding: .55em 1.42em;
+  border: 1px solid #777410;
+  border-radius: 3em;
+  background: linear-gradient(#899017, #606803);
+  box-shadow: inset 0 1px 2px #fff5, 0 3px 0 #504501;
+  color: #fffdf2;
+  font-weight: bold;
+  white-space: nowrap;
+  transition: transform .2s;
+}
+.button:hover { transform: translateY(-3px); filter: brightness(1.09); }
+.button svg { width: 1.1em; height: 1.1em; fill: currentColor; }
+
+/* Page */
+
+main { position: relative; padding: 0 8%; }
+
+section {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4%;
+  margin-top: clamp(110px, 20vh, 260px);
+}
+
+#intro { display: block; margin-top: clamp(26px, 3vw, 48px); text-align: center; }
+.copy { text-wrap: balance; }
+.copy p { max-width: 40em; margin: .6em auto 0; font-size: 1.1em; }
+
+#download { display: block; margin: clamp(44px, 4vw, 68px) auto clamp(48px, 4.5vw, 76px); }
+.buttons { display: flex; justify-content: center; gap: 2%; }
+.buttons .button { min-width: 21%; font-size: 1.1em; }
+
+figure { position: relative; width: 100%; margin: 0 auto; }
+figcaption { text-align: center; font-size: .91em; letter-spacing: 0; }
+figcaption::before, figcaption::after {
+  content: '';
+  display: inline-block;
+  vertical-align: middle;
+  width: 3em;
+  height: 2px;
+  margin: 0 .8em;
+  background: #966822;
+  border-radius: 50%;
+}
+
+/* Pictures beside the text; app.js sets --rise as they scroll by. */
+.art { flex-shrink: 0; mix-blend-mode: multiply; transform: translateY(var(--rise, 0px)); }
+
+#compatibility .art { width: 40%; }
+#compatibility h2 { font-size: clamp(28px, 3.12vw, 50px); }
+#lighting > div { width: 40%; }
+#lighting .art { width: 56%; }
+#atmosphere .art { width: 54%; }
+#assistant { justify-content: center; }
+#assistant img { width: 24%; mix-blend-mode: normal; }
+#assistant div { width: 59%; }
+
+/* The last stop is tall enough to scroll to the same inset as the others. */
+#export { padding-bottom: clamp(80px, 12vh, 160px); text-align: center; }
+#export > div { width: 100%; }
+#export p { margin-inline: auto; text-wrap: balance; }
+#export small { display: block; }
+
+/* Before and after pictures with a slider (see image-compare in app.js). */
+
+image-compare { --split: 50%; position: relative; display: block; }
+image-compare > :is(img, video) { width: 100%; }
+image-compare > :nth-child(2) { position: absolute; inset: 0; height: 100%; clip-path: inset(0 0 0 var(--split)); }
+image-compare.edged > :is(img, video) { mask: url(assets/edge.png) center / 100% 100% no-repeat; }
+
+image-compare input {
+  appearance: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  background: transparent;
+  opacity: 0;
+  cursor: ew-resize;
+  touch-action: pan-y;
+}
+/* A hairline thumb, so the split lands right under the pointer. */
+image-compare input::-webkit-slider-thumb { appearance: none; width: 1px; height: 100%; }
+image-compare input::-moz-range-thumb { width: 1px; border: 0; }
+
+image-compare .line {
+  position: absolute;
+  left: var(--split);
+  top: 1%;
+  bottom: 1%;
+  width: 3px;
+  background: #fff3dd;
+  box-shadow: 0 0 5px #432;
+  pointer-events: none;
+}
+image-compare .line span {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  width: 2.65em;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #fff3dd;
+  box-shadow: 0 1px 6px #3219;
+  font: clamp(12px, 1.05vw, 17px) Arial, sans-serif;
+}
+/* No outline round the picture; keyboard users get a ring on the knob instead. */
+image-compare:has(input:focus-visible) .line span { box-shadow: 0 0 0 3px #b24a10, 0 1px 6px #3219; }
+
+image-compare .badge {
+  position: absolute;
+  left: 9%;
+  top: 10%;
+  padding: .22em .95em;
+  border-radius: 6px 3px 6px 4px;
+  background: #ffebc5;
+  box-shadow: 0 2px 5px #33190077;
+  font: italic bold clamp(13px, 1.45vw, 21px) Fraunces, serif;
+  transform: rotate(-1deg);
+  pointer-events: none;
+}
+image-compare .badge + .badge { left: auto; right: 10%; transform: rotate(1deg); }
+
+.showcase { max-width: 85vh; } /* square map: no taller than the screen */
+.showcase image-compare { filter: drop-shadow(0 6px 5px #58290529); }
+
+.mini { mix-blend-mode: normal; }
+.mini .line { top: 4%; bottom: 4%; width: 2px; translate: -50% 0; }
+.mini .line span { font-size: clamp(10px, .91vw, 14px); }
+
+/* Narrower screens */
+
+@media (max-width: 850px) {
+  header { gap: 2%; }
+  #menu { gap: 2vw; }
+  .buttons .button { padding: .6em 1em; }
+  .copy p { font-size: 1em; }
+  #intro { margin-bottom: 2%; }
+}
+
+@media (max-width: 690px) {
+  body { font-size: 16px; }
+  main { padding: 0 3%; }
+
+  /* No page jumps on phones: just the logo. */
+  header { justify-content: center; padding: 10px 3%; }
+  .brand { width: 34%; max-width: 155px; }
+  #menu { display: none; }
+
+  /* Sections stack, everything centred. */
+  section { flex-direction: column; align-items: center; gap: 14px; margin-top: clamp(85px, 15vh, 155px); text-align: center; }
+  section p { margin-inline: auto; }
+  section ul { display: inline-block; text-align: left; }
+  section:not(#intro) .art { order: 1; }
+  #intro { margin-top: 28px; }
+  #intro h1 { font-size: clamp(24px, 8.15vw, 48px); }
+  #intro h1 span { display: table; margin: auto; }
+  .copy p { max-width: 100%; }
+  h2, #compatibility h2 { font-size: clamp(26px, 6.8vw, 34px); }
+
+  #download { margin: 36px auto 42px; }
+  .buttons { flex-wrap: wrap; gap: 10px; }
+  .buttons .button { flex: 1; min-width: 0; padding: 12px; font-size: 17px; }
+
+  #lighting > div, #assistant div, #lighting .art, #atmosphere .art { width: 100%; }
+  #compatibility .art { width: 83%; }
+  #assistant img { width: 42%; }
+
+  image-compare .badge { font-size: 11px; }
+  image-compare .line span { font-size: 10px; }
+  figcaption { font-size: 14px; }
+}
+
+@media (max-width: 430px) {
+  .buttons { gap: 5px; }
+  .buttons .button { gap: 6px; padding: 12px 6px; font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  * { transition: none !important; }
+}

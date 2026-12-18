@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mappie — Free battle map designer</title>
+  <meta name="description" content="A free battle map designer for the worlds you dream up. Opens your Dungeondraft maps and asset packs.">
+  <meta name="theme-color" content="#fff1d8">
+  <meta property="og:title" content="Mappie — Free battle map designer">
+  <meta property="og:description" content="A free battle map designer for the worlds you dream up.">
+  <meta property="og:image" content="https://mappie.gg/assets/mappie-icon.webp">
+  <link rel="icon" href="assets/mappie-icon.webp">
+  <link rel="preload" href="assets/fonts/fraunces-bold-italic.woff" as="font" type="font/woff" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body id="top">
+<header>
+  <a class="brand" href="#top"><img width="560" height="185" src="assets/mappie-wordmark.webp" alt="Mappie"></a>
+  <nav id="menu">
+    <a href="#lighting">Features</a>
+    <a href="#compatibility">Compatibility</a>
+    <a href="#export">Exports</a>
+  </nav>
+</header>
+
+<main>
+  <section id="intro">
+    <div class="copy">
+      <h1>Bring your <span>world to life.</span></h1>
+      <p>Draw the map. Mappie lights the scene.</p>
+    </div>
+  </section>
+
+  <section id="download" aria-label="Download Mappie">
+    <div class="buttons">
+      <a class="button" href="https://github.com/codewithkyle/mappie/releases/latest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 4L10 2.7V11H1ZM12 2.4L23 1V11H12ZM1 13H10V21.3L1 20ZM12 13H23V23L12 21.6Z"/></svg>Windows</a>
+      <a class="button" href="https://github.com/codewithkyle/mappie/blob/master/docs/build-linux.md"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M12 1c5 0 4.2 5.4 5.3 8.2 1 2.6 4 5.4 3.3 9l2.1 2.8-6.4 2-1.4-1.6H9L7.7 23 1 21l2.3-3c-.5-3.6 2.4-6.6 3.3-9C8 6.5 6.5 1 12 1M12 8l-3 1.6 3 1.6 3-1.6ZM10 5a1 1.5 0 100 3 1 1.5 0 100-3M14 5a1 1.5 0 100 3 1 1.5 0 100-3M8 11Q2 21 12 20Q22 21 16 11L12 13Z"/></svg>Linux</a>
+    </div>
+  </section>
+
+  <figure class="showcase">
+    <image-compare value="49" before="Other tools" after="Mappie" label="Compare other tools and Mappie lighting" badges class="edged">
+      <img src="assets/cottage-dd.webp" width="1800" height="1800" alt="Overhead lakeside house at night, flatly lit">
+      <video width="1800" height="1800" poster="assets/cottage-mappie.webp" autoplay muted loop playsinline role="img" aria-label="The same house in drifting moonlit fog, its rooms warm with firelight">
+        <source src="assets/cottage-mappie.webm" type="video/webm">
+        <source src="assets/cottage-mappie.mp4" type="video/mp4">
+      </video>
+    </image-compare>
+    <figcaption>Drag to compare</figcaption>
+  </figure>
+
+  <section id="compatibility">
+    <img class="art" width="369" height="200" src="assets/maps.webp" alt="A stack of hand-drawn maps" loading="lazy">
+    <div>
+      <h2>Your Dungeondraft maps.<br>Your favorite assets.</h2>
+      <p>Open your existing maps and use your Dungeondraft asset packs in Mappie.</p>
+    </div>
+  </section>
+
+  <section id="lighting">
+    <div>
+      <h2>Light the way.</h2>
+      <ul>
+        <li>Ray-traced lighting</li>
+        <li>Global illumination</li>
+        <li>Height-aware shadows</li>
+      </ul>
+    </div>
+    <image-compare class="art mini edged" value="50" before="Other tools" after="Mappie" label="Compare other tools and Mappie lighting on a sunny day">
+      <img src="assets/house-dd.webp" width="840" height="504" alt="" loading="lazy">
+      <img src="assets/house-mappie.webp" width="840" height="504" alt="" loading="lazy">
+    </image-compare>
+  </section>
+
+  <section id="atmosphere">
+    <image-compare class="art mini edged" value="50" before="Clear day" after="Sandstorm" label="Compare a clear day and a sandstorm over a desert outpost">
+      <img src="assets/desert-clear.webp" width="840" height="504" alt="" loading="lazy">
+      <video width="840" height="504" poster="assets/desert-sand.webp" autoplay muted loop playsinline aria-hidden="true">
+        <source src="assets/desert-sand.webm" type="video/webm">
+        <source src="assets/desert-sand.mp4" type="video/mp4">
+      </video>
+    </image-compare>
+    <div>
+      <h2>Set the atmosphere.</h2>
+      <p>Roll fog through a forest, stir up a sandstorm, or give enchanted materials a soft glow.</p>
+    </div>
+  </section>
+
+  <section id="assistant">
+    <img class="art" width="454" height="401" src="assets/assistant.webp" alt="" loading="lazy">
+    <div>
+      <h2>Your creative assistant.</h2>
+      <p>You build it; an optional AI assistant furnishes it. Bring your own OpenAI or Claude API key, or run a local model with Ollama.</p>
+    </div>
+  </section>
+
+  <section id="export">
+    <div>
+      <h2>Ready for your table.</h2>
+      <p>WebP · PNG · Universal VTT · Mappie VTT</p>
+      <small><a href="https://github.com/codewithkyle/mappie/blob/master/docs/mvtt.md">Mappie VTT</a> uses an open specification.</small>
+    </div>
+  </section>
+</main>
+
+</body>
+</html>
