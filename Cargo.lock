@@ -2369,6 +2369,7 @@ version = "0.7.2"
 dependencies = [
  "base64",
  "dd-format",
+ "flate2",
  "glam",
  "i_overlay",
  "image",

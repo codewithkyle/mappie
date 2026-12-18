@@ -163,6 +163,19 @@ impl Headless {
             .mvtt_picture(&self.device, &self.queue, file, size, options)
     }
 
+    /// [`Renderer::print`]
+    pub fn print(
+        &mut self,
+        doc: &Document,
+        level: usize,
+        assets: &AssetLibrary,
+        options: &crate::print::Options,
+    ) -> RgbaImage {
+        self.renderer
+            .print(&self.device, &self.queue, doc, level, assets, options)
+            .expect("the headless format can be read back")
+    }
+
     /// [`Renderer::picture`]
     pub fn picture(&mut self, picture: &Picture) -> RgbaImage {
         self.renderer

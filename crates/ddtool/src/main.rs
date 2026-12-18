@@ -154,6 +154,42 @@ enum Command {
         #[command(flatten)]
         lighting: LightingArgs,
     },
+    /// Write a map as a black-and-white PDF to print, at its real size.
+    Print {
+        map: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// How big a cell is on paper, in inches.
+        #[arg(long, default_value_t = 1.0)]
+        cell: f32,
+        /// Pixels in an inch.
+        #[arg(long, default_value_t = 200)]
+        dpi: u32,
+        /// Split onto sheets of this paper (letter or a4), rather than one
+        /// page as big as the map.
+        #[arg(long)]
+        paper: Option<String>,
+        #[arg(long)]
+        grid: bool,
+        /// Light it as the map is, rather than flat.
+        #[arg(long)]
+        lit: bool,
+        /// Print the ground light to save ink, keeping what stands on it
+        /// and the grid dark.
+        #[arg(long)]
+        ink_saver: bool,
+        /// Which level, counting from 0.
+        #[arg(long, default_value_t = 0)]
+        level: usize,
+        /// Show the lower levels blurred this many cells where this one is
+        /// empty.
+        #[arg(long, value_name = "BLUR")]
+        lower_levels: Option<f32>,
+        #[arg(long, default_value = "dd/Dungeondraft.pck")]
+        dd: PathBuf,
+        #[arg(long, default_value = "samples")]
+        packs: PathBuf,
+    },
     /// Time a map's lighting bake, geometry rebuild and frame, to compare
     /// before and after a change.
     Bench {
@@ -423,6 +459,74 @@ fn main() -> Result<()> {
                 &packs,
                 &lighting,
             )?
+        }
+        Command::Print {
+            map,
+            out,
+            cell,
+            dpi,
+            paper,
+            grid,
+            lit,
+            ink_saver,
+            level,
+            lower_levels,
+            dd,
+            packs,
+        } => {
+            use mappie_doc::print::{self, Paper};
+            let paper = match paper.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                None => None,
+                Some("letter") => Some(Paper::Letter),
+                Some("a4") => Some(Paper::A4),
+                Some(other) => anyhow::bail!("no paper called {other}: letter or a4"),
+            };
+            let doc = load_doc(&map)?;
+            if level >= doc.levels.len() {
+                anyhow::bail!("the map has {} level(s)", doc.levels.len());
+            }
+            let assets = open_assets(&dd, &packs)?;
+            let ppc = ((cell * dpi as f32).round() as u32).max(1);
+            let mut headless =
+                mappie_render::headless::Headless::new().map_err(anyhow::Error::msg)?;
+            headless.load_level(&doc, level, &assets);
+            let start = std::time::Instant::now();
+            let picture = headless.print(
+                &doc,
+                level,
+                &assets,
+                &mappie_render::print::Options {
+                    pixels_per_cell: ppc,
+                    grid,
+                    lighting: lit,
+                    below: lower_levels,
+                    ink_saver,
+                },
+            );
+            let drawn = start.elapsed();
+            let layout = print::Layout::new(
+                glam::UVec2::new(doc.grid.width, doc.grid.height),
+                &print::Options {
+                    cell: cell * print::POINTS_PER_INCH,
+                    pixels_per_cell: ppc,
+                    paper,
+                },
+            );
+            let grey = print::grey(&picture);
+            let file = std::fs::File::create(&out)
+                .with_context(|| format!("writing {}", out.display()))?;
+            print::write_pdf(&grey, &layout, file)?;
+            println!(
+                "{}x{} pixels on {} page(s), {} across and {} down -> {} (drawn in {:.1?}, saved in {:.1?})",
+                picture.width(),
+                picture.height(),
+                layout.pages.len(),
+                layout.columns,
+                layout.rows,
+                out.display(),
+                drawn,
+                start.elapsed() - drawn,
+            );
         }
         Command::Bench {
             map,

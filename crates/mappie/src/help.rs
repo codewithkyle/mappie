@@ -21,6 +21,7 @@ const COLUMNS: [&[Group]; 3] = [
                 ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
                 ("Ctrl+E", "Export an image"),
                 ("Ctrl+Shift+E", "Export for a tabletop app"),
+                ("Ctrl+P", "Export to print"),
                 ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                 ("Ctrl+C / Ctrl+X", "Copy / cut the selection"),
                 ("Ctrl+V", "Paste under the mouse"),

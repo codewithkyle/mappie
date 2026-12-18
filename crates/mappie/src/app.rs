@@ -748,10 +748,10 @@ impl App {
         }
     }
 
-    /// Opens the export dialog, for a tabletop file or for a picture.
-    pub(crate) fn open_export(&mut self, tabletop: bool) {
+    /// Opens the export dialog, for a picture, a tabletop file or a print.
+    pub(crate) fn open_export(&mut self, kind: export::Kind) {
         if self.doc.is_some() && self.export_job.is_none() && !self.is_busy() {
-            self.export.for_tabletop(tabletop);
+            self.export.open_as(kind);
             self.export_open = true;
             self.tabletop_check = None;
         }
@@ -848,9 +848,10 @@ impl App {
             .anchor(egui::Align2::RIGHT_TOP, [-8.0, map.top() + 8.0]);
         let shown = modal.show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.heading(match self.export.format.is_tabletop() {
-                true => "Export for Tabletop",
-                false => "Export Image",
+            ui.heading(match self.export.format.kind() {
+                export::Kind::Image => "Export Image",
+                export::Kind::Tabletop => "Export for Tabletop",
+                export::Kind::Print => "Export for Print",
             });
             if doc.levels.len() > 1 {
                 ui.label(format!("Level: {}", doc.levels[self.level].name));
@@ -898,6 +899,7 @@ impl App {
         let kind = match format {
             export::Format::Vtt => "Universal VTT",
             export::Format::Mvtt => "Mappie VTT",
+            export::Format::Pdf => "PDF",
             export::Format::Png | export::Format::WebP => "Image",
         };
         if let Some(path) = rfd::FileDialog::new()
@@ -927,6 +929,10 @@ impl App {
         }
         if format == export::Format::Mvtt {
             self.export_mvtt(path, &settings);
+            return;
+        }
+        if format == export::Format::Pdf {
+            self.export_print(path, &settings);
             return;
         }
         let rs = &self.render_state;
@@ -1005,6 +1011,40 @@ impl App {
                 self.export_job = Some(std::thread::spawn(move || {
                     let summary = export::mvtt_summary(&file);
                     export::save_mvtt(&file, &path).map(|()| (path, summary))
+                }));
+                self.settings.export = self.export;
+                self.save_settings();
+            }
+            Err(e) => self.error = Some(format!("Exporting: {e}")),
+        }
+    }
+
+    /// Draws the current level for printing, then makes it grey and writes
+    /// its PDF to `path` in the background.
+    fn export_print(&mut self, path: PathBuf, settings: &export::Settings) {
+        let Some(open) = &self.doc else { return };
+        let rs = &self.render_state;
+        let mut renderer = rs.renderer.write();
+        let r = renderer.callback_resources.get_mut::<Renderer>().unwrap();
+        let drawn = r.print(
+            &rs.device,
+            &rs.queue,
+            &open.doc,
+            self.level,
+            &self.assets,
+            &settings.print_options(),
+        );
+        let layout = settings.print.layout(&open.doc.grid);
+        drop(renderer);
+        // It loads the level again, which lets go of the one below.
+        self.load_below();
+        match drawn {
+            Ok(picture) => {
+                self.error = None;
+                self.exported = None;
+                self.export_job = Some(std::thread::spawn(move || {
+                    export::save_print(&picture, &layout, &path)
+                        .map(|()| (path, export::print_summary(&layout)))
                 }));
                 self.settings.export = self.export;
                 self.save_settings();
@@ -1527,9 +1567,12 @@ impl App {
             self.undo(false);
         }
         if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E) {
-            self.open_export(true);
+            self.open_export(export::Kind::Tabletop);
         } else if key(Modifiers::COMMAND, Key::E) {
-            self.open_export(false);
+            self.open_export(export::Kind::Image);
+        }
+        if key(Modifiers::COMMAND, Key::P) {
+            self.open_export(export::Kind::Print);
         }
         self.clipboard_shortcuts(ctx);
         // The longer ones first: Ctrl+] would match Ctrl+Shift+] too. With

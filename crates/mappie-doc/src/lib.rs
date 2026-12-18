@@ -22,6 +22,7 @@ pub mod lut;
 pub mod mvtt;
 pub mod points;
 pub mod portals;
+pub mod print;
 pub mod resize;
 pub mod roofs;
 pub mod rooms;

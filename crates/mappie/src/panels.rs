@@ -12,6 +12,7 @@ use mappie_doc::{AssetPath, Color, Document, levels};
 use crate::app::{App, Pending, Tool};
 use crate::brand;
 use crate::browser;
+use crate::export;
 use crate::inspector;
 use crate::place::PasteMode;
 use crate::prefabs;
@@ -132,10 +133,13 @@ impl App {
             ui.separator();
             let can_export = has_doc && self.export_job.is_none();
             if item(ui, can_export, "Export Image…", "Ctrl+E") {
-                self.open_export(false);
+                self.open_export(export::Kind::Image);
             }
             if item(ui, can_export, "Export for Tabletop…", "Ctrl+Shift+E") {
-                self.open_export(true);
+                self.open_export(export::Kind::Tabletop);
+            }
+            if item(ui, can_export, "Export for Print…", "Ctrl+P") {
+                self.open_export(export::Kind::Print);
             }
             ui.separator();
             if item(ui, true, "Asset Packs…", "") {

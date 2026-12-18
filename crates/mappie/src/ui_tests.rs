@@ -1593,6 +1593,71 @@ fn exports_mappie_vtt_files_for_tabletopper() {
 }
 
 #[test]
+fn exports_black_and_white_prints_at_the_maps_real_size() {
+    let Some(mut h) = harness() else { return };
+    key(&mut h, Modifiers::COMMAND, Key::P);
+    assert!(h.query_by_label("Export for Print").is_some());
+    assert_eq!(h.state().export.format, crate::export::Format::Pdf);
+    // An inch a cell, on Letter sheets.
+    assert!(h.query_by_label("40 × 20 cells makes 40 × 20 in").is_some());
+    assert!(
+        h.query_by_label("on 12 Letter sheets, 6 across and 2 down.")
+            .is_some()
+    );
+    // It has a size on paper rather than in pixels.
+    assert!(h.query_by_label("Pixels per cell").is_none());
+    // And saves ink unless told not to.
+    assert!(h.query_by_label("Ink saver").is_some());
+    assert!(h.state().export.print.ink_saver);
+    h.get_by_label("A4").click();
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("40 × 20 cells makes 1016 × 508 mm")
+            .is_some()
+    );
+    shot(&mut h, "print_dialog");
+    h.get_by_label("One page, the map's size").click();
+    h.run_steps(2);
+    assert!(!h.state().export.print.split);
+    assert!(h.query_by_label_contains("Letter sheets").is_none());
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // Pictures go back to their own format.
+    key(&mut h, Modifiers::COMMAND, Key::E);
+    assert!(h.query_by_label("Export Image").is_some());
+    assert_eq!(h.state().export.format, crate::export::Format::Png);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::COMMAND, Key::P);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+
+    let dir = std::env::temp_dir().join(format!("mappie-ui-print-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Small, to be quick.
+    h.state_mut().export.print.cell_mm = 5.0;
+    h.state_mut().export.print.dpi = 150;
+    let before = h.render().expect("render");
+    h.state_mut().export_to(dir.join("map"));
+    wait_for_export(&mut h);
+    h.step();
+    h.step();
+    let pdf = std::fs::read(dir.join("map.pdf")).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(
+        h.query_by_label("Exported map.pdf: one page, 7.87 × 3.94 in (200 × 100 mm)")
+            .is_some()
+    );
+    // Drawing it loads the level again; the map looks as it did.
+    let after = h.render().expect("render");
+    let rect = h.state().viewport.last_view.unwrap().rect;
+    let map = |shot: &image::RgbaImage| {
+        let (x, y) = (rect.left() as u32, rect.top() as u32);
+        let (w, h) = (rect.width() as u32, rect.height() as u32);
+        image::imageops::crop_imm(shot, x, y, w, h).to_image()
+    };
+    assert!(map(&after) == map(&before), "the map changed");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn exports_for_tabletops_with_walls_doors_and_lights() {
     let Some(mut h) = harness() else { return };
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);

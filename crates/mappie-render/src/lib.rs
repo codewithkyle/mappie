@@ -31,6 +31,7 @@ pub mod mesh;
 pub mod mvtt;
 mod path_shadows;
 mod preview;
+pub mod print;
 mod smoke;
 mod standing;
 pub mod terrain;

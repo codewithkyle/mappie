@@ -1,16 +1,18 @@
-//! Saving the map as a picture, or as a file for tabletop apps: Universal
+//! Saving the map as a picture, as a file for tabletop apps: Universal
 //! VTT (a picture plus what blocks sight, the doors and the lights), or
-//! Mappie VTT, which holds all the lighting needs to light the map live.
+//! Mappie VTT, which holds all the lighting needs to light the map live,
+//! or as a black-and-white PDF to print at the map's real size.
 
 use std::ffi::OsString;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use glam::UVec2;
+use glam::{UVec2, Vec2};
 use image::RgbaImage;
 use mappie_doc::Grid;
 use mappie_doc::mvtt;
+use mappie_doc::print::{self, Layout, MM_PER_INCH, POINTS_PER_INCH, Paper};
 use mappie_doc::vtt::Uvtt;
 use mappie_render::backdrop::MAX_BLUR;
 use mappie_render::vtt::{self, MAX_WEBP_SIDE, PictureFormat};
@@ -23,6 +25,19 @@ const MIN_PIXELS_PER_CELL: u32 = 16;
 const MAX_PIXELS_PER_CELL: u32 = 512;
 /// Beyond this an image takes over 2 GB of memory to put together.
 const MAX_PIXELS: u64 = 500_000_000;
+/// How finely maps can be printed, in pixels an inch: draft, good and fine.
+const DPIS: [u32; 3] = [150, 200, 300];
+/// How big printed cells can be, in millimetres.
+const MIN_CELL_MM: f32 = 5.0;
+const MAX_CELL_MM: f32 = 100.0;
+
+/// What an export is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Image,
+    Tabletop,
+    Print,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
@@ -32,14 +47,30 @@ pub enum Format {
     Vtt,
     /// Mappie's own tabletop file, for apps that light the map themselves.
     Mvtt,
+    /// A PDF to print, in black and white.
+    Pdf,
 }
 
 impl Format {
-    const ALL: [Format; 4] = [Format::Png, Format::WebP, Format::Vtt, Format::Mvtt];
+    const ALL: [Format; 5] = [
+        Format::Png,
+        Format::WebP,
+        Format::Vtt,
+        Format::Mvtt,
+        Format::Pdf,
+    ];
+
+    pub fn kind(self) -> Kind {
+        match self {
+            Format::Png | Format::WebP => Kind::Image,
+            Format::Vtt | Format::Mvtt => Kind::Tabletop,
+            Format::Pdf => Kind::Print,
+        }
+    }
 
     /// It's for tabletop apps rather than a picture.
     pub fn is_tabletop(self) -> bool {
-        matches!(self, Format::Vtt | Format::Mvtt)
+        self.kind() == Kind::Tabletop
     }
 
     fn name(self) -> &'static str {
@@ -48,6 +79,7 @@ impl Format {
             Format::WebP => "WebP",
             Format::Vtt => "Universal VTT",
             Format::Mvtt => "Mappie VTT",
+            Format::Pdf => "Print PDF",
         }
     }
 
@@ -57,6 +89,7 @@ impl Format {
             Format::WebP => "webp",
             Format::Vtt => "uvtt",
             Format::Mvtt => "mvtt",
+            Format::Pdf => "pdf",
         }
     }
 
@@ -67,6 +100,7 @@ impl Format {
             Format::WebP => &["webp"],
             Format::Vtt => &["uvtt", "dd2vtt"],
             Format::Mvtt => &["mvtt"],
+            Format::Pdf => &["pdf"],
         }
     }
 
@@ -120,6 +154,79 @@ impl Default for Tabletop {
     }
 }
 
+/// How a map is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Print {
+    /// How big a cell is on paper, in millimetres.
+    pub cell_mm: f32,
+    /// How finely it's printed, in pixels an inch.
+    pub dpi: u32,
+    /// Split onto sheets of paper, rather than one page as big as the map
+    /// for a print shop.
+    pub split: bool,
+    pub paper: Paper,
+    pub grid: bool,
+    /// Lit as the map is, rather than flat.
+    pub lighting: bool,
+    /// Prints the ground light, keeping what stands on it and the grid
+    /// dark, to save ink.
+    pub ink_saver: bool,
+}
+
+impl Default for Print {
+    fn default() -> Self {
+        Self {
+            // An inch, as miniatures expect.
+            cell_mm: MM_PER_INCH,
+            dpi: 200,
+            split: true,
+            paper: Paper::Letter,
+            grid: true,
+            lighting: false,
+            ink_saver: true,
+        }
+    }
+}
+
+impl Print {
+    pub fn pixels_per_cell(&self) -> u32 {
+        ((self.cell_mm / MM_PER_INCH * self.dpi as f32).round() as u32).max(1)
+    }
+
+    /// How the pages are laid out.
+    pub fn layout(&self, grid: &Grid) -> Layout {
+        Layout::new(
+            UVec2::new(grid.width, grid.height),
+            &print::Options {
+                cell: self.cell_mm / MM_PER_INCH * POINTS_PER_INCH,
+                pixels_per_cell: self.pixels_per_cell(),
+                paper: self.split.then_some(self.paper),
+            },
+        )
+    }
+
+    /// A size of `mm` millimetres, in the paper's units.
+    fn size(&self, mm: Vec2) -> String {
+        match self.paper.in_inches() {
+            true => {
+                let inches = mm / MM_PER_INCH;
+                format!("{} × {} in", trimmed(inches.x, 2), trimmed(inches.y, 2))
+            }
+            false => format!("{} × {} mm", trimmed(mm.x, 0), trimmed(mm.y, 0)),
+        }
+    }
+}
+
+/// `n` to at most `places` decimal places, without the zeros at the end.
+fn trimmed(n: f32, places: usize) -> String {
+    let s = format!("{n:.places$}");
+    match s.contains('.') {
+        true => s.trim_end_matches('0').trim_end_matches('.').to_owned(),
+        false => s,
+    }
+}
+
 /// The export dialog's choices, remembered between runs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,6 +246,7 @@ pub struct Settings {
     /// How far out of focus they are, in cells.
     pub lower_blur: f32,
     pub tabletop: Tabletop,
+    pub print: Print,
 }
 
 impl Default for Settings {
@@ -153,29 +261,33 @@ impl Default for Settings {
             lower_levels: true,
             lower_blur: 0.05,
             tabletop: Tabletop::default(),
+            print: Print::default(),
         }
     }
 }
 
 impl Settings {
-    /// Set for exporting a picture, or a tabletop file.
-    pub fn for_tabletop(&mut self, tabletop: bool) {
-        if tabletop {
-            if !self.format.is_tabletop() {
-                self.format = self.tabletop_format;
-            }
-        } else if self.format.is_tabletop() {
-            self.format = self.image_format;
+    /// Set for exporting this kind of file, in the format last chosen for
+    /// it.
+    pub fn open_as(&mut self, kind: Kind) {
+        if self.format.kind() != kind {
+            self.format = match kind {
+                Kind::Image => self.image_format,
+                Kind::Tabletop => self.tabletop_format,
+                Kind::Print => Format::Pdf,
+            };
         }
     }
 
     pub fn pixels_per_cell(&self) -> u32 {
-        match self.format.is_tabletop() {
-            true => self.tabletop.pixels_per_cell,
-            false => self.pixels_per_cell,
+        match self.format.kind() {
+            Kind::Image => self.pixels_per_cell,
+            Kind::Tabletop => self.tabletop.pixels_per_cell,
+            Kind::Print => self.print.pixels_per_cell(),
         }
     }
 
+    /// The slider's, which prints don't have: they have a size on paper.
     fn pixels_per_cell_mut(&mut self) -> &mut u32 {
         match self.format.is_tabletop() {
             true => &mut self.tabletop.pixels_per_cell,
@@ -199,11 +311,16 @@ impl Settings {
     pub fn view(&self) -> ViewOptions {
         ViewOptions {
             // Mappie VTT files have no grid drawn, and are never lit.
-            show_grid: self.grid && self.format != Format::Mvtt,
+            show_grid: match self.format {
+                Format::Mvtt => false,
+                Format::Pdf => self.print.grid,
+                Format::Png | Format::WebP | Format::Vtt => self.grid,
+            },
             show_lighting: match self.format {
                 Format::Vtt => self.tabletop.bake_lighting,
                 Format::Mvtt => false,
                 Format::Png | Format::WebP => self.lighting,
+                Format::Pdf => self.print.lighting,
             },
             // Water and smoke hold still in pictures.
             time: 0.0,
@@ -258,6 +375,17 @@ impl Settings {
         }
     }
 
+    /// What a print shows.
+    pub fn print_options(&self) -> mappie_render::print::Options {
+        mappie_render::print::Options {
+            pixels_per_cell: self.print.pixels_per_cell(),
+            grid: self.print.grid,
+            lighting: self.print.lighting,
+            below: self.below(),
+            ink_saver: self.print.ink_saver,
+        }
+    }
+
     /// What kind of picture goes in a tabletop file.
     pub fn tabletop_picture(&self) -> PictureFormat {
         match self.tabletop.webp {
@@ -270,7 +398,15 @@ impl Settings {
     pub fn problem(&self, grid: &Grid) -> Option<String> {
         let size = self.size(grid);
         if size.x as u64 * size.y as u64 > MAX_PIXELS {
-            return Some("That's too big to export. Lower the pixels per cell.".to_owned());
+            return Some(
+                match self.format {
+                    Format::Pdf => {
+                        "That's too big to print. Choose a lower quality or smaller cells."
+                    }
+                    _ => "That's too big to export. Lower the pixels per cell.",
+                }
+                .to_owned(),
+            );
         }
         if size.max_element() > MAX_WEBP_SIDE {
             match self.format {
@@ -287,7 +423,7 @@ impl Settings {
                     ));
                 }
                 // Its pictures are PNG when they're too big for WebP.
-                Format::Png | Format::Vtt | Format::Mvtt => {}
+                Format::Png | Format::Vtt | Format::Mvtt | Format::Pdf => {}
             }
         }
         None
@@ -309,31 +445,36 @@ impl Settings {
     /// and `below` whether anything is under the level to be seen, if the
     /// map has more than one.
     pub fn ui(&mut self, ui: &mut egui::Ui, grid: &Grid, lit: bool, below: Option<bool>) {
+        let printing = self.format == Format::Pdf;
         egui::Grid::new("export").num_columns(2).show(ui, |ui| {
-            ui.label("Pixels per cell");
-            ui.add(
-                egui::Slider::new(
-                    self.pixels_per_cell_mut(),
-                    MIN_PIXELS_PER_CELL..=MAX_PIXELS_PER_CELL,
-                )
-                .logarithmic(true),
-            );
-            ui.end_row();
-            ui.label("");
-            ui.horizontal(|ui| {
-                for preset in PRESETS {
-                    let ppc = self.pixels_per_cell_mut();
-                    if ui
-                        .selectable_label(*ppc == preset, preset.to_string())
-                        .clicked()
-                    {
-                        *ppc = preset;
+            if printing {
+                self.print_size_ui(ui);
+            } else {
+                ui.label("Pixels per cell");
+                ui.add(
+                    egui::Slider::new(
+                        self.pixels_per_cell_mut(),
+                        MIN_PIXELS_PER_CELL..=MAX_PIXELS_PER_CELL,
+                    )
+                    .logarithmic(true),
+                );
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    for preset in PRESETS {
+                        let ppc = self.pixels_per_cell_mut();
+                        if ui
+                            .selectable_label(*ppc == preset, preset.to_string())
+                            .clicked()
+                        {
+                            *ppc = preset;
+                        }
                     }
-                }
-            });
-            ui.end_row();
+                });
+                ui.end_row();
+            }
             ui.label("Format");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for format in Format::ALL {
                     let r = ui.selectable_value(&mut self.format, format, format.name());
                     match format {
@@ -349,15 +490,26 @@ impl Settings {
                                  Mappie does",
                             );
                         }
+                        Format::Pdf => {
+                            r.on_hover_text(
+                                "Black and white, at the map's real size: on sheets \
+                                 of paper, or one big page for a print shop",
+                            );
+                        }
                         Format::Png | Format::WebP => {}
                     }
                 }
             });
             ui.end_row();
         });
-        match self.format.is_tabletop() {
-            true => self.tabletop_format = self.format,
-            false => self.image_format = self.format,
+        match self.format.kind() {
+            Kind::Image => self.image_format = self.format,
+            Kind::Tabletop => self.tabletop_format = self.format,
+            Kind::Print => {}
+        }
+        if printing {
+            self.print_ui(ui, grid, lit, below);
+            return;
         }
         if self.format != Format::Mvtt {
             ui.checkbox(&mut self.grid, "Grid");
@@ -394,6 +546,127 @@ impl Settings {
 }
 
 impl Settings {
+    /// How big a print's cells are and how fine it is, as rows of the
+    /// dialog's grid.
+    fn print_size_ui(&mut self, ui: &mut egui::Ui) {
+        let p = &mut self.print;
+        let label = ui.label("Cell size");
+        ui.horizontal(|ui| {
+            let inches = p.paper.in_inches();
+            let (scale, suffix, speed) = match inches {
+                true => (1.0 / MM_PER_INCH, " in", 0.01),
+                false => (1.0, " mm", 0.5),
+            };
+            let mut shown = p.cell_mm * scale;
+            let range = MIN_CELL_MM * scale..=MAX_CELL_MM * scale;
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut shown)
+                        .range(range)
+                        .speed(speed)
+                        .max_decimals(if inches { 2 } else { 1 })
+                        .suffix(suffix),
+                )
+                .labelled_by(label.id)
+                .on_hover_text("How big each cell is on paper. Miniatures expect an inch.");
+            if r.changed() {
+                p.cell_mm = shown / scale;
+            }
+            for (name, mm) in [("1 in", MM_PER_INCH), ("25 mm", 25.0)] {
+                if ui
+                    .selectable_label((p.cell_mm - mm).abs() < 0.01, name)
+                    .clicked()
+                {
+                    p.cell_mm = mm;
+                }
+            }
+        });
+        ui.end_row();
+        let label = ui.label("Quality");
+        ui.horizontal(|ui| {
+            for (dpi, name) in DPIS.into_iter().zip(["Draft", "Good", "Fine"]) {
+                ui.selectable_value(&mut p.dpi, dpi, name)
+                    .on_hover_text(format!("{dpi} pixels an inch"));
+            }
+        })
+        .response
+        .labelled_by(label.id);
+        ui.end_row();
+    }
+
+    /// The rest of a print's settings, and what it makes.
+    fn print_ui(&mut self, ui: &mut egui::Ui, grid: &Grid, lit: bool, below: Option<bool>) {
+        let p = &mut self.print;
+        ui.add_space(4.0);
+        ui.radio_value(&mut p.split, true, "Split onto sheets of paper")
+            .on_hover_text(
+                "For a home printer: each sheet has marks to trim it along and \
+                 says where it goes.",
+            );
+        ui.indent("paper", |ui| {
+            ui.add_enabled_ui(p.split, |ui| {
+                ui.horizontal(|ui| {
+                    for paper in Paper::ALL {
+                        ui.radio_value(&mut p.paper, paper, paper.name());
+                    }
+                });
+            });
+        });
+        ui.radio_value(&mut p.split, false, "One page, the map's size")
+            .on_hover_text("For a print shop to print large.");
+        ui.add_space(4.0);
+        ui.checkbox(&mut p.grid, "Grid");
+        let mut lighting = p.lighting && lit;
+        let lighting_box = ui
+            .add_enabled(lit, egui::Checkbox::new(&mut lighting, "Lighting"))
+            .on_hover_text(
+                "Shadows from the sun and the lights. Off, it's printed evenly \
+                 lit, as dark places take a lot of ink.",
+            );
+        if lighting_box.changed() {
+            p.lighting = lighting;
+        }
+        ui.checkbox(&mut p.ink_saver, "Ink saver").on_hover_text(
+            "Prints the floors, ground and water light, and keeps the walls, \
+             doors, objects and grid dark, so they still stand out. Off, it's \
+             all in full grey, which takes a lot of ink.",
+        );
+        if let Some(below) = below {
+            self.lower_levels_ui(ui, below);
+        }
+        let p = &self.print;
+        let layout = p.layout(grid);
+        let mm = layout.printed() / POINTS_PER_INCH * MM_PER_INCH;
+        ui.add_space(4.0);
+        ui.label(format!(
+            "{} × {} cells makes {}",
+            grid.width,
+            grid.height,
+            p.size(mm)
+        ));
+        if p.split {
+            ui.label(format!(
+                "on {}, {} across and {} down.",
+                plural(
+                    layout.pages.len(),
+                    &format!("1 {} sheet", p.paper.name()),
+                    &format!("{} sheets", p.paper.name())
+                ),
+                layout.columns,
+                layout.rows
+            ));
+        }
+        if let Some(problem) = self.problem(grid) {
+            ui.colored_label(ui.visuals().warn_fg_color, problem);
+        }
+        ui.add_space(4.0);
+        ui.weak(
+            "In black and white, without smoke, fog, clouds or the look. Print it \
+             at actual size (100%), not fit to the page, so the cells come out \
+             as big as set.",
+        );
+    }
+
     /// Whether and how the levels under this one show, if `any` can.
     fn lower_levels_ui(&mut self, ui: &mut egui::Ui, any: bool) {
         ui.add_enabled_ui(any, |ui| {
@@ -580,6 +853,37 @@ pub fn save_mvtt(file: &mvtt::File, path: &Path) -> Result<(), String> {
     })
 }
 
+/// Makes `picture` grey and lays it out as `layout` in a PDF at `path`,
+/// leaving nothing half-written there if it fails.
+pub fn save_print(picture: &RgbaImage, layout: &Layout, path: &Path) -> Result<(), String> {
+    save_with(path, |to| {
+        let grey = print::grey(picture);
+        let out = std::fs::File::create(to).map_err(|e| e.to_string())?;
+        print::write_pdf(&grey, layout, out).map_err(|e| e.to_string())
+    })
+}
+
+/// What a print is on, for saying so.
+pub fn print_summary(layout: &Layout) -> String {
+    match layout.paper {
+        Some(paper) => plural(
+            layout.pages.len(),
+            &format!("1 {} sheet", paper.name()),
+            &format!("{} sheets", paper.name()),
+        ),
+        None => {
+            let inches = layout.printed() / POINTS_PER_INCH;
+            format!(
+                "one page, {} × {} in ({} × {} mm)",
+                trimmed(inches.x, 2),
+                trimmed(inches.y, 2),
+                trimmed(inches.x * MM_PER_INCH, 0),
+                trimmed(inches.y * MM_PER_INCH, 0)
+            )
+        }
+    }
+}
+
 /// What's in a Mappie VTT file, for saying so.
 pub fn mvtt_summary(file: &mvtt::File) -> String {
     let map = &file.map;
@@ -631,7 +935,9 @@ fn write(image: &RgbaImage, path: &Path, format: Format) -> Result<(), String> {
     let format = match format {
         Format::Png => PictureFormat::Png,
         Format::WebP => PictureFormat::WebP,
-        Format::Vtt | Format::Mvtt => unreachable!("tabletop files have their own saving"),
+        Format::Vtt | Format::Mvtt | Format::Pdf => {
+            unreachable!("tabletop files and prints have their own saving")
+        }
     };
     let picture = vtt::encode_picture(image, format)?;
     std::fs::write(path, picture).map_err(|e| e.to_string())
@@ -708,7 +1014,7 @@ mod tests {
         assert_eq!(dest("a/map.MVTT"), ("a/map.MVTT".into(), Format::Mvtt));
         // Tabletop files are .uvtt unless another name is typed.
         let mut s = Settings::default();
-        s.for_tabletop(true);
+        s.open_as(Kind::Tabletop);
         let dest = |p: &str| s.destination(PathBuf::from(p));
         assert_eq!(dest("a/map"), ("a/map.uvtt".into(), Format::Vtt));
     }
@@ -720,11 +1026,11 @@ mod tests {
             image_format: Format::WebP,
             ..Default::default()
         };
-        s.for_tabletop(true);
+        s.open_as(Kind::Tabletop);
         assert_eq!(s.format, Format::Vtt);
         assert_eq!(s.size(&grid(40, 20)), UVec2::new(5600, 2800));
         assert!(!s.view().show_lighting, "not lit twice by default");
-        s.for_tabletop(false);
+        s.open_as(Kind::Image);
         assert_eq!(s.format, Format::WebP);
         assert_eq!(s.size(&grid(40, 20)), UVec2::new(5120, 2560));
     }
@@ -741,13 +1047,13 @@ mod tests {
         assert_eq!(s.size(&grid(40, 20)), UVec2::new(5600, 2800));
         let view = s.view();
         assert!(!view.show_lighting && !view.show_grid, "{view:?}");
-        s.for_tabletop(false);
+        s.open_as(Kind::Image);
         assert_eq!(s.format, Format::Png);
-        s.for_tabletop(true);
+        s.open_as(Kind::Tabletop);
         assert_eq!(s.format, Format::Mvtt);
         // And opening it again leaves the format alone.
         s.format = Format::Vtt;
-        s.for_tabletop(true);
+        s.open_as(Kind::Tabletop);
         assert_eq!(s.format, Format::Vtt);
         assert_eq!(s.mvtt_options().pixels_per_cell, 140);
     }
@@ -766,7 +1072,7 @@ mod tests {
     #[test]
     fn tabletop_pictures_have_webps_limit_only_as_webp() {
         let mut s = Settings::default();
-        s.for_tabletop(true);
+        s.open_as(Kind::Tabletop);
         assert!(s.problem(&grid(118, 10)).is_none(), "PNG unless asked");
         s.tabletop.webp = true;
         assert!(s.problem(&grid(117, 10)).is_none());
@@ -818,6 +1124,76 @@ mod tests {
         }
         let names = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(names, images.len() + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prints_are_their_own_kind_sized_on_paper() {
+        let mut s = Settings::default();
+        s.open_as(Kind::Print);
+        assert_eq!(s.format, Format::Pdf);
+        // An inch at 200 pixels an inch.
+        assert_eq!(s.pixels_per_cell(), 200);
+        assert_eq!(s.size(&grid(40, 20)), UVec2::new(8000, 4000));
+        let view = s.view();
+        assert!(view.show_grid && !view.show_lighting, "{view:?}");
+        let dest = s.destination(PathBuf::from("a/map"));
+        assert_eq!(dest, ("a/map.pdf".into(), Format::Pdf));
+        s.open_as(Kind::Image);
+        assert_eq!(s.format, Format::Png);
+        s.open_as(Kind::Tabletop);
+        assert_eq!(s.format, Format::Vtt);
+        s.open_as(Kind::Print);
+        s.print.cell_mm = 25.0;
+        s.print.dpi = 300;
+        assert_eq!(s.pixels_per_cell(), 295);
+        // Prints don't change what pictures and tabletop files are.
+        assert_eq!((s.pixels_per_cell, s.tabletop.pixels_per_cell), (128, 140));
+    }
+
+    #[test]
+    fn says_what_a_print_is_on() {
+        let p = Print::default();
+        assert_eq!(print_summary(&p.layout(&grid(30, 20))), "9 Letter sheets");
+        let small = Print {
+            paper: Paper::A4,
+            ..p
+        };
+        assert_eq!(print_summary(&small.layout(&grid(3, 3))), "1 A4 sheet");
+        let whole = Print { split: false, ..p };
+        assert_eq!(
+            print_summary(&whole.layout(&grid(40, 20))),
+            "one page, 40 × 20 in (1016 × 508 mm)"
+        );
+        assert_eq!(p.size(Vec2::new(254.0, 127.0)), "10 × 5 in");
+        assert_eq!(small.size(Vec2::new(250.0, 127.4)), "250 × 127 mm");
+    }
+
+    #[test]
+    fn huge_prints_are_refused() {
+        let mut s = Settings::default();
+        s.open_as(Kind::Print);
+        assert!(s.problem(&grid(100, 100)).is_none());
+        s.print.dpi = 300;
+        let problem = s.problem(&grid(100, 100)).unwrap();
+        assert!(problem.contains("too big to print"), "{problem}");
+    }
+
+    #[test]
+    fn saving_a_print_makes_a_pdf_and_no_leftovers() {
+        let dir = std::env::temp_dir().join(format!("mappie-print-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Print {
+            dpi: 20,
+            ..Print::default()
+        };
+        let layout = p.layout(&grid(10, 10));
+        let picture = RgbaImage::from_pixel(200, 200, image::Rgba([200, 30, 30, 255]));
+        let path = dir.join("map.pdf");
+        save_print(&picture, &layout, &path).unwrap();
+        let pdf = std::fs::read(&path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-") && pdf.ends_with(b"%%EOF\n"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
