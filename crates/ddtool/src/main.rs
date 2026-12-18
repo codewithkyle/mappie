@@ -73,6 +73,16 @@ enum Command {
         /// one is empty, as exports can.
         #[arg(long, value_name = "BLUR", conflicts_with = "show_below")]
         lower_levels: Option<f32>,
+        /// Seconds into the map's motion: how far smoke has drifted and
+        /// water's ripples have moved.
+        #[arg(long, default_value_t = 0.0)]
+        time: f32,
+        /// Render this many frames from --time on, `--fps` a second, each
+        /// to OUT with its number before the extension (`out_0000.png`).
+        #[arg(long)]
+        frames: Option<u32>,
+        #[arg(long, default_value_t = 30.0)]
+        fps: f32,
         #[command(flatten)]
         lighting: LightingArgs,
     },
@@ -340,6 +350,9 @@ fn main() -> Result<()> {
             level,
             show_below,
             lower_levels,
+            time,
+            frames,
+            fps,
             lighting,
         } => render(
             &map,
@@ -352,6 +365,7 @@ fn main() -> Result<()> {
             level,
             show_below,
             lower_levels,
+            (time, frames, fps),
             &lighting,
         )?,
         Command::ExportMvtt {
@@ -1418,7 +1432,7 @@ fn export_vtt(
 #[allow(clippy::too_many_arguments)]
 fn render(
     map: &PathBuf,
-    out: &PathBuf,
+    out: &Path,
     width: u32,
     cells: Option<&[f32]>,
     dd: &Path,
@@ -1427,6 +1441,7 @@ fn render(
     level: usize,
     show_below: bool,
     lower_levels: Option<f32>,
+    (time, frames, fps): (f32, Option<u32>, f32),
     lighting: &LightingArgs,
 ) -> Result<()> {
     use glam::Vec2;
@@ -1460,26 +1475,39 @@ fn render(
         report.failed.len(),
         report.elapsed
     );
-    let options = mappie_render::ViewOptions {
-        show_grid: grid,
-        show_lighting: true,
-        time: 0.0,
-        show_below,
-        ..Default::default()
-    };
-    let img = headless.picture(&mappie_render::backdrop::Picture {
-        doc: &doc,
-        level,
-        assets: &assets,
-        camera,
-        size: px,
-        options,
-        tabletop: None,
-        below: lower_levels,
-    });
-    img.save(out)
-        .with_context(|| format!("writing {}", out.display()))?;
-    println!("{}x{} -> {}", img.width(), img.height(), out.display());
+    let count = frames.unwrap_or(1);
+    for frame in 0..count {
+        let options = mappie_render::ViewOptions {
+            show_grid: grid,
+            show_lighting: true,
+            time: time + frame as f32 / fps,
+            show_below,
+            ..Default::default()
+        };
+        let img = headless.picture(&mappie_render::backdrop::Picture {
+            doc: &doc,
+            level,
+            assets: &assets,
+            camera,
+            size: px,
+            options,
+            tabletop: None,
+            below: lower_levels,
+        });
+        let path = match frames {
+            None => out.to_path_buf(),
+            Some(_) => {
+                let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+                let ext = out.extension().map_or("png".into(), |e| e.to_string_lossy());
+                out.with_file_name(format!("{stem}_{frame:04}.{ext}"))
+            }
+        };
+        img.save(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        if frames.is_none() || frame + 1 == count {
+            println!("{}x{} -> {}", img.width(), img.height(), path.display());
+        }
+    }
     Ok(())
 }
 
